@@ -72,10 +72,12 @@ struct Device;
 struct MemoryBuffer;
 
 // simple queries
-uint32_t deviceGetDefaultRamSize(void);
+uint32_t deviceGetDefaultRamSize(enum DeviceType5 type);
 bool deviceSupportsRamSize(uint32_t size);
-enum RamTermination deviceGetRamTerminationStyle(void);
-uint_fast8_t deviceGetSocRev(void);
+enum RamTermination deviceGetRamTerminationStyle(enum DeviceType5 type);
+uint_fast8_t deviceGetSocRev(enum DeviceType5 type);
+bool deviceNeedsNand(enum DeviceType5 type);
+size_t deviceGetNandSize(enum DeviceType5 type);
 
 // device handling
 struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,

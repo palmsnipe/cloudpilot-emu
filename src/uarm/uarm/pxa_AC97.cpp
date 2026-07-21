@@ -38,7 +38,7 @@ struct Ac97CodecStruct {
     Ac97CodecFifoR fifoR;
     Ac97CodecFifoW fifoW;
     void *userData;
-
+    uint8_t syncReadBudget;
     uint16_t prevReadVal;
 
     struct AC97Fifo txFifo;
@@ -86,9 +86,9 @@ static void socAC97prvIrqUpdate(struct SocAC97 *ac97) {
 
     irq = irq || !!(ac97->posr & (ac97->pocr << 1) & 0x14);
     irq = irq || !!(ac97->pisr & (ac97->picr << 1) & 0x14);
-    irq = irq || !!(ac97->mccr & (ac97->mcsr << 1) & 0x14);
-    irq = irq || !!(ac97->mocr & (ac97->mosr << 1) & 0x14);
-    irq = irq || !!(ac97->micr & (ac97->misr << 1) & 0x14);
+    irq = irq || !!(ac97->mcsr & (ac97->mccr << 1) & 0x14);
+    irq = irq || !!(ac97->mosr & (ac97->mocr << 1) & 0x14);
+    irq = irq || !!(ac97->misr & (ac97->micr << 1) & 0x14);
 
     irq = irq || (ac97->gcr & ac97->gsr & 0x300);
     irq = irq || (ac97->gsr & 0x000c0000ul);
@@ -105,6 +105,11 @@ static void socAC97PrvFifoDmaUpdate(struct SocAC97 *ac97, struct AC97Fifo *fifo)
         *fifo->isr &= ~4;
 
     if (fifo->dmaChannelNum) socDmaExternalReq(ac97->dma, fifo->dmaChannelNum, fifoReadyForRead);
+
+    // FIFO service/error bits contribute to the AC97 interrupt line. Recompute
+    // it whenever the FIFO state changes so a cleared first touch transaction
+    // cannot leave the controller IRQ latched across later pen strokes.
+    socAC97prvIrqUpdate(ac97);
 }
 
 static bool socAC97PrvFifoAdd(struct SocAC97 *ac97, struct AC97Fifo *fifo, uint32_t val) {
@@ -149,11 +154,25 @@ static bool socAC97PrvFifoGet(struct SocAC97 *ac97, struct AC97Fifo *fifo, uint3
 }
 
 static bool socAC97PrvFifoW(struct SocAC97 *ac97, struct Ac97CodecStruct *codec, uint32_t val) {
-    return socAC97PrvFifoAdd(ac97, &codec->txFifo, val);
+    (void)socAC97PrvFifoAdd(ac97, &codec->txFifo, val);
+    return true;
 }
 
 static bool socAC97PrvFifoR(struct SocAC97 *ac97, struct Ac97CodecStruct *codec, uint32_t *valP) {
-    return socAC97PrvFifoGet(ac97, &codec->rxFifo, valP);
+    // AC-Link codecs produce their input slots continuously. If the emulated
+    // controller FIFO has just been drained, ask the codec for the current
+    // slot instead of fabricating an empty zero sample.
+    if (!codec->rxFifo.numItems && codec->syncReadBudget && codec->fifoR &&
+        codec->fifoR(codec->userData, valP)) {
+        codec->syncReadBudget--;
+        socAC97PrvFifoDmaUpdate(ac97, &codec->rxFifo);
+        return true;
+    }
+
+    // Empty/full FIFO conditions are reported in the status register; they are
+    // not external bus aborts. An empty read returns zero and sets the error bit.
+    (void)socAC97PrvFifoGet(ac97, &codec->rxFifo, valP);
+    return true;
 }
 
 static bool socAC97PrvPcmFifoW(struct SocAC97 *ac97, uint32_t val) {
@@ -433,6 +452,15 @@ void socAC97clientAdd(struct SocAC97 *ac97, enum Ac97Codec which, Ac97CodecRegR 
     cd->userData = userData;
 }
 
+void socAC97clientSetFifoCallbacks(struct SocAC97 *ac97, enum Ac97Codec which,
+                                  Ac97CodecFifoR fifoR, Ac97CodecFifoW fifoW) {
+    struct Ac97CodecStruct *cd = socAC97prvCodecPtrGet(ac97, which);
+
+    cd->fifoR = fifoR;
+    cd->fifoW = fifoW;
+    cd->syncReadBudget = 16;
+}
+
 bool socAC97clientClientWantData(struct SocAC97 *ac97, enum Ac97Codec which, uint32_t *dataPtr) {
     struct Ac97CodecStruct *cd = socAC97prvCodecPtrGet(ac97, which);
 
@@ -445,6 +473,7 @@ bool socAC97clientClientWantData(struct SocAC97 *ac97, enum Ac97Codec which, uin
 void socAC97clientClientHaveData(struct SocAC97 *ac97, enum Ac97Codec which, uint32_t data) {
     struct Ac97CodecStruct *cd = socAC97prvCodecPtrGet(ac97, which);
 
+    cd->syncReadBudget = 16;
     (void)socAC97PrvFifoAdd(ac97, &cd->rxFifo, data);
 }
 

@@ -7,6 +7,7 @@
 #include "device_type5.h"
 
 #define PATCH_68K_NVFS 1
+#define PATCH_68K_ZIRE72_SOUND 2
 
 #ifdef __cplusplus
 extern "C" {

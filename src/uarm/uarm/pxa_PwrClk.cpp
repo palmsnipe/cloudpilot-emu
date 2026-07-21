@@ -93,6 +93,9 @@ static bool pxaPwrClkPrvCoproc14regXferFunc(struct ArmCpu *cpu, void *userData, 
                     // pretend we woke up
                     pc->RCSR |= 4;
                     cpuReset(pc->cpu, 0);
+                } else if (pc->isPXA270 && val == 8 && op2 == 0) {
+                    // PXA27x deep-idle request. Timing is not modeled; returning
+                    // immediately is the same approximation used for idle here.
                 } else if (op2 == 0) {
                     fprintf(stderr,
                             "Someone tried to set processor power mode (cp14 reg7) to 0x%08lx\n",

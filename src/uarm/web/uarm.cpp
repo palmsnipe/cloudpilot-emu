@@ -99,7 +99,7 @@ bool Uarm::Launch(unsigned int romSize, void* romData) {
     }
 
     soc = socInit(deviceType, ramSize, romData, romSize, nandData ? nandData : nandStub.get(),
-                  nandData ? nandSize : NAND_SIZE, 0, deviceGetSocRev());
+                  nandData ? nandSize : NAND_SIZE, 0, deviceGetSocRev(deviceType));
 
     audioQueue = audioQueueCreate(AUDIO_QUEUE_SIZE);
     socSetAudioQueue(soc, audioQueue);

@@ -227,11 +227,11 @@ static void executeInjectedSyscall68k(struct SyscallDispatch* sd, uint32_t flags
     cpuStartInjectedSyscall68k(cpu, syscall);
 
     while (true) {
-        const uint32_t nandWriteCnt = nandGetWriteCnt(nand);
+        const uint32_t nandWriteCnt = nand ? nandGetWriteCnt(nand) : 0;
         sd->deadMansSwitch = false;
 
         if (executeInjectedCall(sd->soc, flags)) break;
-        if (sd->deadMansSwitch || nandGetWriteCnt(nand) != nandWriteCnt) continue;
+        if (sd->deadMansSwitch || (nand && nandGetWriteCnt(nand) != nandWriteCnt)) continue;
 
         ERR("failed to execute injected call within time limit\n");
     }

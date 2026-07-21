@@ -48,6 +48,7 @@ struct Options {
     bool smallWindow;
     bool netNative;
     bool traceNetlib;
+    string device;
 };
 
 extern "C" int socExtSerialReadChar(void) { return CHAR_NONE; }
@@ -188,8 +189,10 @@ namespace {
         RomInfo5 romInfo(reinterpret_cast<uint8_t*>(nor.data), nor.size);
         cerr << romInfo;
 
-        if (!romInfo.IsValid() || romInfo.GetDeviceType() == DeviceType5::deviceTypeInvalid)
-            return false;
+        DeviceType5 deviceType = romInfo.GetDeviceType();
+        if (options.device == "zire72") deviceType = deviceTypeZire72;
+
+        if (!romInfo.IsValid() || deviceType == DeviceType5::deviceTypeInvalid) return false;
 
         if (options.ramSize) {
             if (ramSize == 0) {
@@ -200,7 +203,9 @@ namespace {
             }
         }
 
-        if (ramSize == 0) ramSize = romInfo.GetRecommendedRamSize();
+        if (ramSize == 0)
+            ramSize = deviceType == deviceTypeZire72 ? deviceGetDefaultRamSize(deviceType)
+                                                     : romInfo.GetRecommendedRamSize();
 
         if (!deviceSupportsRamSize(ramSize)) {
             cerr << "unsupported RAM size: " << ramSize << " bytes" << endl;
@@ -209,8 +214,9 @@ namespace {
 
         cerr << "using RAM size: " << ramSize << " bytes" << endl << endl;
 
-        if (nand.size != NAND_SIZE) {
-            cerr << "invalid NAND size; expected " << NAND_SIZE << " bytes" << endl;
+        if (deviceNeedsNand(deviceType) && nand.size != deviceGetNandSize(deviceType)) {
+            cerr << "invalid NAND size; expected " << deviceGetNandSize(deviceType) << " bytes"
+                 << endl;
             return false;
         }
 
@@ -228,9 +234,9 @@ namespace {
             sdCardInitializeWithData(sdLen / SD_SECTOR_SIZE, sdData.release(), key.c_str());
         }
 
-        SoC* soc = socInit(romInfo.GetDeviceType(), ramSize, nor.data, nor.size,
+        SoC* soc = socInit(deviceType, ramSize, nor.data, nor.size,
                            reinterpret_cast<uint8_t*>(nand.data), nand.size,
-                           options.gdbPort.value_or(0), deviceGetSocRev());
+                           options.gdbPort.value_or(0), deviceGetSocRev(deviceType));
 
         if (memory.data && memory.size > socGetMemoryData(soc).size) {
             cerr << "RAM size mismatch" << endl;
@@ -273,7 +279,7 @@ namespace {
         mainLoop.SetCyclesPerSecondLimit(options.mips * 1000000);
 
         DeviceDisplayConfiguration displayConfiguration;
-        deviceGetDisplayConfiguration(romInfo.GetDeviceType(), &displayConfiguration);
+        deviceGetDisplayConfiguration(deviceType, &displayConfiguration);
 
         Rotation rotation = Rotation::portrait_0;
         const int scale = options.smallWindow ? 1 : 2;
@@ -363,11 +369,16 @@ namespace {
 int main(int argc, const char** argv) {
     argparse::ArgumentParser program("cp-uarm");
 
-    program.add_description("cp-uarm emulates a Palm Tungsten E2");
+    program.add_description("cp-uarm emulates ARM Palm OS handhelds");
 
     program.add_argument("nor_or_session").help("NOR rom or saved session").required();
 
     program.add_argument("--nand", "-n").help("NAND rom file").metavar("<nand file>");
+
+    program.add_argument("--device")
+        .help("force device profile (auto, e2, or zire72)")
+        .metavar("<device>")
+        .default_value(string("auto"));
 
     program.add_argument("--sd", "-s").help("SD card file").metavar("<SD card file>");
 
@@ -434,7 +445,13 @@ int main(int argc, const char** argv) {
                        .ramSize = program.present<unsigned int>("--ram-size"),
                        .smallWindow = program.get<bool>("--small-window"),
                        .netNative = program.get<bool>("--net-native"),
-                       .traceNetlib = program.get<bool>("--trace-netlib")};
+                       .traceNetlib = program.get<bool>("--trace-netlib"),
+                       .device = program.get<string>("--device")};
+
+    if (options.device != "auto" && options.device != "e2" && options.device != "zire72") {
+        cerr << "unsupported device profile: " << options.device << endl;
+        exit(1);
+    }
 
     logEnable();
 

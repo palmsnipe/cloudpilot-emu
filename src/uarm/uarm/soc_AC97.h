@@ -37,6 +37,8 @@ void socAC97Periodic(struct SocAC97 *ac97);
 // client api
 void socAC97clientAdd(struct SocAC97 *ac97, enum Ac97Codec which, Ac97CodecRegR regR,
                       Ac97CodecRegW regW, void *userData);
+void socAC97clientSetFifoCallbacks(struct SocAC97 *ac97, enum Ac97Codec which,
+                                  Ac97CodecFifoR fifoR, Ac97CodecFifoW fifoW);
 bool socAC97clientClientWantData(struct SocAC97 *ac97, enum Ac97Codec which, uint32_t *dataPtr);
 void socAC97clientClientHaveData(struct SocAC97 *ac97, enum Ac97Codec which, uint32_t data);
 

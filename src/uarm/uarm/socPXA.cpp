@@ -316,7 +316,7 @@ SoC *socInit(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const
     memset(soc, 0, sizeof(*soc));
     soc->socRev = socRev;
 
-    if (ramSize == 0) ramSize = deviceGetDefaultRamSize();
+    if (ramSize == 0) ramSize = deviceGetDefaultRamSize(deviceType);
     if (!deviceSupportsRamSize(ramSize)) ERR("unsupported RAM size %u\n", ramSize);
     soc->ramSize = ramSize;
 
@@ -347,7 +347,8 @@ SoC *socInit(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const
 
     soc->syscallDispatch = initSyscallDispatch(soc);
     soc->patchContext =
-        registerPatches(soc->patchDispatch, soc->syscallDispatch, soc->cpu, soc->systemState);
+        registerPatches(soc->patchDispatch, soc->syscallDispatch, soc->cpu, soc->systemState,
+                        deviceType);
 
     soc->ram = ramInit(soc->mem, soc, RAM_BASE, ramSize, &soc->bufferMemory, true);
     if (!soc->ram) ERR("Cannot init RAM");
@@ -360,9 +361,11 @@ SoC *socInit(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const
 
     pacePatchInit(soc->pacePatch, ROM_BASE, peepholeBuffer, romSize);
     peepholeOptimize((uint32_t *)peepholeBuffer, romSize);
-    patch68kInit(romInfo.NeedsNandPatch() ? PATCH_68K_NVFS : 0);
+    patch68kInit(deviceType == deviceTypeZire72
+                     ? PATCH_68K_ZIRE72_SOUND
+                     : (romInfo.NeedsNandPatch() ? PATCH_68K_NVFS : 0));
 
-    switch (deviceGetRamTerminationStyle()) {
+    switch (deviceGetRamTerminationStyle(deviceType)) {
         case RamTerminationMirror:
 
             // ram mirror for ram probe code
@@ -514,6 +517,7 @@ SoC *socInit(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const
     if (!soc->kp) ERR("Cannot init keypad controller");
 
     sp.mem = soc->mem;
+    sp.soc = soc;
     sp.gpio = soc->gpio;
     sp.i2c = soc->i2c;
     sp.i2s = soc->i2s;
@@ -562,7 +566,7 @@ void socReset(struct SoC *soc) {
     loader.Load(soc->powerOnState->GetBuffer(), soc->powerOnState->GetSize(), *soc);
 
     pxaLcdResetPaletteBuffer(soc->lcd);
-    nandResetPageBuffer(soc->nand);
+    if (soc->nand) nandResetPageBuffer(soc->nand);
 
     if (cardInserted) socSdInsert(soc);
 
@@ -846,13 +850,19 @@ struct Buffer socGetRomData(struct SoC *soc) {
     return {.size = romGetSize(soc->rom), .data = romGetData(soc->rom)};
 }
 
-struct Buffer socGetNandData(struct SoC *soc) { return nandGetData(soc->nand); }
+struct Buffer socGetNandData(struct SoC *soc) {
+    return soc->nand ? nandGetData(soc->nand) : Buffer{.size = 0, .data = nullptr};
+}
 
-struct Buffer socGetNandDirtyPages(struct SoC *soc) { return nandGetDirtyPages(soc->nand); }
+struct Buffer socGetNandDirtyPages(struct SoC *soc) {
+    return soc->nand ? nandGetDirtyPages(soc->nand) : Buffer{.size = 0, .data = nullptr};
+}
 
-bool socIsNandDirty(struct SoC *soc) { return nandIsDirty(soc->nand); }
+bool socIsNandDirty(struct SoC *soc) { return soc->nand && nandIsDirty(soc->nand); }
 
-void socSetNandDirty(struct SoC *soc, bool isDirty) { nandSetDirty(soc->nand, isDirty); }
+void socSetNandDirty(struct SoC *soc, bool isDirty) {
+    if (soc->nand) nandSetDirty(soc->nand, isDirty);
+}
 
 struct Buffer socGetMemoryData(struct SoC *soc) {
     return {.size = soc->bufferMemory.size, .data = soc->bufferMemory.buffer};
