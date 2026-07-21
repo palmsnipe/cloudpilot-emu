@@ -59,6 +59,8 @@ static void pxaMmcPrvIrqUpdate(struct PxaMmc *mmc) {
 }
 
 static void pxaMmcPrvRecalcIregAndFifo(struct PxaMmc *mmc) {
+    mmc->iReg &= ~0x60;
+
     if (mmc->stat & 0x100)
         mmc->iReg &= ~0x10;
     else
@@ -281,6 +283,15 @@ static bool pxaMmcPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size, 
     struct PxaMmc *mmc = (struct PxaMmc *)userData;
     uint32_t val = 0;
     bool ret = true;
+
+    if (size == 1 && pa == PXA_MMC_BASE + 0x40 && !write) {
+        ret = pxaMmcPrvDataFifoR(mmc, &val);
+        if (ret) *static_cast<uint8_t *>(buf) = val;
+        return ret;
+    }
+
+    if (size == 1 && pa == PXA_MMC_BASE + 0x44 && write)
+        return pxaMmcPrvDataFifoW(mmc, *static_cast<uint8_t *>(buf));
 
     if (size != 4) {
         fprintf(stderr, "%s: Unexpected %s of %u bytes to 0x%08lx\n", __func__,

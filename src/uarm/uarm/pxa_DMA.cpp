@@ -48,6 +48,7 @@ struct SocDma {
     uint32_t DINT;
     struct PxaDmaChannel channels[32];
     uint8_t CMR[75];  // channel map registers	[  we store lower 8 bits only :-)  ]
+    bool mmcReq[2];
 
     template <typename T>
     void DoSaveLoad(T& chunkHelper) {
@@ -99,6 +100,17 @@ static bool socDmaPrvChannelRunningByCsrVal(uint32_t csr) {
 
 static bool socDmaPrvChannelRunning(struct SocDma* dma, struct PxaDmaChannel* ch) {
     return socDmaPrvChannelRunningByCsrVal(ch->CSR);
+}
+
+static void socDmaPrvMmcReqRecalc(struct SocDma* dma, uint_fast8_t channel) {
+    bool requested = false;
+
+    for (uint_fast8_t i = 0; i < 2; ++i) {
+        const uint8_t mapping = dma->CMR[DMA_CMR_MMC_RX + i];
+        requested |= dma->mmcReq[i] && (mapping & 0x80) && (mapping & 0x1f) == channel;
+    }
+
+    if (requested) dma->channels[channel].CSR |= 0x100;
 }
 
 static void socDmaPrvChannelDescrFetch(
@@ -374,23 +386,28 @@ static bool socDmaPrvChannelRegRead(struct SocDma* dma, uint_fast8_t channel, ui
 }
 
 void socDmaExternalReq(struct SocDma* dma, uint_fast8_t chNum, bool requested) {
+    if (chNum >= sizeof(dma->CMR)) return;
+
+    if (chNum == DMA_CMR_MMC_RX || chNum == DMA_CMR_MMC_TX)
+        dma->mmcReq[chNum - DMA_CMR_MMC_RX] = requested;
+
     uint32_t cfg = dma->CMR[chNum];
 
-    if (cfg & 0x80) {  // is it mapped to a channel at all?
-
-        uint32_t ch = cfg & 0x1f;
-
+    if (cfg & 0x80) {
         if (!requested)
-            dma->channels[ch].CSR &= ~0x100;
-        else if (!(dma->channels[ch].CSR & 0x100)) {  // already pending? do nothing
-
-            dma->channels[ch].CSR |= 0x100;  // req pend
-        }
+            dma->channels[cfg & 0x1f].CSR &= ~0x100;
+        else
+            dma->channels[cfg & 0x1f].CSR |= 0x100;
     }
 }
 
 void socDmaPeriodic(struct SocDma* dma) {
     uint32_t i;
+
+    for (i = 0; i < 2; ++i) {
+        const uint8_t mapping = dma->CMR[DMA_CMR_MMC_RX + i];
+        if (mapping & 0x80) socDmaPrvMmcReqRecalc(dma, mapping & 0x1f);
+    }
 
     for (i = 0; i < 32; i++) socDmaPrvChannelActIfNeeded(dma, i);
 }
