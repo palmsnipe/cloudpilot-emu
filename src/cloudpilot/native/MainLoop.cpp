@@ -22,9 +22,10 @@ constexpr uint32 PALETTE_GRAYSCALE_16[] = {
 
 constexpr long SCREEN_REFRESH_GRACE_TIME = 10;
 
-MainLoop::MainLoop(SDL_Window* window, SDL_Renderer* renderer, int scale)
+MainLoop::MainLoop(SDL_Window* window, SDL_Renderer* renderer, int scale, double emulationSpeed)
     : renderer(renderer),
       scale(scale),
+      emulationSpeed(emulationSpeed),
       screenDimensions(gSession->GetDevice().GetScreenDimensions()),
       eventHandler(scale) {
     LoadSilkscreen();
@@ -88,7 +89,8 @@ bool MainLoop::SaveScreenshot(const char* path) {
 
 void MainLoop::Cycle() {
     const long millis = Platform::GetMilliseconds();
-    const uint32 clocksPerSecond = gSession->GetClocksPerSecond();
+    const uint32 clocksPerSecond =
+        static_cast<uint32>(gSession->GetClocksPerSecond() * emulationSpeed);
 
     if (!gDebugger.IsStopped()) {
         if (millis - millisOffset - static_cast<long>(clockEmu) > 500)
