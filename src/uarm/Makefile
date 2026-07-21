@@ -86,6 +86,7 @@ SOURCE_CXX =		 					\
 	uarm/pxa_PWM.cpp					\
 	uarm/pxa_MMC.cpp					\
 	uarm/pxa_RTC.cpp					\
+	uarm/pxa270_CIF.cpp				\
 	uarm/pxa255_DSP.cpp					\
 	uarm/pxa255_UDC.cpp					\
 	uarm/ac97dev_WM9712L.cpp			\

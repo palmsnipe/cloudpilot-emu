@@ -176,10 +176,13 @@ static bool socDmaPrvChannelDoBurst(
     struct SocDma* dma, uint_fast8_t channel)  // return true if irq need updating after what we did
 {
     struct PxaDmaChannel* ch = &dma->channels[channel];
-    uint32_t each = 1 << (((ch->CR >> 14) & 3) - 1);
+    const uint32_t width = (ch->CR >> 14) & 3;
+    const bool quickCaptureFifo =
+        ch->SAR == 0x50000028 || ch->SAR == 0x50000030 || ch->SAR == 0x50000038;
+    uint32_t each = width ? 1u << (width - 1) : (quickCaptureFifo ? 4u : 0u);
     uint32_t num = 4 << ((ch->CR >> 16) & 3);
 
-    if (!((ch->CR >> 14) & 3)) {
+    if (!each) {
         fprintf(stderr, "DMA is on but WIDTH is misprogrammed\n");
         uarmAbort();
     }
@@ -428,9 +431,12 @@ static bool socDmaPrvMemAccessF(void* userData, uint32_t pa, uint_fast8_t size, 
                 if (!socDmaPrvChannelRegWrite(dma, set, reg, val)) return false;
                 break;
 
+            case 18:
+                pa -= 64;  // PXA27x camera ROM uses the 0x1200 mirror
+                // fallthrough
             case 17:
                 pa -= 1088;
-                pa += 64;
+                pa += 128;
                 // fallthrough
             case 1:
                 pa -= 64;
@@ -471,9 +477,12 @@ static bool socDmaPrvMemAccessF(void* userData, uint32_t pa, uint_fast8_t size, 
                 if (!socDmaPrvChannelRegRead(dma, set, reg, &val)) return false;
                 break;
 
+            case 18:
+                pa -= 64;  // PXA27x camera ROM uses the 0x1200 mirror
+                // fallthrough
             case 17:
                 pa -= 1088;
-                pa += 64;
+                pa += 128;
                 // fallthrough
             case 1:
                 pa -= 64;

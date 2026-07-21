@@ -28,6 +28,7 @@
 
 // PXA27x
 #include "pxa270_IMC.h"
+#include "pxa270_CIF.h"
 #include "pxa270_KPC.h"
 #include "pxa270_UDC.h"
 #include "pxa270_WMMX.h"
@@ -159,6 +160,7 @@ struct SoC {
         struct {
             Pxa270wmmx *wmmx;
             Pxa270Udc *udc2;
+            PxaCif *cif;
             PxaImc *imc;
             PxaKpc *kpc;
         };
@@ -443,6 +445,12 @@ SoC *socInit(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const
     soc->i2c = socI2cInit(soc->mem, soc->ic, soc->dma, PXA_I2C_BASE, PXA_I_I2C);
     if (!soc->i2c) ERR("Cannot init PXA's I2C");
 
+    if (socRev == 2) {
+        soc->cif = pxaCifInit(soc->mem, soc->dma, soc->ic, soc->i2c,
+                              deviceType == deviceTypeZire72);
+        if (!soc->cif) ERR("Cannot init PXA270 CIF");
+    }
+
     soc->memCtrl = pxaMemCtrlrInit(soc->mem, socRev);
     if (!soc->memCtrl) ERR("Cannot init PXA's MEMC");
 
@@ -669,6 +677,7 @@ void socWakeup(SoC *soc, uint8_t wakeupSource) {
 }
 
 static void socCycleBatch0(struct SoC *soc) {
+    if (soc->socRev == 2) pxaCifPeriodic(soc->cif);
     socDmaPeriodic(soc->dma);
     socUartProcess(soc->ffUart);
     if (soc->hwUart) socUartProcess(soc->hwUart);
