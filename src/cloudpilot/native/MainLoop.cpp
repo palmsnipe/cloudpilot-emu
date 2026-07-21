@@ -58,8 +58,26 @@ bool MainLoop::Tap(int x, int y) {
         return false;
 
     gSession->QueuePenEvent(PenEvent::down(x, y));
-    penUpPending = true;
+    penUpAt = Platform::GetMilliseconds() + 250;
 
+    return true;
+}
+
+bool MainLoop::TypeText(const std::string& text) {
+    if (text.empty() || text.size() > 20) return false;
+
+    for (unsigned char c : text) {
+        if (c == 0 || c >= 0x80) return false;
+    }
+
+    for (unsigned char c : text) gSession->QueueKeyboardEvent(c);
+
+    return true;
+}
+
+bool MainLoop::QueueKey(int key) {
+    if (key <= 0 || key > 0xffff) return false;
+    gSession->QueueKeyboardEvent(static_cast<uint16>(key));
     return true;
 }
 
@@ -118,9 +136,9 @@ void MainLoop::Cycle() {
     } else if (!SuspendManager::IsSuspended() && !gDebugger.IsStopped() && !gDebugger.IsStepping())
         SDL_Delay(16);
 
-    if (penUpPending) {
+    if (penUpAt != 0 && millis >= penUpAt) {
         gSession->QueuePenEvent(PenEvent::up());
-        penUpPending = false;
+        penUpAt = 0;
     }
 }
 

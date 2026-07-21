@@ -3,6 +3,8 @@
 
 #include <SDL.h>
 
+#include <string>
+
 #include "ButtonEvent.h"
 #include "EventHandler.h"
 #include "Frame.h"
@@ -20,6 +22,10 @@ class MainLoop {
     void Cycle();
 
     bool Tap(int x, int y);
+
+    bool TypeText(const std::string& text);
+
+    bool QueueKey(int key);
 
     bool SaveScreenshot(const char* path);
 
@@ -45,7 +51,7 @@ class MainLoop {
     double clockEmu{0};
 
     long lastScreenRefreshAt = 0;
-    bool penUpPending{false};
+    long penUpAt{0};
 
     EventHandler eventHandler;
 };

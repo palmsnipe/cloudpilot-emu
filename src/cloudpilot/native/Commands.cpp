@@ -315,6 +315,31 @@ namespace {
              << flush;
     }
 
+    void CmdTypeText(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (args.size() != 1) return env.PrintUsage();
+
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        cout << (ctx->mainLoop->TypeText(args[0]) ? "text queued"
+                                                  : "text must be 1-20 ASCII characters")
+             << endl
+             << flush;
+    }
+
+    void CmdKeyCode(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (args.size() != 1) return env.PrintUsage();
+
+        int key;
+        istringstream keyStream(args[0]);
+        keyStream >> key;
+        if (keyStream.fail() || !keyStream.eof()) return env.PrintUsage();
+
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        cout << (ctx->mainLoop->QueueKey(key) ? "key queued"
+                                              : "key code must be between 1 and 65535")
+             << endl
+             << flush;
+    }
+
     void CmdScreenshot(vector<string> args, cli::CommandEnvironment& env, void* context) {
         if (args.size() != 1) return env.PrintUsage();
 
@@ -570,6 +595,14 @@ must match the current device - otherwise, the image will not display.)HELP",
          .usage = "tap <x> <y>",
          .description = "Tap screen or silkscreen coordinates.",
          .cmd = CmdTap},
+        {.name = "type-text",
+         .usage = "type-text <text>",
+         .description = "Queue ASCII text as PalmOS keyboard input.",
+         .cmd = CmdTypeText},
+        {.name = "key-code",
+         .usage = "key-code <1-65535>",
+         .description = "Queue one PalmOS keyboard character code.",
+         .cmd = CmdKeyCode},
         {.name = "screenshot",
          .usage = "screenshot <png_file>",
          .description = "Save the LCD as a native-resolution PNG.",
