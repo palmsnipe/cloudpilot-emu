@@ -87,6 +87,8 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
 void deviceKey(struct Device *dev, uint32_t key, bool down);
 void devicePeriodic(struct Device *dev, uint32_t tier);
 void devicePcmPeriodic(struct Device *dev);
+void devicePlayToneSequence(struct Device *dev, const uint16_t *frequencies,
+                            const uint16_t *durationsMs, size_t count, int16_t amplitude);
 void deviceTouch(struct Device *dev, int x, int y);
 
 void deviceGetDisplayConfiguration(enum DeviceType5 deviceType,

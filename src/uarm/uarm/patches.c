@@ -3,6 +3,7 @@
 #include <stdio.h>
 
 #include "CPU.h"
+#include "SoC.h"
 #include "stdlib.h"
 #include "syscall.h"
 #include "system_state.h"
@@ -14,12 +15,14 @@ struct PatchContext {
     struct SyscallDispatch* sd;
     struct SystemState* systemState;
     enum DeviceType5 deviceType;
+    struct SoC* soc;
 };
 
 static bool headpatch_SndPlaySystemSound(void* ctx, uint32_t syscall, uint32_t* registers) {
     struct PatchContext* patchContext = ctx;
     if (patchContext->deviceType != deviceTypeZire72) return true;
 
+    socPlaySystemSound(patchContext->soc, registers[0]);
     registers[0] = 0;
     return false;
 }
@@ -113,12 +116,13 @@ static void tailpatch_uiInitialize(void* ctx, uint32_t syscall,
 struct PatchContext* registerPatches(struct PatchDispatch* patchDispatch,
                                      struct SyscallDispatch* syscallDispatch, struct ArmCpu* cpu,
                                      struct SystemState* systemState,
-                                     enum DeviceType5 deviceType) {
+                                     enum DeviceType5 deviceType, struct SoC* soc) {
     struct PatchContext* ctx = (struct PatchContext*)malloc(sizeof(struct PatchContext));
     ctx->cpu = cpu;
     ctx->sd = syscallDispatch;
     ctx->systemState = systemState;
     ctx->deviceType = deviceType;
+    ctx->soc = soc;
 
     patchDispatchAddPatch(patchDispatch, SYSCALL_SYS_SET_AUTO_OFF_TIME, headpatch_SysSetAutoOffTime,
                           NULL, ctx);

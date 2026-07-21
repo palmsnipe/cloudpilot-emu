@@ -13,7 +13,9 @@
 extern "C" {
 #endif
 
-void patch68kInit(uint32_t patches);
+struct SoC;
+
+void patch68kInit(uint32_t patches, struct SoC* soc);
 
 bool patch68kHandle(uint16_t trapWord);
 

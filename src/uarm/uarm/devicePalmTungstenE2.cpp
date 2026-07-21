@@ -312,6 +312,11 @@ void devicePeriodic(struct Device *dev, uint32_t tier) {
 
 void devicePcmPeriodic(struct Device *dev) { wm9712Lperiodic(dev->wm9712L); }
 
+void devicePlayToneSequence(struct Device *dev, const uint16_t *frequencies,
+                            const uint16_t *durationsMs, size_t count, int16_t amplitude) {
+    wm9712LplayToneSequence(dev->wm9712L, frequencies, durationsMs, count, amplitude);
+}
+
 void deviceTouch(struct Device *dev, int x, int y) {
     if (dev->type == deviceTypeZire72 || dev->type == deviceTypeTX) {
         wm9712LsetPen(dev->wm9712L, x >= 0 ? 320 + 9 * x : -1,

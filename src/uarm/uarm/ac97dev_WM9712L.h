@@ -4,6 +4,7 @@
 #define _AC97_WM9712L_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "soc_AC97.h"
@@ -33,6 +34,8 @@ void wm9712LsetPen(struct WM9712L *wm, int16_t x, int16_t y,
                    int16_t press);  // raw ADC values, negative for pen up
 
 void wm9712LsetAudioQueue(struct WM9712L *wm, struct AudioQueue *audioQueue);
+void wm9712LplayToneSequence(struct WM9712L *wm, const uint16_t *frequencies,
+                             const uint16_t *durationsMs, size_t count, int16_t amplitude);
 
 #ifdef __cplusplus
 }
