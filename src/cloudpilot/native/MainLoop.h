@@ -6,6 +6,7 @@
 #include "ButtonEvent.h"
 #include "EventHandler.h"
 #include "Frame.h"
+#include "PenEvent.h"
 #include "Platform.h"
 #include "ScreenDimensions.h"
 
@@ -17,6 +18,10 @@ class MainLoop {
     bool IsRunning() const;
 
     void Cycle();
+
+    bool Tap(int x, int y);
+
+    bool SaveScreenshot(const char* path);
 
    private:
     void LoadSilkscreen();
@@ -39,6 +44,7 @@ class MainLoop {
     double clockEmu{0};
 
     long lastScreenRefreshAt = 0;
+    bool penUpPending{false};
 
     EventHandler eventHandler;
 };

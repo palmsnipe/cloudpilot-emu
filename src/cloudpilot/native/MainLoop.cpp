@@ -51,6 +51,41 @@ MainLoop::~MainLoop() {
 
 bool MainLoop::IsRunning() const { return !eventHandler.IsQuit(); }
 
+bool MainLoop::Tap(int x, int y) {
+    if (x < 0 || y < 0 || x >= static_cast<int>(screenDimensions.Width()) ||
+        y >= static_cast<int>(screenDimensions.Height() + screenDimensions.SilkscreenHeight()))
+        return false;
+
+    gSession->QueuePenEvent(PenEvent::down(x, y));
+    penUpPending = true;
+
+    return true;
+}
+
+bool MainLoop::SaveScreenshot(const char* path) {
+    UpdateScreen(true);
+
+    SDL_Texture* previousTarget = SDL_GetRenderTarget(renderer);
+    if (SDL_SetRenderTarget(renderer, lcdTexture) != 0) return false;
+
+    SDL_Surface* surface = SDL_CreateRGBSurfaceWithFormat(
+        0, screenDimensions.Width(), screenDimensions.Height(), 32, SDL_PIXELFORMAT_ABGR8888);
+    if (!surface) {
+        SDL_SetRenderTarget(renderer, previousTarget);
+        return false;
+    }
+
+    const int readResult =
+        SDL_RenderReadPixels(renderer, nullptr, SDL_PIXELFORMAT_ABGR8888, surface->pixels,
+                             surface->pitch);
+    SDL_SetRenderTarget(renderer, previousTarget);
+
+    const int saveResult = readResult == 0 ? IMG_SavePNG(surface, path) : -1;
+    SDL_FreeSurface(surface);
+
+    return saveResult == 0;
+}
+
 void MainLoop::Cycle() {
     const long millis = Platform::GetMilliseconds();
     const uint32 clocksPerSecond = gSession->GetClocksPerSecond();
@@ -80,6 +115,11 @@ void MainLoop::Cycle() {
         gSystemState.MarkScreenClean();
     } else if (!SuspendManager::IsSuspended() && !gDebugger.IsStopped() && !gDebugger.IsStepping())
         SDL_Delay(16);
+
+    if (penUpPending) {
+        gSession->QueuePenEvent(PenEvent::up());
+        penUpPending = false;
+    }
 }
 
 void MainLoop::LoadSilkscreen() {
