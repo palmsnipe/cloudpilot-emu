@@ -432,3 +432,12 @@ uint16_t syscall68k_SysUIAppSwitch(struct SyscallDispatch* sd, uint32_t flags, u
         pacePush16(cardNo);
     });
 }
+
+uint16_t syscall68k_EvtEnqueueKey(struct SyscallDispatch* sd, uint32_t flags, uint16_t ascii,
+                                  uint16_t keycode, uint16_t modifiers) {
+    return syscall68k(sd, flags, SYSCALL_68K_EVT_ENQUEUE_KEY, false, [=]() {
+        pacePush16(modifiers);
+        pacePush16(keycode);
+        pacePush16(ascii);
+    });
+}

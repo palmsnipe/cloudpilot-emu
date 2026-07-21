@@ -279,7 +279,11 @@ namespace {
         commands::Register();
         cli::Start(options.script);
         commands::Context commandContext{
-            .soc = soc, .mainLoop = mainLoop, .audioDriver = audioDriver, .rotation = rotation};
+            .soc = soc,
+            .mainLoop = mainLoop,
+            .audioDriver = audioDriver,
+            .renderer = sdlRenderer.get(),
+            .rotation = rotation};
 
         uint64_t lastSpeedDump = timestampUsec();
 
@@ -314,6 +318,7 @@ namespace {
             const int64_t timesliceRemaining =
                 mainLoop.GetTimesliceSizeUsec() - static_cast<int64_t>(timestampUsec() - now);
 
+            commands::ProcessPendingInput(commandContext);
             if (cli::Execute(&commandContext)) break;
 
             if (commandContext.rotation != rotation) {
@@ -323,6 +328,7 @@ namespace {
                 sdlResizeWindow(window, displayConfiguration, scale, rotation);
 
                 sdlRenderer = make_unique<SdlRenderer>(window, soc, scale, rotation);
+                commandContext.renderer = sdlRenderer.get();
                 sdlEventHandler.SetRotation(rotation);
 
                 socSetFramebufferDirty(soc);

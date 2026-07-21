@@ -20,6 +20,7 @@ namespace {
 SdlRenderer::SdlRenderer(SDL_Window* window, SoC* soc, int scale, Rotation rotation)
     : window(window), soc(soc), scale(scale), rotation(rotation) {
     deviceGetDisplayConfiguration(socGetDeviceType(soc), &displayConfiguration);
+    lastFrame.resize(displayConfiguration.width * displayConfiguration.height, 0xffffffff);
 
     int windowHeight, windowWidth;
     SDL_GetWindowSize(window, &windowWidth, &windowHeight);
@@ -65,6 +66,8 @@ void SdlRenderer::Draw(bool forceRedraw) {
     if (!frame && !forceRedraw && lcdEnabled == wasLcdEnabled) return;
 
     if (frame) {
+        memcpy(lastFrame.data(), frame,
+               4 * displayConfiguration.width * displayConfiguration.height);
         uint8_t* pixels;
         int pitch;
         SDL_LockTexture(frameTexture, NULL, (void**)&pixels, &pitch);
@@ -135,6 +138,20 @@ void SdlRenderer::Draw(bool forceRedraw) {
     SDL_RenderPresent(renderer);
 
     socResetPendingFrame(soc);
+}
+
+bool SdlRenderer::SaveScreenshot(const char* path) {
+    Draw(true);
+
+    SDL_Surface* surface = SDL_CreateRGBSurfaceWithFormatFrom(
+        lastFrame.data(), displayConfiguration.width, displayConfiguration.height, 32,
+        4 * displayConfiguration.width, SDL_PIXELFORMAT_ABGR8888);
+    if (!surface) return false;
+
+    const int result = IMG_SavePNG(surface, path);
+    SDL_FreeSurface(surface);
+
+    return result == 0;
 }
 
 void SdlRenderer::DrawSilkscreen() {

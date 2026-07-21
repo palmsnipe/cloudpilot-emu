@@ -21,6 +21,7 @@
 #include "sdcard.h"
 #include "session/session_file5.h"
 #include "syscall_dispatch.h"
+#include "system_state.h"
 
 using namespace std;
 
@@ -398,7 +399,86 @@ namespace {
         auto ctx = reinterpret_cast<commands::Context*>(context);
         SyscallDispatch* sd = socGetSyscallDispatch(ctx->soc);
 
-        launchAppByName(sd, args[0].c_str());
+        cout << (launchAppByName(sd, args[0].c_str()) ? "launch successful" : "launch failed")
+             << endl
+             << flush;
+    }
+
+    void CmdTap(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (args.size() != 2) return env.PrintUsage();
+
+        int x, y;
+        istringstream xStream(args[0]), yStream(args[1]);
+        xStream >> x;
+        yStream >> y;
+        if (xStream.fail() || !xStream.eof() || yStream.fail() || !yStream.eof())
+            return env.PrintUsage();
+
+        if (x < 0 || x >= 320 || y < 0 || y >= 480) {
+            cout << "tap coordinates out of bounds" << endl << flush;
+            return;
+        }
+
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        socPenDown(ctx->soc, x, y);
+        socPenUp(ctx->soc);
+        cout << "tap queued" << endl << flush;
+    }
+
+    void CmdTypeText(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (args.size() != 1) return env.PrintUsage();
+
+        if (args[0].empty() || args[0].size() > 255) {
+            cout << "text must be 1-255 ASCII characters" << endl << flush;
+            return;
+        }
+        for (unsigned char c : args[0]) {
+            if (c == 0 || c >= 0x80) {
+                cout << "text must be 1-255 ASCII characters" << endl << flush;
+                return;
+            }
+        }
+
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        for (unsigned char c : args[0]) ctx->pendingKeys.push_back(c);
+        cout << "text queued" << endl << flush;
+    }
+
+    void CmdKeyCode(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (args.size() != 1) return env.PrintUsage();
+
+        int key;
+        istringstream keyStream(args[0]);
+        keyStream >> key;
+        if (keyStream.fail() || !keyStream.eof() || key <= 0 || key > 0xffff) {
+            cout << "key code must be between 1 and 65535" << endl << flush;
+            return;
+        }
+
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        ctx->pendingKeys.push_back(static_cast<uint16_t>(key));
+        cout << "key queued" << endl << flush;
+    }
+
+    void CmdScreenshot(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (args.size() != 1) return env.PrintUsage();
+
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        cout << (ctx->renderer->SaveScreenshot(args[0].c_str()) ? "screenshot saved"
+                                                                : "failed to save screenshot")
+             << endl
+             << flush;
+    }
+
+    void CmdAutomationStatus(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (!args.empty()) return env.PrintUsage();
+
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        SyscallDispatch* sd = socGetSyscallDispatch(ctx->soc);
+        const bool ready = systemStateIsUiInitialized(socGetSystemState(ctx->soc)) &&
+                           syscallDispatchM68kSupport(sd) && !syscallDispatchInProgress(sd) &&
+                           ctx->pendingKeys.empty();
+        cout << (ready ? "automation ready" : "automation busy") << endl << flush;
     }
 
     const vector<cli::Command> commandList(
@@ -453,7 +533,38 @@ namespace {
          {.name = "launch",
           .usage = "launch <name>",
           .description = "Launch app",
-          .cmd = CmdLaunch}});
+          .cmd = CmdLaunch},
+         {.name = "tap",
+          .usage = "tap <x> <y>",
+          .description = "Tap native Palm screen or silkscreen coordinates.",
+          .cmd = CmdTap},
+         {.name = "type-text",
+          .usage = "type-text <text>",
+          .description = "Queue ASCII text as PalmOS keyboard input.",
+          .cmd = CmdTypeText},
+         {.name = "key-code",
+          .usage = "key-code <1-65535>",
+          .description = "Queue one PalmOS keyboard character code.",
+          .cmd = CmdKeyCode},
+         {.name = "screenshot",
+          .usage = "screenshot <png_file>",
+          .description = "Save the LCD as a native-resolution PNG.",
+          .cmd = CmdScreenshot},
+         {.name = "automation-status",
+          .description = "Report whether command-driven PalmOS calls are ready.",
+          .cmd = CmdAutomationStatus}});
 }  // namespace
 
 void commands::Register() { cli::AddCommands(commandList); }
+
+void commands::ProcessPendingInput(Context& context) {
+    if (context.pendingKeys.empty()) return;
+
+    SyscallDispatch* sd = socGetSyscallDispatch(context.soc);
+    if (!syscallDispatchM68kSupport(sd) || syscallDispatchInProgress(sd) ||
+        !syscallDispatchPrepare(sd))
+        return;
+
+    if (syscall68k_EvtEnqueueKey(sd, SC_EXECUTE_FULL, context.pendingKeys.front(), 0, 0) == 0)
+        context.pendingKeys.pop_front();
+}
