@@ -91,6 +91,7 @@ namespace {
         }
 
         IMG_Init(IMG_INIT_PNG);
+        SDL_StartTextInput();
 
         atexit(SDL_Quit);
 

@@ -1,6 +1,9 @@
 #ifndef _SDL_EVENT_HANDLER_
 #define _SDL_EVENT_HANDLER_
 
+#include <cstdint>
+#include <deque>
+
 #include "Rotation.h"
 #include "SoC.h"
 #include "device.h"
@@ -19,6 +22,10 @@ class SdlEventHandler {
     void SetRotation(Rotation rotation);
 
    private:
+    void HandleTextInput(const char* text);
+    void QueueKey(uint16_t key);
+    void ProcessPendingKey();
+
     int RotateX(int x, int y);
     int RotateY(int x, int y);
 
@@ -33,6 +40,7 @@ class SdlEventHandler {
     int width;
     int height;
     Rotation rotation;
+    std::deque<uint16_t> pendingKeys;
 
    private:
     SdlEventHandler();

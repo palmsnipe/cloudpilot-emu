@@ -3,6 +3,7 @@
 #include <SDL.h>
 
 #include "keys.h"
+#include "syscall_dispatch.h"
 
 namespace {
     enum KeyId mapKey(SDL_Keycode keysym) {
@@ -83,7 +84,20 @@ void SdlEventHandler::HandleEvents() {
 
                 break;
 
+            case SDL_TEXTINPUT:
+                HandleTextInput(event.text.text);
+                break;
+
             case SDL_KEYDOWN: {
+                if (event.key.keysym.sym == SDLK_BACKSPACE) {
+                    QueueKey(0x08);
+                    break;
+                }
+                if (event.key.keysym.sym == SDLK_TAB) {
+                    QueueKey(0x09);
+                    break;
+                }
+
                 enum KeyId key = mapKey(event.key.keysym.sym);
                 if (key) socKeyDown(soc, key);
                 break;
@@ -100,6 +114,45 @@ void SdlEventHandler::HandleEvents() {
                 break;
         }
     }
+
+    ProcessPendingKey();
+}
+
+void SdlEventHandler::HandleTextInput(const char* text) {
+    while (*text) {
+        const uint8_t first = static_cast<uint8_t>(*text);
+        uint16_t key = 0;
+
+        if ((first & 0x80) == 0) {
+            key = first;
+            ++text;
+        } else if ((first & 0xe0) == 0xc0 &&
+                   (static_cast<uint8_t>(text[1]) & 0xc0) == 0x80) {
+            key = static_cast<uint16_t>(((first & 0x1f) << 6) |
+                                        (static_cast<uint8_t>(text[1]) & 0x3f));
+            text += 2;
+        } else {
+            do {
+                ++text;
+            } while ((static_cast<uint8_t>(*text) & 0xc0) == 0x80);
+        }
+
+        if (key > 0 && key <= 0xff) QueueKey(key);
+    }
+}
+
+void SdlEventHandler::QueueKey(uint16_t key) { pendingKeys.push_back(key); }
+
+void SdlEventHandler::ProcessPendingKey() {
+    if (pendingKeys.empty()) return;
+
+    SyscallDispatch* sd = socGetSyscallDispatch(soc);
+    if (!syscallDispatchM68kSupport(sd) || syscallDispatchInProgress(sd) ||
+        !syscallDispatchPrepare(sd))
+        return;
+
+    if (syscall68k_EvtEnqueueKey(sd, SC_EXECUTE_FULL, pendingKeys.front(), 0, 0) == 0)
+        pendingKeys.pop_front();
 }
 
 bool SdlEventHandler::RedrawRequested() const { return redrawRequested; }
