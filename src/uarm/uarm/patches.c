@@ -33,6 +33,7 @@ static bool headpatch_SysSetAutoOffTime(void* ctx, uint32_t syscall, uint32_t* r
 
 static bool headpatch_PenRawToScreen(void* ctx, uint32_t syscall, uint32_t* registers) {
     struct PatchContext* patchContext = ctx;
+    if (patchContext->deviceType == deviceTypeTX) return true;
 
     const uint32_t pointP = registers[0];
     int16_t x, y;
@@ -56,6 +57,7 @@ static bool headpatch_PenRawToScreen(void* ctx, uint32_t syscall, uint32_t* regi
 
 static bool headpatch_PenScreenToRaw(void* ctx, uint32_t syscall, uint32_t* registers) {
     struct PatchContext* patchContext = ctx;
+    if (patchContext->deviceType == deviceTypeTX) return true;
 
     const uint32_t pointP = registers[0];
     int16_t x, y;

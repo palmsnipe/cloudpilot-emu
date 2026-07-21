@@ -155,9 +155,9 @@ namespace {
             if (options.nand) {
                 if (!util::ReadFile(options.nand, nandData, nandLen)) return false;
             } else {
-                nandLen = NAND_SIZE;
-                nandData = make_unique<uint8_t[]>(NAND_SIZE);
-                memset(nandData.get(), 0xff, NAND_SIZE);
+                nandLen = options.device == "tx" ? deviceGetNandSize(deviceTypeTX) : NAND_SIZE;
+                nandData = make_unique<uint8_t[]>(nandLen);
+                memset(nandData.get(), 0xff, nandLen);
             }
 
             ramSize = 0;
@@ -191,8 +191,11 @@ namespace {
 
         DeviceType5 deviceType = romInfo.GetDeviceType();
         if (options.device == "zire72") deviceType = deviceTypeZire72;
+        if (options.device == "tx") deviceType = deviceTypeTX;
 
-        if (!romInfo.IsValid() || deviceType == DeviceType5::deviceTypeInvalid) return false;
+        if ((options.device == "auto" && !romInfo.IsValid()) ||
+            deviceType == DeviceType5::deviceTypeInvalid)
+            return false;
 
         if (options.ramSize) {
             if (ramSize == 0) {
@@ -204,8 +207,9 @@ namespace {
         }
 
         if (ramSize == 0)
-            ramSize = deviceType == deviceTypeZire72 ? deviceGetDefaultRamSize(deviceType)
-                                                     : romInfo.GetRecommendedRamSize();
+            ramSize = deviceType == deviceTypeZire72 || deviceType == deviceTypeTX
+                          ? deviceGetDefaultRamSize(deviceType)
+                          : romInfo.GetRecommendedRamSize();
 
         if (!deviceSupportsRamSize(ramSize)) {
             cerr << "unsupported RAM size: " << ramSize << " bytes" << endl;
@@ -376,7 +380,7 @@ int main(int argc, const char** argv) {
     program.add_argument("--nand", "-n").help("NAND rom file").metavar("<nand file>");
 
     program.add_argument("--device")
-        .help("force device profile (auto, e2, or zire72)")
+        .help("force device profile (auto, e2, zire72, or tx)")
         .metavar("<device>")
         .default_value(string("auto"));
 
@@ -448,7 +452,8 @@ int main(int argc, const char** argv) {
                        .traceNetlib = program.get<bool>("--trace-netlib"),
                        .device = program.get<string>("--device")};
 
-    if (options.device != "auto" && options.device != "e2" && options.device != "zire72") {
+    if (options.device != "auto" && options.device != "e2" && options.device != "zire72" &&
+        options.device != "tx") {
         cerr << "unsupported device profile: " << options.device << endl;
         exit(1);
     }

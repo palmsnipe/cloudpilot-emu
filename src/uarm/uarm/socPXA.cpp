@@ -365,7 +365,9 @@ SoC *socInit(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const
     peepholeOptimize((uint32_t *)peepholeBuffer, romSize);
     patch68kInit(deviceType == deviceTypeZire72
                      ? PATCH_68K_ZIRE72_SOUND
-                     : (romInfo.NeedsNandPatch() ? PATCH_68K_NVFS : 0));
+                     : (deviceType == deviceTypeTX ? 0
+                                                   : (romInfo.NeedsNandPatch() ? PATCH_68K_NVFS
+                                                                               : 0)));
 
     switch (deviceGetRamTerminationStyle(deviceType)) {
         case RamTerminationMirror:

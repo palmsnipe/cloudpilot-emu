@@ -8,6 +8,7 @@
 #include "device.h"
 #include "memory_buffer.h"
 #include "mmiodev_DirectNAND.h"
+#include "pxa270_KPC.h"
 #include "RAM.h"
 #include "savestate/savestateAll.h"
 
@@ -109,14 +110,32 @@ struct Device {
     struct SocGpio *gpio;
     struct ArmRam *weirdBusAccess;
     struct MemoryBuffer weirdBusBuffer;
+    struct PxaKpc *kpc;
+    uint32_t txNoRamMarker;
 
     struct Reschedule reschedule;
 
     enum DeviceType5 type;
 };
 
+#define TX_NO_RAM_MARKER_BASE 0xA5FFFFFCUL
+
+static bool devicePrvTxNoRamMarkerAccess(void *ctx, uint32_t pa, uint_fast8_t size, bool write,
+                                         void *buf) {
+    struct Device *dev = static_cast<struct Device *>(ctx);
+
+    if (size != 4 || pa != TX_NO_RAM_MARKER_BASE) return false;
+
+    if (write)
+        dev->txNoRamMarker = *static_cast<uint32_t *>(buf);
+    else
+        *static_cast<uint32_t *>(buf) = ~dev->txNoRamMarker;
+
+    return true;
+}
+
 uint32_t deviceGetDefaultRamSize(enum DeviceType5 type) {
-    return type == deviceTypeZire72 ? (32UL << 20) : (16UL << 20);
+    return type == deviceTypeZire72 || type == deviceTypeTX ? (32UL << 20) : (16UL << 20);
 }
 
 bool deviceSupportsRamSize(uint32_t size) { return size == (16ul << 20) || size == (32ul << 20); }
@@ -126,12 +145,14 @@ enum RamTermination deviceGetRamTerminationStyle(enum DeviceType5 type) {
 }
 
 uint_fast8_t deviceGetSocRev(enum DeviceType5 type) {
-    return type == deviceTypeZire72 ? 2 : 0;
+    return type == deviceTypeZire72 || type == deviceTypeTX ? 2 : 0;
 }
 
 bool deviceNeedsNand(enum DeviceType5 type) { return type != deviceTypeZire72; }
 
 size_t deviceGetNandSize(enum DeviceType5 type) {
+    if (type == deviceTypeTX) return 2112UL * 64 * 1024;
+
     return deviceNeedsNand(type) ? 34603008 : 0;
 }
 
@@ -146,13 +167,21 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
                            struct Reschedule reschedule, struct Keypad *kp, struct VSD *vsd,
                            uint8_t *nandContent, size_t nandSize,
                            const struct MemoryBuffer *pageBuffer) {
-    static const struct NandSpecs nandSpecs = {
+    static const struct NandSpecs e2NandSpecs = {
         .bytesPerPage = 528,
         .blocksPerDevice = 2048,
         .pagesPerBlockLg2 = 5,
         .flags = NAND_FLAG_SAMSUNG_ADDRESSED_VIA_AREAS,
         .devIdLen = 2,
         .devId = {0xec, 0x75},
+    };
+    static const struct NandSpecs txNandSpecs = {
+        .bytesPerPage = 2112,
+        .blocksPerDevice = 1024,
+        .pagesPerBlockLg2 = 6,
+        .flags = NAND_HAS_SECOND_READ_CMD,
+        .devIdLen = 5,
+        .devId = {0xec, 0xf1, 0x00, 0x95, 0x40},
     };
 
     struct Device *dev;
@@ -163,15 +192,19 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
     dev->type = type;
 
     dev->gpio = sp->gpio;
+    dev->kpc = type == deviceTypeTX ? static_cast<struct PxaKpc *>(sp->kpc) : nullptr;
     dev->nand = nullptr;
     dev->weirdBusAccess = nullptr;
+    dev->txNoRamMarker = 0;
     memset(&dev->weirdBusBuffer, 0, sizeof(dev->weirdBusBuffer));
 
     struct Reschedule deviceReschedule = {.rescheduleCb = devicePrvReschedule, .ctx = dev};
 
     dev->reschedule = reschedule;
 
-    dev->wm9712L = wm9712LInit(sp->ac97, sp->gpio, type == deviceTypeZire72 ? 27 : 50);
+    const int8_t wm9712IrqPin =
+        type == deviceTypeZire72 || type == deviceTypeTX ? 27 : 50;
+    dev->wm9712L = wm9712LInit(sp->ac97, sp->gpio, wm9712IrqPin);
     if (!dev->wm9712L) ERR("Cannot init WM9712L");
 
     if (type == deviceTypeZire72) {
@@ -181,10 +214,19 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
         dev->weirdBusAccess =
             ramInit(sp->mem, sp->soc, 0x04090000UL, 0x40, &dev->weirdBusBuffer, false);
         if (!dev->weirdBusAccess) ERR("Cannot init Zire 72 cache-clean mapping");
+    } else if (type == deviceTypeTX) {
+        dev->nand = directNandInit(sp->mem, deviceReschedule, 0x06000000UL, 0x05000000UL,
+                                   0x04000000UL, 0x00ffffffUL, sp->gpio, 18, &txNandSpecs,
+                                   nandContent, nandSize, pageBuffer);
+        if (!dev->nand) ERR("Cannot init Palm TX NAND");
+
+        if (!memRegionAdd(sp->mem, TX_NO_RAM_MARKER_BASE, 4, devicePrvTxNoRamMarkerAccess, dev))
+            ERR("Cannot init Palm TX no-RAM marker");
     } else {
         dev->nand =
             directNandInit(sp->mem, deviceReschedule, 0x04000002UL, 0x04000004UL, 0x04000000UL,
-                           0x00fffff9ul, sp->gpio, 79, &nandSpecs, nandContent, nandSize, pageBuffer);
+                           0x00fffff9ul, sp->gpio, 79, &e2NandSpecs, nandContent, nandSize,
+                           pageBuffer);
         if (!dev->nand) ERR("Cannot init NAND");
     }
 
@@ -197,6 +239,21 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
 
         wm9712LsetAuxVoltage(dev->wm9712L, WM9712LauxPinBmon, 4200 / 3);
         sp->nand = nullptr;
+        return dev;
+    }
+
+    if (type == deviceTypeTX) {
+        if (!keypadAddGpioKey(kp, keyIdPower, 0, false)) ERR("Cannot init power key\n");
+
+        socGpioSetState(sp->gpio, 0, true);   // battery high
+        socGpioSetState(sp->gpio, 1, true);   // reset button
+        socGpioSetState(sp->gpio, 10, true);  // no HotSync button
+        socGpioSetState(sp->gpio, 14, true);  // no SD card
+        socGpioSetState(sp->gpio, 37, true);  // no manufacturing test rig
+        socGpioSetState(sp->gpio, 90, true);  // no USB cable
+
+        wm9712LsetAuxVoltage(dev->wm9712L, WM9712LauxPinBmon, 4200 / 3);
+        sp->nand = directNandGetNand(dev->nand);
         return dev;
     }
 
@@ -256,9 +313,10 @@ void devicePeriodic(struct Device *dev, uint32_t tier) {
 void devicePcmPeriodic(struct Device *dev) { wm9712Lperiodic(dev->wm9712L); }
 
 void deviceTouch(struct Device *dev, int x, int y) {
-    if (dev->type == deviceTypeZire72) {
+    if (dev->type == deviceTypeZire72 || dev->type == deviceTypeTX) {
         wm9712LsetPen(dev->wm9712L, x >= 0 ? 320 + 9 * x : -1,
-                      y >= 0 ? 3800 - 8 * y : -1, 100);
+                      y >= 0 ? 3800 - 8 * y : -1,
+                      dev->type == deviceTypeTX ? 1000 : 100);
     } else {
         wm9712LsetPen(dev->wm9712L, (x >= 0 && y >= 0) ? 280 + 10 * x : -1,
                       (x >= 0 && y >= 0) ? 210 + 7 * y : -1, 1000);
@@ -266,14 +324,29 @@ void deviceTouch(struct Device *dev, int x, int y) {
 }
 
 void deviceKey(struct Device *dev, uint32_t key, bool down) {
-    // nothing
+    if (dev->type != deviceTypeTX) return;
+
+    static const enum KeyId map[3][4] = {
+        {keyIdPower, keyIdHard2, keyIdUp, keyIdRight},
+        {keyIdHard1, keyIdHard3, keyInvalid, keyInvalid},
+        {keyIdSelect, keyIdHard4, keyIdDown, keyIdLeft},
+    };
+
+    for (uint_fast8_t col = 0; col < 3; col++) {
+        for (uint_fast8_t row = 0; row < 4; row++) {
+            if (map[col][row] == key) {
+                pxaKpcMatrixKeyChange(dev->kpc, row, col, down);
+                return;
+            }
+        }
+    }
 }
 
 void deviceGetDisplayConfiguration(enum DeviceType5 deviceType,
                                    struct DeviceDisplayConfiguration *displayConfiguration) {
     displayConfiguration->width = 320;
 
-    if (deviceType == deviceTypeFrankenE2) {
+    if (deviceType == deviceTypeFrankenE2 || deviceType == deviceTypeTX) {
         displayConfiguration->height = 480;
         displayConfiguration->graffitiHeight = 0;
     } else {
@@ -297,7 +370,9 @@ void deviceSetAudioQueue(struct Device *dev, struct AudioQueue *audioQueue) {
 bool deviceI2sConnected() { return false; }
 
 void deviceSetSdCardInserted(struct Device *dev, bool inserted) {
-    socGpioSetState(dev->gpio, dev->type == deviceTypeZire72 ? 14 : 10, !inserted);
+    socGpioSetState(dev->gpio,
+                    dev->type == deviceTypeZire72 || dev->type == deviceTypeTX ? 14 : 10,
+                    !inserted);
 }
 
 enum DeviceType5 deviceGetType(struct Device *dev) { return dev->type; }
