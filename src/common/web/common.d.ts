@@ -20,6 +20,8 @@ export const enum ZipfileWalkerState {
 export const enum DeviceType5 {
     deviceTypeE2 = 0,
     deviceTypeFrankenE2 = 1,
+    deviceTypeZire72 = 2,
+    deviceTypeTX = 3,
     deviceTypeInvalid = -1,
 }
 

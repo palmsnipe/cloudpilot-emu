@@ -28,6 +28,7 @@
 
 // PXA27x
 #include "pxa270_IMC.h"
+#include "pxa270_CIF.h"
 #include "pxa270_KPC.h"
 #include "pxa270_UDC.h"
 #include "pxa270_WMMX.h"
@@ -46,6 +47,7 @@
 #include "keys.h"
 #include "mem.h"
 #include "memory_buffer.h"
+#include "netlib.h"
 #include "pace_patch.h"
 #include "patch68k.h"
 #include "patch_dispatch.h"
@@ -158,6 +160,7 @@ struct SoC {
         struct {
             Pxa270wmmx *wmmx;
             Pxa270Udc *udc2;
+            PxaCif *cif;
             PxaImc *imc;
             PxaKpc *kpc;
         };
@@ -315,7 +318,7 @@ SoC *socInit(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const
     memset(soc, 0, sizeof(*soc));
     soc->socRev = socRev;
 
-    if (ramSize == 0) ramSize = deviceGetDefaultRamSize();
+    if (ramSize == 0) ramSize = deviceGetDefaultRamSize(deviceType);
     if (!deviceSupportsRamSize(ramSize)) ERR("unsupported RAM size %u\n", ramSize);
     soc->ramSize = ramSize;
 
@@ -346,7 +349,8 @@ SoC *socInit(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const
 
     soc->syscallDispatch = initSyscallDispatch(soc);
     soc->patchContext =
-        registerPatches(soc->patchDispatch, soc->syscallDispatch, soc->cpu, soc->systemState);
+        registerPatches(soc->patchDispatch, soc->syscallDispatch, soc->cpu, soc->systemState,
+                        deviceType, soc);
 
     soc->ram = ramInit(soc->mem, soc, RAM_BASE, ramSize, &soc->bufferMemory, true);
     if (!soc->ram) ERR("Cannot init RAM");
@@ -359,9 +363,14 @@ SoC *socInit(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const
 
     pacePatchInit(soc->pacePatch, ROM_BASE, peepholeBuffer, romSize);
     peepholeOptimize((uint32_t *)peepholeBuffer, romSize);
-    patch68kInit(romInfo.NeedsNandPatch() ? PATCH_68K_NVFS : 0);
+    patch68kInit(deviceType == deviceTypeZire72
+                     ? PATCH_68K_ZIRE72_SOUND
+                     : (deviceType == deviceTypeTX ? 0
+                                                   : (romInfo.NeedsNandPatch() ? PATCH_68K_NVFS
+                                                                               : 0)),
+                 soc);
 
-    switch (deviceGetRamTerminationStyle()) {
+    switch (deviceGetRamTerminationStyle(deviceType)) {
         case RamTerminationMirror:
 
             // ram mirror for ram probe code
@@ -439,6 +448,12 @@ SoC *socInit(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const
     soc->i2c = socI2cInit(soc->mem, soc->ic, soc->dma, PXA_I2C_BASE, PXA_I_I2C);
     if (!soc->i2c) ERR("Cannot init PXA's I2C");
 
+    if (socRev == 2) {
+        soc->cif = pxaCifInit(soc->mem, soc->dma, soc->ic, soc->i2c,
+                              deviceType == deviceTypeZire72);
+        if (!soc->cif) ERR("Cannot init PXA270 CIF");
+    }
+
     soc->memCtrl = pxaMemCtrlrInit(soc->mem, socRev);
     if (!soc->memCtrl) ERR("Cannot init PXA's MEMC");
 
@@ -513,6 +528,7 @@ SoC *socInit(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const
     if (!soc->kp) ERR("Cannot init keypad controller");
 
     sp.mem = soc->mem;
+    sp.soc = soc;
     sp.gpio = soc->gpio;
     sp.i2c = soc->i2c;
     sp.i2s = soc->i2s;
@@ -553,13 +569,15 @@ void socReset(struct SoC *soc) {
     const bool cardInserted = soc->cardInserted;
     const uint64_t accumulatedTime = soc->scheduler->GetTime();
 
+    netlibReset();
+
     soc->pcmSuspended = false;
 
     SavestateLoader<ChunkType> loader;
     loader.Load(soc->powerOnState->GetBuffer(), soc->powerOnState->GetSize(), *soc);
 
     pxaLcdResetPaletteBuffer(soc->lcd);
-    nandResetPageBuffer(soc->nand);
+    if (soc->nand) nandResetPageBuffer(soc->nand);
 
     if (cardInserted) socSdInsert(soc);
 
@@ -662,6 +680,7 @@ void socWakeup(SoC *soc, uint8_t wakeupSource) {
 }
 
 static void socCycleBatch0(struct SoC *soc) {
+    if (soc->socRev == 2) pxaCifPeriodic(soc->cif);
     socDmaPeriodic(soc->dma);
     socUartProcess(soc->ffUart);
     if (soc->hwUart) socUartProcess(soc->hwUart);
@@ -820,6 +839,47 @@ void socSetAudioQueue(struct SoC *soc, struct AudioQueue *audioQueue) {
     soc->audioQueue = audioQueue;
 }
 
+void socPlaySystemSound(struct SoC *soc, uint8_t soundId) {
+    if (!soc->audioQueue) return;
+
+    uint16_t frequencies[8] = {500};
+    uint16_t durationsMs[8] = {70};
+    size_t segmentCount = 1;
+
+    switch (soundId) {
+        case 4:  // startup
+            frequencies[0] = 1000;
+            break;
+        case 5:  // alarm
+            frequencies[0] = 2400;
+            durationsMs[0] = 100;
+            frequencies[1] = 2000;
+            durationsMs[1] = 400;
+            frequencies[2] = 0;
+            durationsMs[2] = 150;
+            frequencies[3] = 2400;
+            durationsMs[3] = 100;
+            frequencies[4] = 2000;
+            durationsMs[4] = 400;
+            frequencies[5] = 0;
+            durationsMs[5] = 150;
+            frequencies[6] = 2400;
+            durationsMs[6] = 100;
+            frequencies[7] = 2000;
+            durationsMs[7] = 400;
+            segmentCount = 8;
+            break;
+        case 7:  // click
+            frequencies[0] = 200;
+            durationsMs[0] = 9;
+            break;
+        default:  // info, warning, error, and confirmation fallback
+            break;
+    }
+
+    devicePlayToneSequence(soc->dev, frequencies, durationsMs, segmentCount, 6000);
+}
+
 void socSetPcmSuspended(struct SoC *soc, bool pcmSuspended) {
     if (soc->pcmSuspended == pcmSuspended) return;
 
@@ -843,13 +903,19 @@ struct Buffer socGetRomData(struct SoC *soc) {
     return {.size = romGetSize(soc->rom), .data = romGetData(soc->rom)};
 }
 
-struct Buffer socGetNandData(struct SoC *soc) { return nandGetData(soc->nand); }
+struct Buffer socGetNandData(struct SoC *soc) {
+    return soc->nand ? nandGetData(soc->nand) : Buffer{.size = 0, .data = nullptr};
+}
 
-struct Buffer socGetNandDirtyPages(struct SoC *soc) { return nandGetDirtyPages(soc->nand); }
+struct Buffer socGetNandDirtyPages(struct SoC *soc) {
+    return soc->nand ? nandGetDirtyPages(soc->nand) : Buffer{.size = 0, .data = nullptr};
+}
 
-bool socIsNandDirty(struct SoC *soc) { return nandIsDirty(soc->nand); }
+bool socIsNandDirty(struct SoC *soc) { return soc->nand && nandIsDirty(soc->nand); }
 
-void socSetNandDirty(struct SoC *soc, bool isDirty) { nandSetDirty(soc->nand, isDirty); }
+void socSetNandDirty(struct SoC *soc, bool isDirty) {
+    if (soc->nand) nandSetDirty(soc->nand, isDirty);
+}
 
 struct Buffer socGetMemoryData(struct SoC *soc) {
     return {.size = soc->bufferMemory.size, .data = soc->bufferMemory.buffer};

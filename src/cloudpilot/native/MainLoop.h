@@ -3,20 +3,31 @@
 
 #include <SDL.h>
 
+#include <string>
+
 #include "ButtonEvent.h"
 #include "EventHandler.h"
 #include "Frame.h"
+#include "PenEvent.h"
 #include "Platform.h"
 #include "ScreenDimensions.h"
 
 class MainLoop {
    public:
-    MainLoop(SDL_Window* window, SDL_Renderer* renderer, int scale);
+    MainLoop(SDL_Window* window, SDL_Renderer* renderer, int scale, double emulationSpeed);
     ~MainLoop();
 
     bool IsRunning() const;
 
     void Cycle();
+
+    bool Tap(int x, int y);
+
+    bool TypeText(const std::string& text);
+
+    bool QueueKey(int key);
+
+    bool SaveScreenshot(const char* path);
 
    private:
     void LoadSilkscreen();
@@ -32,6 +43,7 @@ class MainLoop {
     SDL_Texture* silkscreenTexture{nullptr};
 
     int scale{1};
+    double emulationSpeed{1};
     ScreenDimensions screenDimensions;
     Frame frame{320 * 480 * 4};
 
@@ -39,6 +51,7 @@ class MainLoop {
     double clockEmu{0};
 
     long lastScreenRefreshAt = 0;
+    long penUpAt{0};
 
     EventHandler eventHandler;
 };

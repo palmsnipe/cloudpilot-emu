@@ -62,6 +62,7 @@ void socSetFramebufferDirty(struct SoC *soc);
 bool socSetFramebuffer(struct SoC *soc, uint32_t start, uint32_t size);
 
 void socSetAudioQueue(struct SoC *soc, struct AudioQueue *audioQueue);
+void socPlaySystemSound(struct SoC *soc, uint8_t soundId);
 void socSetPcmSuspended(struct SoC *soc, bool pcmSuspended);
 
 void socSetPcmOutputEnabled(struct SoC *soc, bool pcmOutputEnabled);

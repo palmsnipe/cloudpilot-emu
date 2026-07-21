@@ -15,6 +15,7 @@ extern "C" {
 #define SYSCALL_FTR_GET 0x8424
 #define SYSCALL_HAL_PEN_RAW_TO_SCREEN 0x415c
 #define SYSCALL_HAL_PEN_SCREEN_TO_RAW 0x4168
+#define SYSCALL_SND_PLAY_SYSTEM_SOUND 0x8700
 
 #define packSyscall(table, offset) ((table << 12) | offset)
 

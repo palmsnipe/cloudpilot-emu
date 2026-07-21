@@ -28,9 +28,11 @@
 #include "cputil.h"
 #include "device.h"
 #include "md5.h"
+#include "netlib.h"
 #include "rom_info5.h"
 #include "sdcard.h"
 #include "session/session_file5.h"
+#include "syscall_dispatch.h"
 
 using namespace std;
 
@@ -44,6 +46,9 @@ struct Options {
     optional<string> script;
     optional<unsigned int> ramSize;
     bool smallWindow;
+    bool netNative;
+    bool traceNetlib;
+    string device;
 };
 
 extern "C" int socExtSerialReadChar(void) { return CHAR_NONE; }
@@ -91,6 +96,7 @@ namespace {
         }
 
         IMG_Init(IMG_INIT_PNG);
+        SDL_StartTextInput();
 
         atexit(SDL_Quit);
 
@@ -149,9 +155,9 @@ namespace {
             if (options.nand) {
                 if (!util::ReadFile(options.nand, nandData, nandLen)) return false;
             } else {
-                nandLen = NAND_SIZE;
-                nandData = make_unique<uint8_t[]>(NAND_SIZE);
-                memset(nandData.get(), 0xff, NAND_SIZE);
+                nandLen = options.device == "tx" ? deviceGetNandSize(deviceTypeTX) : NAND_SIZE;
+                nandData = make_unique<uint8_t[]>(nandLen);
+                memset(nandData.get(), 0xff, nandLen);
             }
 
             ramSize = 0;
@@ -183,7 +189,12 @@ namespace {
         RomInfo5 romInfo(reinterpret_cast<uint8_t*>(nor.data), nor.size);
         cerr << romInfo;
 
-        if (!romInfo.IsValid() || romInfo.GetDeviceType() == DeviceType5::deviceTypeInvalid)
+        DeviceType5 deviceType = romInfo.GetDeviceType();
+        if (options.device == "zire72") deviceType = deviceTypeZire72;
+        if (options.device == "tx") deviceType = deviceTypeTX;
+
+        if ((options.device == "auto" && !romInfo.IsValid()) ||
+            deviceType == DeviceType5::deviceTypeInvalid)
             return false;
 
         if (options.ramSize) {
@@ -195,7 +206,10 @@ namespace {
             }
         }
 
-        if (ramSize == 0) ramSize = romInfo.GetRecommendedRamSize();
+        if (ramSize == 0)
+            ramSize = deviceType == deviceTypeZire72 || deviceType == deviceTypeTX
+                          ? deviceGetDefaultRamSize(deviceType)
+                          : romInfo.GetRecommendedRamSize();
 
         if (!deviceSupportsRamSize(ramSize)) {
             cerr << "unsupported RAM size: " << ramSize << " bytes" << endl;
@@ -204,8 +218,9 @@ namespace {
 
         cerr << "using RAM size: " << ramSize << " bytes" << endl << endl;
 
-        if (nand.size != NAND_SIZE) {
-            cerr << "invalid NAND size; expected " << NAND_SIZE << " bytes" << endl;
+        if (deviceNeedsNand(deviceType) && nand.size != deviceGetNandSize(deviceType)) {
+            cerr << "invalid NAND size; expected " << deviceGetNandSize(deviceType) << " bytes"
+                 << endl;
             return false;
         }
 
@@ -223,9 +238,9 @@ namespace {
             sdCardInitializeWithData(sdLen / SD_SECTOR_SIZE, sdData.release(), key.c_str());
         }
 
-        SoC* soc = socInit(romInfo.GetDeviceType(), ramSize, nor.data, nor.size,
+        SoC* soc = socInit(deviceType, ramSize, nor.data, nor.size,
                            reinterpret_cast<uint8_t*>(nand.data), nand.size,
-                           options.gdbPort.value_or(0), deviceGetSocRev());
+                           options.gdbPort.value_or(0), deviceGetSocRev(deviceType));
 
         if (memory.data && memory.size > socGetMemoryData(soc).size) {
             cerr << "RAM size mismatch" << endl;
@@ -252,6 +267,15 @@ namespace {
             socSdInsert(soc);
         }
 
+        uint16_t netRefNum = 0xffff;
+        if (options.netNative &&
+            !syscall68k_SysLibFindByName(socGetSyscallDispatch(soc), "Net.lib", &netRefNum)) {
+            cerr << "could not locate Net.lib in the restored Palm OS session" << endl;
+            return false;
+        }
+        netlibConfigure(options.netNative, options.traceNetlib, netRefNum);
+        if (options.netNative) cerr << "native NetLib redirection enabled for refnum " << netRefNum << endl;
+
         AudioQueue* audioQueue = audioQueueCreate(AUDIO_QUEUE_SIZE);
         socSetAudioQueue(soc, audioQueue);
 
@@ -259,7 +283,7 @@ namespace {
         mainLoop.SetCyclesPerSecondLimit(options.mips * 1000000);
 
         DeviceDisplayConfiguration displayConfiguration;
-        deviceGetDisplayConfiguration(romInfo.GetDeviceType(), &displayConfiguration);
+        deviceGetDisplayConfiguration(deviceType, &displayConfiguration);
 
         Rotation rotation = Rotation::portrait_0;
         const int scale = options.smallWindow ? 1 : 2;
@@ -279,7 +303,11 @@ namespace {
         commands::Register();
         cli::Start(options.script);
         commands::Context commandContext{
-            .soc = soc, .mainLoop = mainLoop, .audioDriver = audioDriver, .rotation = rotation};
+            .soc = soc,
+            .mainLoop = mainLoop,
+            .audioDriver = audioDriver,
+            .renderer = sdlRenderer.get(),
+            .rotation = rotation};
 
         uint64_t lastSpeedDump = timestampUsec();
 
@@ -314,6 +342,7 @@ namespace {
             const int64_t timesliceRemaining =
                 mainLoop.GetTimesliceSizeUsec() - static_cast<int64_t>(timestampUsec() - now);
 
+            commands::ProcessPendingInput(commandContext);
             if (cli::Execute(&commandContext)) break;
 
             if (commandContext.rotation != rotation) {
@@ -323,6 +352,7 @@ namespace {
                 sdlResizeWindow(window, displayConfiguration, scale, rotation);
 
                 sdlRenderer = make_unique<SdlRenderer>(window, soc, scale, rotation);
+                commandContext.renderer = sdlRenderer.get();
                 sdlEventHandler.SetRotation(rotation);
 
                 socSetFramebufferDirty(soc);
@@ -333,6 +363,7 @@ namespace {
 
         audioDriver.Pause();
         cli::Stop();
+        netlibReset();
 
         return true;
     }
@@ -342,11 +373,16 @@ namespace {
 int main(int argc, const char** argv) {
     argparse::ArgumentParser program("cp-uarm");
 
-    program.add_description("cp-uarm emulates a Palm Tungsten E2");
+    program.add_description("cp-uarm emulates ARM Palm OS handhelds");
 
     program.add_argument("nor_or_session").help("NOR rom or saved session").required();
 
     program.add_argument("--nand", "-n").help("NAND rom file").metavar("<nand file>");
+
+    program.add_argument("--device")
+        .help("force device profile (auto, e2, zire72, or tx)")
+        .metavar("<device>")
+        .default_value(string("auto"));
 
     program.add_argument("--sd", "-s").help("SD card file").metavar("<SD card file>");
 
@@ -358,6 +394,16 @@ int main(int argc, const char** argv) {
 
     program.add_argument("--no-sound", "-q")
         .help("start with audio off")
+        .default_value(false)
+        .implicit_value(true);
+
+    program.add_argument("--net-native")
+        .help("redirect Palm NetLib TCP sockets to native host sockets")
+        .default_value(false)
+        .implicit_value(true);
+
+    program.add_argument("--trace-netlib")
+        .help("trace redirected NetLib calls")
         .default_value(false)
         .implicit_value(true);
 
@@ -401,7 +447,16 @@ int main(int argc, const char** argv) {
                        .disableAudio = program.get<bool>("--no-sound"),
                        .script = program.present("--script"),
                        .ramSize = program.present<unsigned int>("--ram-size"),
-                       .smallWindow = program.get<bool>("--small-window")};
+                       .smallWindow = program.get<bool>("--small-window"),
+                       .netNative = program.get<bool>("--net-native"),
+                       .traceNetlib = program.get<bool>("--trace-netlib"),
+                       .device = program.get<string>("--device")};
+
+    if (options.device != "auto" && options.device != "e2" && options.device != "zire72" &&
+        options.device != "tx") {
+        cerr << "unsupported device profile: " << options.device << endl;
+        exit(1);
+    }
 
     logEnable();
 

@@ -31,7 +31,7 @@ struct NandSpecs {
     uint8_t pagesPerBlockLg2;
     uint8_t flags;
     uint8_t devIdLen;
-    uint8_t devId[2];
+    uint8_t devId[6];
 };
 
 struct NAND *nandInit(uint8_t *nandContent, const struct MemoryBuffer *pageBuffer,

@@ -16,6 +16,7 @@
 #include "encoding.h"
 #include "rom_info5.h"
 #include "sdcard.h"
+#include "syscall_dispatch.h"
 #include "system_state.h"
 
 using namespace std;
@@ -98,7 +99,7 @@ bool Uarm::Launch(unsigned int romSize, void* romData) {
     }
 
     soc = socInit(deviceType, ramSize, romData, romSize, nandData ? nandData : nandStub.get(),
-                  nandData ? nandSize : NAND_SIZE, 0, deviceGetSocRev());
+                  nandData ? nandSize : NAND_SIZE, 0, deviceGetSocRev(deviceType));
 
     audioQueue = audioQueueCreate(AUDIO_QUEUE_SIZE);
     socSetAudioQueue(soc, audioQueue);
@@ -133,7 +134,12 @@ bool Uarm::Launch(unsigned int romSize, void* romData) {
     return true;
 }
 
-double Uarm::Cycle(uint64_t now) { return mainLoop->Cycle(now); }
+double Uarm::Cycle(uint64_t now) {
+    const double result = mainLoop->Cycle(now);
+    ProcessPendingKey();
+
+    return result;
+}
 
 void* Uarm::GetFrame() { return socGetPendingFrame(soc); }
 
@@ -160,6 +166,22 @@ uint64_t Uarm::GetTimestampUsec() { return timestampUsec(); }
 void Uarm::KeyDown(int key) { socKeyDown(soc, (enum KeyId)key); }
 
 void Uarm::KeyUp(int key) { socKeyUp(soc, (enum KeyId)key); }
+
+void Uarm::QueueKey(uint16_t key) {
+    if (key != 0) pendingKeys.push_back(key);
+}
+
+void Uarm::ProcessPendingKey() {
+    if (pendingKeys.empty()) return;
+
+    SyscallDispatch* sd = socGetSyscallDispatch(soc);
+    if (!syscallDispatchM68kSupport(sd) || syscallDispatchInProgress(sd) ||
+        !syscallDispatchPrepare(sd))
+        return;
+
+    if (syscall68k_EvtEnqueueKey(sd, SC_EXECUTE_FULL, pendingKeys.front(), 0, 0) == 0)
+        pendingKeys.pop_front();
+}
 
 uint32_t Uarm::PendingSamples() { return audioQueuePendingSamples(audioQueue); }
 

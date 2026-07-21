@@ -98,6 +98,16 @@ struct WM9712L {
 
     struct AudioQueue *audioQueue;
 
+    struct ToneSegment {
+        uint16_t frequency;
+        uint16_t durationMs;
+    } toneSegments[8];
+    size_t toneSegmentCount;
+    size_t toneSegmentIndex;
+    uint32_t tonePhase;
+    uint32_t toneSamplesRemaining;
+    int16_t toneAmplitude;
+
     template <typename T>
     void DoSaveLoad(T &chunkHelper) {
         chunkHelper.DoBuffer16(digiRegs, sizeof(digiRegs) >> 1)
@@ -122,8 +132,38 @@ struct WM9712L {
 };
 
 static void wm9712LprvGpioRecalc(struct WM9712L *wm) {
-    if (wm->penDownPin >= 0)
-        socGpioSetState(wm->gpio, wm->penDownPin, (wm->gpioSharing & 8) ? false : wm->penDown);
+    if (wm->penDownPin < 0) return;
+
+    // GPIO3 can expose PENDOWN directly. Palm's PXA270 devices instead use the
+    // codec's dedicated GPIO2/IRQ output, with virtual GPIO13 as the source.
+    bool output = false;
+    if (!(wm->gpioSharing & 0x0004)) {
+        // Palm masks GW13 while a stroke is being sampled, but still needs the
+        // opposite-polarity pen-up transition to end control tracking. Model
+        // that transition on the dedicated IRQ output even during the mask.
+        const bool penIrqEnabled = wm->addFunc1 & 0x0002;
+        output = penIrqEnabled && (wm->gpioStatus & 0x2000);
+        if (wm->addFunc1 & 0x0001) output = !output;
+    } else if (!(wm->gpioSharing & 0x0008)) {
+        output = wm->penDown;
+    }
+
+    socGpioSetState(wm->gpio, wm->penDownPin, output);
+}
+
+static void wm9712LprvUpdatePenGpio(struct WM9712L *wm, bool oldPenDown) {
+    const uint16_t bit = 0x2000;
+    const bool activeHigh = wm->gpioPolTyp & bit;
+    const bool oldActive = oldPenDown == activeHigh;
+    const bool active = wm->penDown == activeHigh;
+
+    if (wm->gpioSticky & bit) {
+        if (active && !oldActive) wm->gpioStatus |= bit;
+    } else if (active) {
+        wm->gpioStatus |= bit;
+    } else {
+        wm->gpioStatus &= ~bit;
+    }
 }
 
 static bool wm9712LprvCodecRegR(void *userData, uint32_t regAddr, uint16_t *regValP) {
@@ -353,22 +393,33 @@ static bool wm9712LprvCodecRegW(void *userData, uint32_t regAddr, uint16_t val) 
 
         case GPIOCFG:
             wm->gpioCfg = val;
+            wm9712LprvGpioRecalc(wm);
             break;
 
         case GPIOPOLTYP:
+        {
+            const bool oldActive = wm->penDown == !!(wm->gpioPolTyp & 0x2000);
             wm->gpioPolTyp = val;
+            wm9712LprvUpdatePenGpio(wm, oldActive == !!(wm->gpioPolTyp & 0x2000));
+            wm9712LprvGpioRecalc(wm);
             break;
+        }
 
         case GPIOSTICKY:
             wm->gpioSticky = val;
+            wm9712LprvUpdatePenGpio(wm, wm->penDown);
             break;
 
         case GPIOWAKE:
             wm->gpioWake = val;
+            wm9712LprvGpioRecalc(wm);
             break;
 
         case GPIOSTA:
-            wm->gpioStatus = val;
+            // Sticky input bits are cleared by writing zero, not overwritten.
+            wm->gpioStatus &= val;
+            wm9712LprvUpdatePenGpio(wm, wm->penDown);
+            wm9712LprvGpioRecalc(wm);
             break;
 
         case GPIOSHARE:
@@ -378,6 +429,7 @@ static bool wm9712LprvCodecRegW(void *userData, uint32_t regAddr, uint16_t val) 
 
         case ADDFUNC1:
             wm->addFunc1 = val;
+            wm9712LprvGpioRecalc(wm);
             break;
 
         case VENDORTEST:
@@ -409,6 +461,12 @@ static bool wm9712LprvUnusedRegR(void *userData, uint32_t regAddr, uint16_t *reg
 }
 
 static bool wm9712LprvUnusedRegW(void *userData, uint32_t regAddr, uint16_t val) { return false; }
+
+static bool wm9712LprvHaveModemOutSample(struct WM9712L *wm, uint32_t *sampP);
+
+static bool wm9712LprvModemFifoR(void *userData, uint32_t *sampP) {
+    return wm9712LprvHaveModemOutSample((struct WM9712L *)userData, sampP);
+}
 
 struct WM9712L *wm9712LInit(struct SocAC97 *ac97, struct SocGpio *gpio, int8_t penDownPin) {
     struct WM9712L *wm = (struct WM9712L *)malloc(sizeof(*wm));
@@ -451,11 +509,45 @@ struct WM9712L *wm9712LInit(struct SocAC97 *ac97, struct SocGpio *gpio, int8_t p
     socAC97clientAdd(ac97, Ac97PrimaryAudio, wm9712LprvCodecRegR, wm9712LprvCodecRegW, wm);
     socAC97clientAdd(ac97, Ac97SecondaryAudio, wm9712LprvUnusedRegR, wm9712LprvUnusedRegW, wm);
     socAC97clientAdd(ac97, Ac97PrimaryModem, wm9712LprvUnusedRegR, wm9712LprvUnusedRegW, wm);
+    socAC97clientSetFifoCallbacks(ac97, Ac97PrimaryModem, wm9712LprvModemFifoR, NULL);
 
     return wm;
 }
 
+static int16_t wm9712LprvClampSample(int32_t sample) {
+    if (sample > INT16_MAX) return INT16_MAX;
+    if (sample < INT16_MIN) return INT16_MIN;
+    return sample;
+}
+
+static void wm9712LprvStartToneSegment(struct WM9712L *wm) {
+    if (wm->toneSegmentIndex >= wm->toneSegmentCount) return;
+
+    wm->tonePhase = 0;
+    wm->toneSamplesRemaining =
+        44100 * wm->toneSegments[wm->toneSegmentIndex].durationMs / 1000;
+}
+
 static void wm9712LprvNewAudioPlaybackSample(struct WM9712L *wm, uint32_t samp) {
+    if (wm->toneSegmentIndex < wm->toneSegmentCount) {
+        const uint16_t frequency = wm->toneSegments[wm->toneSegmentIndex].frequency;
+        int16_t toneSample = 0;
+        if (frequency) {
+            wm->tonePhase += frequency;
+            if (wm->tonePhase >= 44100) wm->tonePhase -= 44100;
+            toneSample = wm->tonePhase < 22050 ? wm->toneAmplitude : -wm->toneAmplitude;
+        }
+
+        const int16_t left = wm9712LprvClampSample((int16_t)(samp & 0xffff) + toneSample);
+        const int16_t right = wm9712LprvClampSample((int16_t)(samp >> 16) + toneSample);
+        samp = (uint16_t)left | ((uint32_t)(uint16_t)right << 16);
+
+        if (--wm->toneSamplesRemaining == 0) {
+            ++wm->toneSegmentIndex;
+            wm9712LprvStartToneSegment(wm);
+        }
+    }
+
     if (wm->audioQueue) audioQueuePush(wm->audioQueue, samp);
 }
 
@@ -528,6 +620,8 @@ static bool wm9712LprvHaveModemOutSample(struct WM9712L *wm, uint32_t *sampP) {
     // it anyways, plus this is callback for modem data (slot5)
     if ((wm->digiRegs[0] & 0x08) && (wm->digiRegs[0] & 0x07)) return false;
 
+    if ((wm->digiRegs[1] & 0xc000) != 0xc000) return false;
+
     // if we have unread data, send it and do nothing else
     if (wm->numUnreadDatas) retVal = wm->otherTwo[2 - wm->numUnreadDatas--];
     // else, if needed do a sampling (poll is set or continuous is set and pdet is off or pen is
@@ -568,15 +662,16 @@ static bool wm9712LprvHaveModemOutSample(struct WM9712L *wm, uint32_t *sampP) {
     else
         return false;
 
+    // The conversion result is always stored in DIGI_RES. Slot mode additionally
+    // exposes the same word on the selected AC-Link slot.
+    wm->digiRegs[2] = retVal;
+
     // provide ret val (not necessarily in the slot)
     if (wm->digiRegs[0] & 0x08) {
-        // fprintf(stderr, "touch reply (slot) 0x%04x (%s %u %u)\n", retVal, (retVal & 0x8000) ?
-        // "DN" : "UP", (retVal >> 12) & 7, retVal & 0xfff);
         *sampP = retVal | (wm->penDown ? 0x8000 : 0);
         return true;
     }
 
-    wm->digiRegs[2] = retVal;
     return false;
 }
 
@@ -610,23 +705,45 @@ void wm9712LsetAuxVoltage(struct WM9712L *wm, enum WM9712LauxPin which, uint32_t
 void wm9712LsetPen(struct WM9712L *wm, int16_t x, int16_t y,
                    int16_t press)  // raw ADC values, negative for pen up
 {
+    const bool oldPenDown = wm->penDown;
+    wm->numUnreadDatas = 0;
+    wm->haveUnreadPenData = false;
     if (x >= 0 && y >= 0 && press >= 0) {
         wm->penX = x;
         wm->penY = y;
         wm->penZ = press;
         wm->penDown = true;
+        // PRP=01 is the WM9712 wake-on-pen mode. The codec automatically
+        // powers the digitizer and changes PRP to 11 when contact is detected.
+        if ((wm->digiRegs[1] & 0xc000) == 0x4000) wm->digiRegs[1] |= 0x8000;
     } else {
         wm->penX = 0x3fff;
         wm->penY = 0x3fff;
         wm->penZ = 0;
         wm->penDown = false;
+        wm->digiRegs[0] |= 0x8000;
     }
 
+    wm9712LprvUpdatePenGpio(wm, oldPenDown);
     wm9712LprvGpioRecalc(wm);
 }
 
 void wm9712LsetAudioQueue(struct WM9712L *wm, struct AudioQueue *audioQueue) {
     wm->audioQueue = audioQueue;
+}
+
+void wm9712LplayToneSequence(struct WM9712L *wm, const uint16_t *frequencies,
+                             const uint16_t *durationsMs, size_t count, int16_t amplitude) {
+    wm->toneSegmentCount = count < 8 ? count : 8;
+    wm->toneSegmentIndex = 0;
+    wm->toneAmplitude = amplitude;
+
+    for (size_t i = 0; i < wm->toneSegmentCount; ++i) {
+        wm->toneSegments[i].frequency = frequencies[i];
+        wm->toneSegments[i].durationMs = durationsMs[i];
+    }
+
+    wm9712LprvStartToneSegment(wm);
 }
 
 template <typename T>
@@ -646,6 +763,9 @@ void wm9712Load(struct WM9712L *wm, T &loader) {
     LoadChunkHelper helper(*chunk);
     wm->DoSaveLoad(helper);
 
+    wm->toneSegmentCount = 0;
+    wm->toneSegmentIndex = 0;
+    wm->toneSamplesRemaining = 0;
     wm9712LsetPen(wm, 0, 0, -1);
 }
 

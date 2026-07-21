@@ -58,6 +58,7 @@ struct Options {
     optional<string> mountImage;
     DebuggerConfiguration debuggerConfiguration;
     bool smallWindow;
+    double emulationSpeed;
 };
 
 void handleSuspend() {
@@ -211,18 +212,21 @@ void run(const Options& options) {
     initSDL();
     recreateWindow(window, renderer, scale, options.smallWindow);
 
-    unique_ptr<MainLoop> mainLoop = make_unique<MainLoop>(window, renderer, scale);
+    unique_ptr<MainLoop> mainLoop =
+        make_unique<MainLoop>(window, renderer, scale, options.emulationSpeed);
 
     commands::Register();
     cli::Start(options.scriptFile);
-    commands::Context commandContext = {.debugger = gDebugger, .gdbStub = gdbStub};
+    commands::Context commandContext = {
+        .debugger = gDebugger, .gdbStub = gdbStub, .mainLoop = mainLoop.get()};
 
     while (mainLoop->IsRunning()) {
         if (gSession->GetDevice().GetScreenDimensions() != screenDimensionsKind) {
             screenDimensionsKind = gSession->GetDevice().GetScreenDimensions();
 
             recreateWindow(window, renderer, scale, options.smallWindow);
-            mainLoop = make_unique<MainLoop>(window, renderer, scale);
+            mainLoop = make_unique<MainLoop>(window, renderer, scale, options.emulationSpeed);
+            commandContext.mainLoop = mainLoop.get();
         }
 
         mainLoop->Cycle();
@@ -350,6 +354,12 @@ int main(int argc, const char** argv) {
         .default_value(false)
         .implicit_value(true);
 
+    program.add_argument("--speed")
+        .help("multiply the emulated CPU clock")
+        .metavar("<factor>")
+        .default_value(1.0)
+        .scan<'g', double>();
+
     try {
         program.parse_args(argc, argv);
     } catch (const bad_device_id& e) {
@@ -384,6 +394,11 @@ int main(int argc, const char** argv) {
     options.proxyInsecure = program.get<bool>("--proxy-insecure");
     options.proxyCa = program.present("--proxy-ca");
     options.smallWindow = program.get<bool>("--small-window");
+    options.emulationSpeed = program.get<double>("--speed");
+    if (options.emulationSpeed <= 0) {
+        cerr << "speed factor must be positive" << endl;
+        exit(1);
+    }
 
 #ifdef ENABLE_DEBUGGER
     if (auto port = program.present<unsigned int>("--listen"))

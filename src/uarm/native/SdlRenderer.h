@@ -3,6 +3,9 @@
 
 #include <SDL.h>
 
+#include <cstdint>
+#include <vector>
+
 #include "Rotation.h"
 #include "SoC.h"
 #include "device.h"
@@ -13,6 +16,7 @@ class SdlRenderer {
     ~SdlRenderer();
 
     void Draw(bool forceRedraw);
+    bool SaveScreenshot(const char* path);
 
    private:
     void DrawSilkscreen();
@@ -26,6 +30,7 @@ class SdlRenderer {
 
     bool frameTextureValid{false};
     bool lcdEnabled{true};
+    std::vector<uint32_t> lastFrame;
 
     SoC* soc{nullptr};
 

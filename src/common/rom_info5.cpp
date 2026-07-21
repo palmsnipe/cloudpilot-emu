@@ -11,6 +11,7 @@ using namespace std;
 namespace {
     constexpr uint32_t HAL_ID_DMITRY_TUNGSTEN_E3 = 'DmGR';
     constexpr uint32_t HAL_ID_TUNGSTEN_E2 = 'hspr';
+    constexpr uint32_t HAL_ID_ZIRE72 = 'aZ72';
     constexpr uint32_t COMPANY_ID_PALM = 'Palm';
 
     constexpr uint32_t SIGNATURE = 0xfeedbeef;
@@ -35,6 +36,9 @@ namespace {
 
             case deviceTypeFrankenE2:
                 return "Tungsten E3 / Dmitry's Frankenpilot";
+
+            case deviceTypeZire72:
+                return "Zire 72";
 
             default:
                 return "unknown";
@@ -68,6 +72,8 @@ uint32_t RomInfo5::GetCompanyId() const { return companyId; }
 uint32_t RomInfo5::GetHalId() const { return halId; }
 
 uint32_t RomInfo5::GetRecommendedRamSize() const {
+    if (GetDeviceType() == deviceTypeZire72) return 32ul << 20;
+
     return IsDmitryPatched() ? (32ul << 20) : (16ul << 20);
 }
 
@@ -81,6 +87,8 @@ DeviceType5 RomInfo5::GetDeviceType() const {
     if (companyId == COMPANY_ID_PALM && halId == HAL_ID_DMITRY_TUNGSTEN_E3) {
         return deviceTypeFrankenE2;
     }
+
+    if (companyId == COMPANY_ID_PALM && halId == HAL_ID_ZIRE72) return deviceTypeZire72;
 
     return deviceTypeInvalid;
 }

@@ -3,6 +3,7 @@
 #include <stdio.h>
 
 #include "CPU.h"
+#include "SoC.h"
 #include "stdlib.h"
 #include "syscall.h"
 #include "system_state.h"
@@ -13,7 +14,18 @@ struct PatchContext {
     struct ArmCpu* cpu;
     struct SyscallDispatch* sd;
     struct SystemState* systemState;
+    enum DeviceType5 deviceType;
+    struct SoC* soc;
 };
+
+static bool headpatch_SndPlaySystemSound(void* ctx, uint32_t syscall, uint32_t* registers) {
+    struct PatchContext* patchContext = ctx;
+    if (patchContext->deviceType != deviceTypeZire72) return true;
+
+    socPlaySystemSound(patchContext->soc, registers[0]);
+    registers[0] = 0;
+    return false;
+}
 
 static bool headpatch_SysSetAutoOffTime(void* ctx, uint32_t syscall, uint32_t* registers) {
     fprintf(stderr, "overriding auto off %u -> 0\n", registers[0]);
@@ -24,24 +36,31 @@ static bool headpatch_SysSetAutoOffTime(void* ctx, uint32_t syscall, uint32_t* r
 
 static bool headpatch_PenRawToScreen(void* ctx, uint32_t syscall, uint32_t* registers) {
     struct PatchContext* patchContext = ctx;
+    if (patchContext->deviceType == deviceTypeTX) return true;
 
     const uint32_t pointP = registers[0];
     int16_t x, y;
 
     cpuMemOpExternal(patchContext->cpu, &x, pointP, 2, false);
     cpuMemOpExternal(patchContext->cpu, &y, pointP + 2, 2, false);
-
-    if (x != 0x3fff) x = (x - 280) / 10;
-    if (y != 0x3fff) y = (y - 210) / 7;
+    if (patchContext->deviceType == deviceTypeZire72) {
+        if (x != -1 && x != 0x3fff) x = (3775 - x) / 9;
+        if (y != -1 && y != 0x3fff) y = (y - 295) / 8;
+    } else {
+        if (x != -1 && x != 0x3fff) x = (x - 280) / 10;
+        if (y != -1 && y != 0x3fff) y = (y - 210) / 7;
+    }
 
     cpuMemOpExternal(patchContext->cpu, &x, pointP, 2, true);
     cpuMemOpExternal(patchContext->cpu, &y, pointP + 2, 2, true);
+    registers[0] = 0;
 
     return false;
 }
 
 static bool headpatch_PenScreenToRaw(void* ctx, uint32_t syscall, uint32_t* registers) {
     struct PatchContext* patchContext = ctx;
+    if (patchContext->deviceType == deviceTypeTX) return true;
 
     const uint32_t pointP = registers[0];
     int16_t x, y;
@@ -49,11 +68,17 @@ static bool headpatch_PenScreenToRaw(void* ctx, uint32_t syscall, uint32_t* regi
     cpuMemOpExternal(patchContext->cpu, &x, pointP, 2, false);
     cpuMemOpExternal(patchContext->cpu, &y, pointP + 2, 2, false);
 
-    if (x != 0x3fff) x = 280 + x * 10;
-    if (y != 0x3fff) y = 210 + y * 7;
+    if (patchContext->deviceType == deviceTypeZire72) {
+        if (x != -1 && x != 0x3fff) x = 3775 - x * 9;
+        if (y != -1 && y != 0x3fff) y = 295 + y * 8;
+    } else {
+        if (x != -1 && x != 0x3fff) x = 280 + x * 10;
+        if (y != -1 && y != 0x3fff) y = 210 + y * 7;
+    }
 
     cpuMemOpExternal(patchContext->cpu, &x, pointP, 2, true);
     cpuMemOpExternal(patchContext->cpu, &y, pointP + 2, 2, true);
+    registers[0] = 0;
 
     return false;
 }
@@ -90,11 +115,14 @@ static void tailpatch_uiInitialize(void* ctx, uint32_t syscall,
 
 struct PatchContext* registerPatches(struct PatchDispatch* patchDispatch,
                                      struct SyscallDispatch* syscallDispatch, struct ArmCpu* cpu,
-                                     struct SystemState* systemState) {
+                                     struct SystemState* systemState,
+                                     enum DeviceType5 deviceType, struct SoC* soc) {
     struct PatchContext* ctx = (struct PatchContext*)malloc(sizeof(struct PatchContext));
     ctx->cpu = cpu;
     ctx->sd = syscallDispatch;
     ctx->systemState = systemState;
+    ctx->deviceType = deviceType;
+    ctx->soc = soc;
 
     patchDispatchAddPatch(patchDispatch, SYSCALL_SYS_SET_AUTO_OFF_TIME, headpatch_SysSetAutoOffTime,
                           NULL, ctx);
@@ -104,6 +132,10 @@ struct PatchContext* registerPatches(struct PatchDispatch* patchDispatch,
 
     patchDispatchAddPatch(patchDispatch, SYSCALL_HAL_PEN_SCREEN_TO_RAW, headpatch_PenScreenToRaw,
                           NULL, ctx);
+
+    patchDispatchAddPatch(patchDispatch, SYSCALL_SND_PLAY_SYSTEM_SOUND,
+                          headpatch_SndPlaySystemSound, NULL, ctx);
+
 
     patchDispatchAddPatch(patchDispatch, SYSCALL_SYS_SLEEP, headpatch_SysSleep, NULL, ctx);
 

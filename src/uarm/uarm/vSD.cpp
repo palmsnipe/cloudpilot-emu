@@ -374,10 +374,19 @@ enum SdReplyType vsdCommand(struct VSD *vsd, uint8_t cmd, uint32_t param,
             break;
 
         case 13:
-            if (wasAcmd)
-                // XXX: ACMD13 exists
-                replTyp = vsdRejectCmd(vsd, cmd, param, reply, InvalidInCurrentState, wasAcmd);
-            else if (vsd->state != StateStby && vsd->state != StateTran &&
+            if (wasAcmd) {
+                if (vsd->state != StateTran) {
+                    replTyp =
+                        vsdRejectCmd(vsd, cmd, param, reply, InvalidInCurrentState, wasAcmd);
+                } else {
+                    memset(vsd->curBuf, 0, sizeof(vsd->curBuf));
+                    vsd->curBuf[0] = 0x80;  // 4-bit data bus selected by the preceding ACMD6
+                    vsd->bufIsData = false;
+                    vsd->curBufLen = 64;
+                    vsd->state = StateData;
+                    replTyp = vsdPrepareR1resp(vsd, cmd, reply, 0, 0);
+                }
+            } else if (vsd->state != StateStby && vsd->state != StateTran &&
                      vsd->state != StateData && vsd->state != StateRcv && vsd->state != StatePrg &&
                      vsd->state != StateDis)
                 replTyp = vsdRejectCmd(vsd, cmd, param, reply, InvalidInCurrentState, wasAcmd);
@@ -642,7 +651,8 @@ enum SdDataReplyType vsdDataXferBlockFromCard(struct VSD *vsd, void *data, uint3
         else
             vsd->state = StateTran;
     } else {
-        memcpy(data, vsd->curBuf, blockSz);
+        memset(data, 0, blockSz);
+        memcpy(data, vsd->curBuf, blockSz < sizeof(vsd->curBuf) ? blockSz : sizeof(vsd->curBuf));
         vsd->state = StateTran;
     }
 

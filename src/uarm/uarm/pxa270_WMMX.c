@@ -159,15 +159,15 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
     uint_fast32_t tf32;
     uint64_t tmp;
 
+    if (cp1) {
+        if (CRm < 8 || CRm >= 12) return false;
+        by = wmmx->wCGR[CRm - 8];
+    } else {
+        by = wmmx->wR[CRm].v8[ACCESS_REG_8(0)];
+    }
+
     switch (op1) {
         case 0b0100:  // WSRA.h
-            if (!cp1)
-                by = wmmx->wR[CRm].v8[ACCESS_REG_8(0)];
-            else if (CRm >= 4)
-                return false;
-            else
-                by = wmmx->wCGR[CRm];
-
             wmmx->wCASF = 0;
             for (i = 0; i < 4; i++) {
                 wmmx->wR[CRd].v16[ACCESS_REG_16(i)] = tf16 =
@@ -180,13 +180,6 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             break;
 
         case 0b1000:  // WSRA.w
-            if (!cp1)
-                by = wmmx->wR[CRm].v8[ACCESS_REG_8(0)];
-            else if (CRm >= 4)
-                return false;
-            else
-                by = wmmx->wCGR[CRm];
-
             wmmx->wCASF = 0;
             for (i = 0; i < 2; i++) {
                 wmmx->wR[CRd].v32[ACCESS_REG_32(i)] = tf32 =
@@ -199,26 +192,12 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             break;
 
         case 0b1100:  // WSRA.d
-            if (!cp1)
-                by = wmmx->wR[CRm].v8[ACCESS_REG_8(0)];
-            else if (CRm >= 4)
-                return false;
-            else
-                by = wmmx->wCGR[CRm];
-
             wmmx->wR[CRd].v64 = tmp = wmmx->wR[CRn].s64 >> by;
             pxa270wmmxPrvSetFlagsForLogical64(wmmx, tmp);
             pxa270wmmxPrvDataRegsChanged(wmmx);
             break;
 
         case 0b0101:  // WSLL.h
-            if (!cp1)
-                by = wmmx->wR[CRm].v8[ACCESS_REG_8(0)];
-            else if (CRm >= 4)
-                return false;
-            else
-                by = wmmx->wCGR[CRm];
-
             wmmx->wCASF = 0;
             for (i = 0; i < 4; i++) {
                 wmmx->wR[CRd].v16[ACCESS_REG_16(i)] = tf16 = wmmx->wR[CRn].v16[ACCESS_REG_16(i)]
@@ -231,13 +210,6 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             break;
 
         case 0b1001:  // WSLL.w
-            if (!cp1)
-                by = wmmx->wR[CRm].v8[ACCESS_REG_8(0)];
-            else if (CRm >= 4)
-                return false;
-            else
-                by = wmmx->wCGR[CRm];
-
             wmmx->wCASF = 0;
             for (i = 0; i < 2; i++) {
                 wmmx->wR[CRd].v32[ACCESS_REG_32(i)] = tf32 = wmmx->wR[CRn].v32[ACCESS_REG_32(i)]
@@ -250,26 +222,12 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             break;
 
         case 0b1101:  // WSLL.d
-            if (!cp1)
-                by = wmmx->wR[CRm].v8[ACCESS_REG_8(0)];
-            else if (CRm >= 4)
-                return false;
-            else
-                by = wmmx->wCGR[CRm];
-
             wmmx->wR[CRd].v64 = tmp = wmmx->wR[CRn].v64 << by;
             pxa270wmmxPrvSetFlagsForLogical64(wmmx, tmp);
             pxa270wmmxPrvDataRegsChanged(wmmx);
             break;
 
         case 0b0110:  // WSRL.h
-            if (!cp1)
-                by = wmmx->wR[CRm].v8[ACCESS_REG_8(0)];
-            else if (CRm >= 4)
-                return false;
-            else
-                by = wmmx->wCGR[CRm];
-
             wmmx->wCASF = 0;
             for (i = 0; i < 4; i++) {
                 wmmx->wR[CRd].v16[ACCESS_REG_16(i)] = tf16 =
@@ -282,13 +240,6 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             break;
 
         case 0b1010:  // WSRL.w
-            if (!cp1)
-                by = wmmx->wR[CRm].v8[ACCESS_REG_8(0)];
-            else if (CRm >= 4)
-                return false;
-            else
-                by = wmmx->wCGR[CRm];
-
             wmmx->wCASF = 0;
             for (i = 0; i < 2; i++) {
                 wmmx->wR[CRd].v32[ACCESS_REG_32(i)] = tf32 =
@@ -301,26 +252,12 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             break;
 
         case 0b1110:  // WSRL.d
-            if (!cp1)
-                by = wmmx->wR[CRm].v8[ACCESS_REG_8(0)];
-            else if (CRm >= 4)
-                return false;
-            else
-                by = wmmx->wCGR[CRm];
-
             wmmx->wR[CRd].v64 = tmp = wmmx->wR[CRn].v64 >> by;
             pxa270wmmxPrvSetFlagsForLogical64(wmmx, tmp);
             pxa270wmmxPrvDataRegsChanged(wmmx);
             break;
 
         case 0b0111:  // WROR.h
-            if (!cp1)
-                by = wmmx->wR[CRm].v8[ACCESS_REG_8(0)];
-            else if (CRm >= 4)
-                return false;
-            else
-                by = wmmx->wCGR[CRm];
-
             wmmx->wCASF = 0;
             for (i = 0; i < 4; i++) {
                 if (by)
@@ -337,13 +274,6 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             break;
 
         case 0b1011:  // WROR.w
-            if (!cp1)
-                by = wmmx->wR[CRm].v8[ACCESS_REG_8(0)];
-            else if (CRm >= 4)
-                return false;
-            else
-                by = wmmx->wCGR[CRm];
-
             wmmx->wCASF = 0;
             for (i = 0; i < 2; i++) {
                 if (by)
@@ -360,13 +290,6 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             break;
 
         case 0b1111:  // WROR.d
-            if (!cp1)
-                by = wmmx->wR[CRm].v8[ACCESS_REG_8(0)];
-            else if (CRm >= 4)
-                return false;
-            else
-                by = wmmx->wCGR[CRm];
-
             if (by)
                 tmp = (wmmx->wR[CRn].v64 >> by) | (wmmx->wR[CRn].v64 << (64 - by));
             else
@@ -1930,7 +1853,7 @@ static bool pxa270wmmxPrvTwoReg(struct Pxa270wmmx *wmmx, bool cp1, struct ArmCpu
         pxa270wmmxPrvDataRegsChanged(wmmx);
     }
 
-    return false;
+    return true;
 }
 
 static bool pxa270wmmxPrvMemAccessControl(struct Pxa270wmmx *wmmx, struct ArmCpu *cpu, bool store,

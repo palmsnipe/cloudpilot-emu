@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 
@@ -45,6 +46,7 @@ class Uarm {
 
     void KeyDown(int key);
     void KeyUp(int key);
+    void QueueKey(uint16_t key);
 
     uint32_t PendingSamples();
     uint32_t* PopQueuedSamples();
@@ -124,6 +126,9 @@ class Uarm {
     AudioQueue* audioQueue{nullptr};
 
     std::unique_ptr<MainLoop> mainLoop;
+    std::deque<uint16_t> pendingKeys;
+
+    void ProcessPendingKey();
 
    private:
     Uarm(const Uarm&) = delete;

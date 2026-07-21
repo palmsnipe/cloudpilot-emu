@@ -1068,6 +1068,18 @@ static void execFn_invalid(struct ArmCpu *cpu, uint32_t instr) {
     fprintf(stderr, "Invalid instr 0x%08lx seen at 0x%08lx with CPSR 0x%08lx\n",
             (unsigned long)instr, (unsigned long)cpu->curInstrPC,
             (unsigned long)cpuPrvMaterializeCPSR(cpu));
+    fprintf(stderr, "ARM registers:");
+    for (unsigned i = 0; i < 16; ++i)
+        fprintf(stderr, " r%u=%08lx", i, (unsigned long)cpu->regs[i]);
+    fprintf(stderr, "\nNearby words:");
+    for (int offset = -32; offset <= 32; offset += 4) {
+        uint32_t word = 0;
+        uint_fast8_t fsr = 0;
+        uint32_t address = cpu->curInstrPC + offset;
+        if (cpuPrvMemOp<4>(cpu, &word, address, false, cpu->privileged, &fsr))
+            fprintf(stderr, " %08lx:%08lx", (unsigned long)address, (unsigned long)word);
+    }
+    fprintf(stderr, "\n");
 
     cpuPrvException(cpu, cpu->vectorBase + ARM_VECTOR_OFFT_UND, cpu->curInstrPC + (wasT ? 2 : 4),
                     ARM_SR_MODE_UND | ARM_SR_I);
@@ -1407,10 +1419,12 @@ template <bool wasT, bool link>
 static void execFn_bl_reg(struct ArmCpu *cpu, uint32_t instr) {
     if (table_conditions[((cpu->flags & 0xf0000000UL) >> 24) | (instr >> 28)]) return;
 
+    /* Read Rm before writing LR: BLX LR must branch to the old LR value. */
+    const uint32_t ea = cpuPrvGetReg<wasT>(cpu, instr & 0x0F);
     if (link)
         cpuPrvSetRegNotPC(cpu, REG_NO_LR,
                           cpu->curInstrPC + (wasT ? 3 : 4));  // save return value for BLX
-    cpuPrvSetPC(cpu, cpuPrvGetReg<wasT>(cpu, instr & 0x0F));
+    cpuPrvSetPC(cpu, ea);
 }
 
 template <bool wasT, bool spsr>

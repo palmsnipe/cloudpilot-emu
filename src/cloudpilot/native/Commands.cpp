@@ -18,8 +18,10 @@
 #include "EmMemory.h"
 #include "EmSession.h"
 #include "ExternalStorage.h"
+#include "MainLoop.h"
 #include "SessionImage.h"
 #include "StackDump.h"
+#include "SuspendManager.h"
 #include "ZipfileWalker.h"
 #include "md5.h"
 #include "util.h"
@@ -297,6 +299,64 @@ namespace {
              << flush;
     }
 
+    void CmdTap(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (args.size() != 2) return env.PrintUsage();
+
+        int x, y;
+        istringstream xStream(args[0]), yStream(args[1]);
+        xStream >> x;
+        yStream >> y;
+        if (xStream.fail() || !xStream.eof() || yStream.fail() || !yStream.eof())
+            return env.PrintUsage();
+
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        cout << (ctx->mainLoop->Tap(x, y) ? "tap queued" : "tap coordinates out of bounds")
+             << endl
+             << flush;
+    }
+
+    void CmdTypeText(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (args.size() != 1) return env.PrintUsage();
+
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        cout << (ctx->mainLoop->TypeText(args[0]) ? "text queued"
+                                                  : "text must be 1-20 ASCII characters")
+             << endl
+             << flush;
+    }
+
+    void CmdKeyCode(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (args.size() != 1) return env.PrintUsage();
+
+        int key;
+        istringstream keyStream(args[0]);
+        keyStream >> key;
+        if (keyStream.fail() || !keyStream.eof()) return env.PrintUsage();
+
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        cout << (ctx->mainLoop->QueueKey(key) ? "key queued"
+                                              : "key code must be between 1 and 65535")
+             << endl
+             << flush;
+    }
+
+    void CmdScreenshot(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (args.size() != 1) return env.PrintUsage();
+
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        cout << (ctx->mainLoop->SaveScreenshot(args[0].c_str()) ? "screenshot saved"
+                                                                : "failed to save screenshot")
+             << endl
+             << flush;
+    }
+
+    void CmdAutomationStatus(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (args.size() != 0) return env.PrintUsage();
+
+        cout << (SuspendManager::IsSuspended() ? "automation busy" : "automation ready") << endl
+             << flush;
+    }
+
     void CmdUnmount(vector<string> args, cli::CommandEnvironment& env, void* context) {
         if (args.size() > 0) return env.PrintUsage();
 
@@ -531,6 +591,25 @@ must match the current device - otherwise, the image will not display.)HELP",
          .usage = "launch <database>",
          .description = "Launch application.",
          .cmd = CmdLaunch},
+        {.name = "tap",
+         .usage = "tap <x> <y>",
+         .description = "Tap screen or silkscreen coordinates.",
+         .cmd = CmdTap},
+        {.name = "type-text",
+         .usage = "type-text <text>",
+         .description = "Queue ASCII text as PalmOS keyboard input.",
+         .cmd = CmdTypeText},
+        {.name = "key-code",
+         .usage = "key-code <1-65535>",
+         .description = "Queue one PalmOS keyboard character code.",
+         .cmd = CmdKeyCode},
+        {.name = "screenshot",
+         .usage = "screenshot <png_file>",
+         .description = "Save the LCD as a native-resolution PNG.",
+         .cmd = CmdScreenshot},
+        {.name = "automation-status",
+         .description = "Report whether command-driven app switching is safe.",
+         .cmd = CmdAutomationStatus},
         {.name = "unmount", .description = "Unmount card.", .cmd = CmdUnmount},
         {.name = "mount",
          .usage = "mount <image>",
