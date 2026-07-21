@@ -46,6 +46,7 @@
 #include "keys.h"
 #include "mem.h"
 #include "memory_buffer.h"
+#include "netlib.h"
 #include "pace_patch.h"
 #include "patch68k.h"
 #include "patch_dispatch.h"
@@ -552,6 +553,8 @@ void socReset(struct SoC *soc) {
     const bool pcmOutputEnabled = soc->enablePcmOutput;
     const bool cardInserted = soc->cardInserted;
     const uint64_t accumulatedTime = soc->scheduler->GetTime();
+
+    netlibReset();
 
     soc->pcmSuspended = false;
 

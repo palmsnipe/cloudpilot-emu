@@ -28,9 +28,11 @@
 #include "cputil.h"
 #include "device.h"
 #include "md5.h"
+#include "netlib.h"
 #include "rom_info5.h"
 #include "sdcard.h"
 #include "session/session_file5.h"
+#include "syscall_dispatch.h"
 
 using namespace std;
 
@@ -44,6 +46,8 @@ struct Options {
     optional<string> script;
     optional<unsigned int> ramSize;
     bool smallWindow;
+    bool netNative;
+    bool traceNetlib;
 };
 
 extern "C" int socExtSerialReadChar(void) { return CHAR_NONE; }
@@ -253,6 +257,15 @@ namespace {
             socSdInsert(soc);
         }
 
+        uint16_t netRefNum = 0xffff;
+        if (options.netNative &&
+            !syscall68k_SysLibFindByName(socGetSyscallDispatch(soc), "Net.lib", &netRefNum)) {
+            cerr << "could not locate Net.lib in the restored Palm OS session" << endl;
+            return false;
+        }
+        netlibConfigure(options.netNative, options.traceNetlib, netRefNum);
+        if (options.netNative) cerr << "native NetLib redirection enabled for refnum " << netRefNum << endl;
+
         AudioQueue* audioQueue = audioQueueCreate(AUDIO_QUEUE_SIZE);
         socSetAudioQueue(soc, audioQueue);
 
@@ -340,6 +353,7 @@ namespace {
 
         audioDriver.Pause();
         cli::Stop();
+        netlibReset();
 
         return true;
     }
@@ -365,6 +379,16 @@ int main(int argc, const char** argv) {
 
     program.add_argument("--no-sound", "-q")
         .help("start with audio off")
+        .default_value(false)
+        .implicit_value(true);
+
+    program.add_argument("--net-native")
+        .help("redirect Palm NetLib TCP sockets to native host sockets")
+        .default_value(false)
+        .implicit_value(true);
+
+    program.add_argument("--trace-netlib")
+        .help("trace redirected NetLib calls")
         .default_value(false)
         .implicit_value(true);
 
@@ -408,7 +432,9 @@ int main(int argc, const char** argv) {
                        .disableAudio = program.get<bool>("--no-sound"),
                        .script = program.present("--script"),
                        .ramSize = program.present<unsigned int>("--ram-size"),
-                       .smallWindow = program.get<bool>("--small-window")};
+                       .smallWindow = program.get<bool>("--small-window"),
+                       .netNative = program.get<bool>("--net-native"),
+                       .traceNetlib = program.get<bool>("--trace-netlib")};
 
     logEnable();
 
