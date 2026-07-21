@@ -42,6 +42,23 @@ namespace {
                 return keyInvalid;
         }
     }
+
+    uint16_t mapKeyboardNavigationKey(SDL_Keycode keysym) {
+        switch (keysym) {
+            case SDLK_LEFT:
+                return 0x001c;
+            case SDLK_RIGHT:
+                return 0x001d;
+            case SDLK_UP:
+                return 0x001e;
+            case SDLK_DOWN:
+                return 0x001f;
+            case SDLK_RETURN:
+                return '\n';
+            default:
+                return 0;
+        }
+    }
 }  // namespace
 
 SdlEventHandler::SdlEventHandler(struct SoC* soc, int scale,
@@ -97,6 +114,14 @@ void SdlEventHandler::HandleEvents() {
                     QueueKey(0x09);
                     break;
                 }
+                if (socGetDeviceType(soc) == deviceTypeZire72) {
+                    const uint16_t navigationKey =
+                        mapKeyboardNavigationKey(event.key.keysym.sym);
+                    if (navigationKey) {
+                        QueueKey(navigationKey);
+                        break;
+                    }
+                }
 
                 enum KeyId key = mapKey(event.key.keysym.sym);
                 if (key) socKeyDown(soc, key);
@@ -104,6 +129,9 @@ void SdlEventHandler::HandleEvents() {
             }
 
             case SDL_KEYUP: {
+                if (socGetDeviceType(soc) == deviceTypeZire72 &&
+                    mapKeyboardNavigationKey(event.key.keysym.sym))
+                    break;
                 enum KeyId key = mapKey(event.key.keysym.sym);
                 if (key) socKeyUp(soc, key);
                 break;
