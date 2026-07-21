@@ -425,6 +425,30 @@ namespace {
         cout << "tap queued" << endl << flush;
     }
 
+    void CmdStroke(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (args.size() < 4 || args.size() % 2 != 0) return env.PrintUsage();
+
+        vector<pair<int, int>> points;
+        for (size_t i = 0; i < args.size(); i += 2) {
+            int x, y;
+            istringstream sx(args[i]), sy(args[i + 1]);
+            sx >> x;
+            sy >> y;
+            if (sx.fail() || sy.fail() || x < 0 || x >= 320 || y < 0 || y >= 480)
+                return env.PrintUsage();
+            points.emplace_back(x, y);
+        }
+
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        ctx->pendingPenPoints.push_back(points.front());
+        for (size_t p = 1; p < points.size(); ++p)
+            for (int i = 1; i <= 4; ++i)
+                ctx->pendingPenPoints.emplace_back(
+                    points[p - 1].first + (points[p].first - points[p - 1].first) * i / 4,
+                    points[p - 1].second + (points[p].second - points[p - 1].second) * i / 4);
+        cout << "stroke queued" << endl << flush;
+    }
+
     void CmdTypeText(vector<string> args, cli::CommandEnvironment& env, void* context) {
         if (args.size() != 1) return env.PrintUsage();
 
@@ -538,6 +562,10 @@ namespace {
           .usage = "tap <x> <y>",
           .description = "Tap native Palm screen or silkscreen coordinates.",
           .cmd = CmdTap},
+         {.name = "stroke",
+          .usage = "stroke <x0> <y0> <x1> <y1> [x2 y2 ...]",
+          .description = "Queue a Palm pen stroke.",
+          .cmd = CmdStroke},
          {.name = "type-text",
           .usage = "type-text <text>",
           .description = "Queue ASCII text as PalmOS keyboard input.",
@@ -558,6 +586,18 @@ namespace {
 void commands::Register() { cli::AddCommands(commandList); }
 
 void commands::ProcessPendingInput(Context& context) {
+    if (!context.pendingPenPoints.empty()) {
+        const auto point = context.pendingPenPoints.front();
+        context.pendingPenPoints.pop_front();
+        socPenDown(context.soc, point.first, point.second);
+        context.penGestureActive = true;
+        return;
+    }
+    if (context.penGestureActive) {
+        socPenUp(context.soc);
+        context.penGestureActive = false;
+        return;
+    }
     if (context.pendingKeys.empty()) return;
 
     SyscallDispatch* sd = socGetSyscallDispatch(context.soc);

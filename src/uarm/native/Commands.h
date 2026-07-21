@@ -4,6 +4,7 @@
 #include <functional>
 #include <deque>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "MainLoop.h"
@@ -20,6 +21,8 @@ namespace commands {
         SdlRenderer* renderer;
         Rotation rotation;
         std::deque<uint16_t> pendingKeys;
+        std::deque<std::pair<int, int>> pendingPenPoints;
+        bool penGestureActive{false};
     };
 
     void Register();
