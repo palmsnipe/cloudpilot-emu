@@ -183,8 +183,9 @@ static bool socDmaPrvChannelDoBurst(
     uint32_t num = 4 << ((ch->CR >> 16) & 3);
 
     if (!each) {
-        fprintf(stderr, "DMA is on but WIDTH is misprogrammed\n");
-        uarmAbort();
+        ch->CSR |= 1;
+        socDmaPrvChannelStop(dma, ch);
+        return true;
     }
 
     // we never transfer more than there is left

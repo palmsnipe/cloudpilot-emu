@@ -123,8 +123,13 @@ static bool pxaCifAccess(void* userData, uint32_t pa, uint_fast8_t size, bool wr
             case kCicr0: {
                 const uint32_t previous = cif->registers[offset / 4];
                 cif->registers[offset / 4] = value;
-                if ((previous & kCicr0Enable) && !(value & kCicr0Enable))
+                if ((previous & kCicr0Enable) && !(value & kCicr0Enable)) {
                     cif->registers[kCisr / 4] |= kCisrQuickDisable;
+                    memset(cif->fifoBytes, 0, sizeof(cif->fifoBytes));
+                    cif->frameCooldown = 0;
+                    cif->frameComplete = false;
+                    cif->captureStarted = false;
+                }
                 if (value & kCicr0Disable) {
                     cif->registers[offset / 4] &= ~kCicr0Enable;
                     cif->registers[kCisr / 4] |= kCisrDisableDone;

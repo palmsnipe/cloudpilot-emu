@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
+#include <vector>
+
 #include "CPEndian.h"
 #include "SoC.h"
 #include "cputil.h"
@@ -33,8 +36,10 @@ struct PxaLcd {
 
     // registers
     uint32_t lccr0, lccr1, lccr2, lccr3, lccr4, lccr5, liicr, trgbr, tcr;
+    uint32_t ovl1c1, ovl1c2, ovl2c1, ovl2c2;
     uint32_t fbr[7], fdadr[7], fsadr[7], fidr[7], ldcmd[7];
     uint16_t lcsr;  // yes, 16-bit :)
+    uint32_t lcsr1;
 
     // for our use
     uint16_t intMask;
@@ -169,18 +174,41 @@ static bool pxaLcdPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size, 
                 lcd->lccr5 = val;
                 break;
 
+            case 20:
+                lcd->ovl1c1 = val;
+                break;
+
+            case 24:
+                lcd->ovl1c2 = val;
+                break;
+
+            case 28:
+                if ((lcd->ovl2c1 ^ val) & 0x80000000UL) lcd->framebufferDirty = true;
+                lcd->ovl2c1 = val;
+                break;
+
+            case 32:
+                lcd->ovl2c2 = val;
+                break;
+
             case 68:
+                lcd->fbr[5] = val;
+                break;
+
             case 69:
-                pa -= 69;
-                pa += 13;
-                pa += 1;
-                // fallthrough
+                lcd->fbr[6] = val;
+                break;
+
             case 8:
             case 9:
             case 10:
             case 11:
-            case 13:
+            case 12:
                 lcd->fbr[pa - 8] = val;
+                break;
+
+            case 13:
+                lcd->lcsr1 &= ~val;
                 break;
 
             case 14:
@@ -236,18 +264,40 @@ static bool pxaLcdPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size, 
                 val = lcd->lccr5;
                 break;
 
+            case 20:
+                val = lcd->ovl1c1;
+                break;
+
+            case 24:
+                val = lcd->ovl1c2;
+                break;
+
+            case 28:
+                val = lcd->ovl2c1;
+                break;
+
+            case 32:
+                val = lcd->ovl2c2;
+                break;
+
             case 68:
+                val = lcd->fbr[5];
+                break;
+
             case 69:
-                pa -= 69;
-                pa += 13;
-                pa += 1;
-                // fallthrough
+                val = lcd->fbr[6];
+                break;
+
             case 8:
             case 9:
             case 10:
             case 11:
-            case 13:
+            case 12:
                 val = lcd->fbr[pa - 8];
+                break;
+
+            case 13:
+                val = lcd->lcsr1;
                 break;
 
             case 14:
@@ -447,6 +497,90 @@ static void pxaLcdPrvScreenDataDma(struct PxaLcd *lcd, uint32_t addr /*PA*/, uin
     lcd->framebufferDirty = false;
 }
 
+static bool pxaLcdPrvLoadChannelDescriptor(struct PxaLcd *lcd, unsigned channel) {
+    uint32_t descriptor = lcd->fdadr[channel];
+
+    if (lcd->fbr[channel] & 1) {
+        descriptor = lcd->fbr[channel];
+        lcd->fbr[channel] &= ~1UL;
+        if (lcd->fbr[channel] & 2) lcd->lcsr1 |= 1UL << (channel + 15);
+    }
+
+    descriptor &= ~0x0fUL;
+    if (!descriptor) return false;
+
+    lcd->fdadr[channel] = pxaLcdPrvGetWord(lcd, descriptor);
+    lcd->fsadr[channel] = pxaLcdPrvGetWord(lcd, descriptor + 4);
+    lcd->fidr[channel] = pxaLcdPrvGetWord(lcd, descriptor + 8);
+    lcd->ldcmd[channel] = pxaLcdPrvGetWord(lcd, descriptor + 12);
+    if (lcd->ldcmd[channel] & 0x00400000UL) lcd->lcsr1 |= 1UL << (channel - 1);
+
+    return true;
+}
+
+static uint8_t pxaLcdPrvClampColor(int value) {
+    return static_cast<uint8_t>(std::clamp(value, 0, 255));
+}
+
+static void pxaLcdPrvOverlay2Dma(struct PxaLcd *lcd) {
+    if (!(lcd->ovl2c1 & 0x80000000UL)) return;
+
+    const uint32_t format = (lcd->ovl2c2 >> 20) & 7;
+    if (format != 3 && format != 4) return;
+
+    const uint32_t overlayWidth = (lcd->ovl2c1 & 0x3ff) + 1;
+    const uint32_t overlayHeight = ((lcd->ovl2c1 >> 10) & 0x3ff) + 1;
+    const uint32_t xPosition = lcd->ovl2c2 & 0x3ff;
+    const uint32_t yPosition = (lcd->ovl2c2 >> 10) & 0x3ff;
+    const uint32_t chromaWidth = (overlayWidth + 1) / 2;
+    const uint32_t chromaHeight = format == 4 ? (overlayHeight + 1) / 2 : overlayHeight;
+    const uint32_t ySize = overlayWidth * overlayHeight;
+    const uint32_t chromaSize = chromaWidth * chromaHeight;
+
+    if (!ySize || !chromaSize || xPosition >= lcd->width || yPosition >= lcd->height) return;
+    if (!pxaLcdPrvLoadChannelDescriptor(lcd, 2) ||
+        !pxaLcdPrvLoadChannelDescriptor(lcd, 3) ||
+        !pxaLcdPrvLoadChannelDescriptor(lcd, 4))
+        return;
+
+    if ((lcd->ldcmd[2] & 0x001fffffUL) < ySize ||
+        (lcd->ldcmd[3] & 0x001fffffUL) < chromaSize ||
+        (lcd->ldcmd[4] & 0x001fffffUL) < chromaSize)
+        return;
+
+    std::vector<uint8_t> yPlane(ySize);
+    std::vector<uint8_t> cbPlane(chromaSize);
+    std::vector<uint8_t> crPlane(chromaSize);
+    pxaLcdPrvDma(lcd, yPlane.data(), lcd->fsadr[2], ySize);
+    pxaLcdPrvDma(lcd, cbPlane.data(), lcd->fsadr[3], chromaSize);
+    pxaLcdPrvDma(lcd, crPlane.data(), lcd->fsadr[4], chromaSize);
+
+    const uint32_t drawWidth = std::min<uint32_t>(overlayWidth, lcd->width - xPosition);
+    const uint32_t drawHeight = std::min<uint32_t>(overlayHeight, lcd->height - yPosition);
+    for (uint32_t y = 0; y < drawHeight; ++y) {
+        const uint32_t chromaY = format == 4 ? y / 2 : y;
+        for (uint32_t x = 0; x < drawWidth; ++x) {
+            const int luminance = static_cast<int>(yPlane[y * overlayWidth + x]) - 16;
+            const uint32_t chromaIndex = chromaY * chromaWidth + x / 2;
+            const int cb = static_cast<int>(cbPlane[chromaIndex]) - 128;
+            const int cr = static_cast<int>(crPlane[chromaIndex]) - 128;
+            const int scaledY = 298 * std::max(luminance, 0);
+            const uint8_t red = pxaLcdPrvClampColor((scaledY + 409 * cr + 128) >> 8);
+            const uint8_t green =
+                pxaLcdPrvClampColor((scaledY - 100 * cb - 208 * cr + 128) >> 8);
+            const uint8_t blue = pxaLcdPrvClampColor((scaledY + 516 * cb + 128) >> 8);
+            lcd->front_buffer[(yPosition + y) * lcd->width + xPosition + x] =
+                0xff000000UL | (static_cast<uint32_t>(blue) << 16) |
+                (static_cast<uint32_t>(green) << 8) | red;
+        }
+    }
+
+    for (unsigned channel = 2; channel <= 4; ++channel) {
+        if (lcd->ldcmd[channel] & 0x00200000UL) lcd->lcsr1 |= 1UL << (channel + 7);
+    }
+    lcd->frame_pending = true;
+}
+
 void pxaLcdTick(struct PxaLcd *lcd) {
     // every other call starts a frame, the others end one [this generates spacing between
     // interrupts so as to not confuse guest OS]
@@ -508,7 +642,10 @@ void pxaLcdTick(struct PxaLcd *lcd) {
                     } else {
                         lcd->frameNum++;
 
-                        if (!(lcd->frameNum & 63)) pxaLcdPrvScreenDataDma(lcd, lcd->fsadr[0], len);
+                        if (!(lcd->frameNum & 63)) {
+                            pxaLcdPrvScreenDataDma(lcd, lcd->fsadr[0], len);
+                            pxaLcdPrvOverlay2Dma(lcd);
+                        }
                     }
 
                     lcd->state = LCD_STATE_DMA_0_END;
