@@ -58,6 +58,9 @@ Patch files are exports, not the source of truth. Generate them from reviewed co
 git format-patch upstream/master..feature/short-description
 ```
 
+The proposed pull-request order and the preparation checklist for the first contribution are in
+[`UPSTREAM_PULL_REQUESTS.md`](UPSTREAM_PULL_REQUESTS.md).
+
 ## Licensing
 
 CloudPilotEmu and the modifications in this fork are distributed under the repository's existing
