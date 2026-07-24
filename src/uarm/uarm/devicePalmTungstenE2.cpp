@@ -11,6 +11,7 @@
 #include "pxa270_KPC.h"
 #include "RAM.h"
 #include "savestate/savestateAll.h"
+#include "uartdev_bcm2035.h"
 
 // clang-format off
 /*
@@ -107,6 +108,7 @@
 struct Device {
     struct WM9712L *wm9712L;
     struct DirectNAND *nand;
+    struct Bcm2035 *bcm2035;
     struct SocGpio *gpio;
     struct ArmRam *weirdBusAccess;
     struct MemoryBuffer weirdBusBuffer;
@@ -164,9 +166,9 @@ static void devicePrvReschedule(void *ctx, uint32_t task) {
 }
 
 struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
-                           struct Reschedule reschedule, struct Keypad *kp, struct VSD *vsd,
-                           uint8_t *nandContent, size_t nandSize,
-                           const struct MemoryBuffer *pageBuffer) {
+                           struct Reschedule reschedule, struct GetEmuTime getTime,
+                           struct Keypad *kp, struct VSD *vsd, uint8_t *nandContent,
+                           size_t nandSize, const struct MemoryBuffer *pageBuffer) {
     static const struct NandSpecs e2NandSpecs = {
         .bytesPerPage = 528,
         .blocksPerDevice = 2048,
@@ -206,6 +208,9 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
         type == deviceTypeZire72 || type == deviceTypeTX ? 27 : 50;
     dev->wm9712L = wm9712LInit(sp->ac97, sp->gpio, wm9712IrqPin);
     if (!dev->wm9712L) ERR("Cannot init WM9712L");
+
+    dev->bcm2035 =
+        type == deviceTypeZire72 || type == deviceTypeTX ? nullptr : bcm2035Init(getTime);
 
     if (type == deviceTypeZire72) {
         if (!memoryBufferAllocate(&dev->weirdBusBuffer, MEMORY_BUFFER_GRANULARITY))
@@ -296,7 +301,14 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
 
     deviceSetSdCardInserted(dev, false);
 
-    sp->dbgUart = sp->uarts[1];  // HWUART
+    if (dev->bcm2035) {
+        // yes, this is really swapped
+        sp->dbgUart = sp->uarts[3];  // BTUART
+        sp->btUart = sp->uarts[1];   // HWUART
+        bcm2035RegisterWithUart(dev->bcm2035, sp->btUart);
+    } else {
+        sp->dbgUart = sp->uarts[1];  // HWUART
+    }
 
     sp->nand = directNandGetNand(dev->nand);
 
@@ -386,12 +398,14 @@ template <typename T>
 void deviceSave(struct Device *dev, T &savestate) {
     wm9712Lsave(dev->wm9712L, savestate);
     if (dev->nand) directNandSave(dev->nand, savestate);
+    if (dev->bcm2035) bcm2035Save(dev->bcm2035, savestate);
 }
 
 template <typename T>
 void deviceLoad(struct Device *dev, T &loader) {
     wm9712Load(dev->wm9712L, loader);
     if (dev->nand) directNandLoad(dev->nand, loader);
+    if (dev->bcm2035) bcm2035Load(dev->bcm2035, loader);
 }
 
 template void deviceSave<Savestate<ChunkType>>(Device *dev, Savestate<ChunkType> &savestate);

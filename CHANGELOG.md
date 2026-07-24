@@ -1,3 +1,16 @@
+# Version 2.2.1
+
+- Minor documentation update.
+
+# Version 2.2.0
+
+- Stub bluetooth controller on E2 sufficiently to keep the device from locking
+  up if it is enabled.
+
+# Version 2.1.9
+
+- Fix saving failes in shim app.
+
 # Version 2.1.8
 
 - Fix shim app failing to load without network on MacOS.

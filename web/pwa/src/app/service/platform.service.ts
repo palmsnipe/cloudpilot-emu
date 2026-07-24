@@ -5,7 +5,7 @@ import { AppChannel } from '@pwa/model/AppChannel';
 
 import { LifecycleService } from './lifecycle.service';
 import { createNativeAppBackend } from './platform/factory';
-import { NetRpcResultPayload, PlatformBackend } from './platform/platform-backend';
+import { NetRpcResultPayload, PlatformBackend, SaveFileContext } from './platform/platform-backend';
 
 @Injectable({ providedIn: 'root' })
 export class PlatformService implements OnDestroy {
@@ -15,6 +15,9 @@ export class PlatformService implements OnDestroy {
         if (this.backend.supportsChannelManagement()) {
             void this.backend.getAppChannel().then((channel) => (this.appChannel = channel));
         }
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (window as any).__cpeReload = () => this.reload();
     }
 
     ngOnDestroy(): void {
@@ -95,6 +98,14 @@ export class PlatformService implements OnDestroy {
 
     supportsChannelManagement(): boolean {
         return this.backend.supportsChannelManagement();
+    }
+
+    saveFile(content: Uint8Array, name: string, context: SaveFileContext): Promise<void> {
+        return this.backend.saveFile(content, name, context);
+    }
+
+    needsPlatformSaveFile(): boolean {
+        return this.backend.needsPlatformSaveFile();
     }
 
     private backend: PlatformBackend;
