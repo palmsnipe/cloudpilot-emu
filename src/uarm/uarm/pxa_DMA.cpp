@@ -330,6 +330,13 @@ static bool socDmaPrvChannelRegWrite(struct SocDma* dma, uint_fast8_t channel, u
 
         ch->CSR = newVal;
 
+        // STOPSTATE is read-only in hardware. Setting RUN transitions a stopped
+        // channel out of STOPSTATE, including the normal sequence where DDADR
+        // is programmed before DCSR.RUN.
+        if ((ch->CSR & 0x80000000ul) &&
+            ((ch->CSR & 0x40000000ul) || ch->DAR != 0))
+            ch->CSR &= ~0x08;
+
         socDmaPrvChannelMaybeStart(dma, &dma->channels[channel], prevCsr);
 
         if (!(newVal & 0x80000000ul) && (prevCsr & 0x80000000ul)) {  // just stopped

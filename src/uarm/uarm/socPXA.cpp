@@ -406,7 +406,7 @@ SoC *socInit(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const
     soc->gpio = socGpioInit(soc->mem, soc->ic, socRev);
     if (!soc->gpio) ERR("Cannot init PXA's GPIO");
 
-    soc->tmr = pxaTimrInit(soc->mem, soc->ic);
+    soc->tmr = pxaTimrInit(soc->mem, soc->ic, socRev == 2);
     if (!soc->tmr) ERR("Cannot init PXA's OSTIMER");
 
     soc->rtc = pxaRtcInit(soc->mem, soc->ic);

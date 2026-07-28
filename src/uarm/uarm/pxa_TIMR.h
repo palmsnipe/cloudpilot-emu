@@ -15,7 +15,7 @@ extern "C" {
 
 struct PxaTimr;
 
-struct PxaTimr* pxaTimrInit(struct ArmMem* physMem, struct SocIc* ic);
+struct PxaTimr* pxaTimrInit(struct ArmMem* physMem, struct SocIc* ic, bool pxa270);
 
 void pxaTimrTick(struct PxaTimr* timr, uint32_t batchedClocks);
 
