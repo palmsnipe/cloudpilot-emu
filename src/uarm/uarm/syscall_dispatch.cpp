@@ -106,13 +106,17 @@ bool syscallDispatchInProgress(struct SyscallDispatch* sd) { return sd->nestLeve
 
 bool syscallDispatchM68kSupport(struct SyscallDispatch* sd) { return socIsPacePatched(sd->soc); }
 
-bool syscallDispatchPrepare(struct SyscallDispatch* sd) {
+bool syscallDispatchTryPrepare(struct SyscallDispatch* sd, uint64_t maxCycles) {
     if (!syscallDispatchM68kSupport(sd)) return false;
     if (sd->nestLevel > 0) ERR("syscallDispatchPrepare is only allowed on top level\n");
 
-    return socRunToPaceSyscall(sd->soc, SYSCALL_68K_EVT_GET_EVENT,
-                               PREPARE_INJECTED_CALL_TIMEOUT_SEC * PREPARE_INJECTED_CALL_IPS,
+    return socRunToPaceSyscall(sd->soc, SYSCALL_68K_EVT_GET_EVENT, maxCycles,
                                PREPARE_INJECTED_CALL_IPS);
+}
+
+bool syscallDispatchPrepare(struct SyscallDispatch* sd) {
+    return syscallDispatchTryPrepare(
+        sd, PREPARE_INJECTED_CALL_TIMEOUT_SEC * PREPARE_INJECTED_CALL_IPS);
 }
 
 bool syscallDispatch_strncpy_toHost(struct SyscallDispatch* sd, void* dest, uint32_t src,

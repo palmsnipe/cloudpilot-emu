@@ -131,3 +131,29 @@ void pacePatchInit(struct PacePatch* patch, uint32_t romBase, void* rom, size_t 
     if (!pacePatchTryInit(patch, romBase, rom, romSize))
         fprintf(stderr, "unable to locate PACE, will not be patched\n");
 }
+
+bool pacePatchRemove(struct PacePatch* patch, uint32_t bufferBase, void* buffer,
+                     size_t bufferSize) {
+    static const uint32_t originalStart[] = {
+        0xe92d4ff1,
+        0xe59d0000,
+        0xe590a044,
+    };
+    static const uint32_t patchedStart[] = {
+        INSTR_PACE_ENTER,
+        INSTR_PACE_RESUME,
+        INSTR_PACE_RETURN_FROM_CALLOUT,
+    };
+
+    if (!patch->enterPace || patch->enterPace < bufferBase ||
+        patch->enterPace - bufferBase + sizeof(originalStart) > bufferSize)
+        return false;
+
+    uint32_t* entry = (uint32_t*)(buffer + patch->enterPace - bufferBase);
+    if (memcmp(entry, patchedStart, sizeof(patchedStart)) != 0) return false;
+
+    memcpy(entry, originalStart, sizeof(originalStart));
+    patch->enterPace = 0;
+
+    return true;
+}

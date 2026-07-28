@@ -34,6 +34,8 @@ struct PacePatch* createPacePatch();
 void pacePatchInit(struct PacePatch* patch, uint32_t romBase, void* rom, size_t romSize);
 bool pacePatchTryInit(struct PacePatch* patch, uint32_t bufferBase, void* buffer,
                       size_t bufferSize);
+bool pacePatchRemove(struct PacePatch* patch, uint32_t bufferBase, void* buffer,
+                     size_t bufferSize);
 
 #ifdef __cplusplus
 }

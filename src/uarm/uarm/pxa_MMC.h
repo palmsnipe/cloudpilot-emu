@@ -15,9 +15,11 @@ extern "C" {
 
 struct PxaMmc;
 
-struct PxaMmc* pxaMmcInit(struct ArmMem* physMem, struct SocIc* ic, struct SocDma* dma);
+struct PxaMmc* pxaMmcInit(struct ArmMem* physMem, struct SocIc* ic, struct SocDma* dma,
+                          bool pxa270);
 
 void pxaMmcInsert(struct PxaMmc* mmc, struct VSD* vsd);  // NULL also acceptable
+bool pxaMmcTakeActivity(struct PxaMmc* mmc);
 
 #ifdef __cplusplus
 }

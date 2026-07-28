@@ -114,7 +114,8 @@ void SdlEventHandler::HandleEvents() {
                     QueueKey(0x09);
                     break;
                 }
-                if (socGetDeviceType(soc) == deviceTypeZire72) {
+                if (socGetDeviceType(soc) == deviceTypeZire72 ||
+                    socGetDeviceType(soc) == deviceTypeTX) {
                     const uint16_t navigationKey =
                         mapKeyboardNavigationKey(event.key.keysym.sym);
                     if (navigationKey) {
@@ -129,7 +130,8 @@ void SdlEventHandler::HandleEvents() {
             }
 
             case SDL_KEYUP: {
-                if (socGetDeviceType(soc) == deviceTypeZire72 &&
+                if ((socGetDeviceType(soc) == deviceTypeZire72 ||
+                     socGetDeviceType(soc) == deviceTypeTX) &&
                     mapKeyboardNavigationKey(event.key.keysym.sym))
                     break;
                 enum KeyId key = mapKey(event.key.keysym.sym);

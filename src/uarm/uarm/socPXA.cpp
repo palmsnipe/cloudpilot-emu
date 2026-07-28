@@ -84,6 +84,7 @@
 #define PXA_PWR_I2C_BASE 0x40F00180UL
 
 #define EVENT_QUEUE_CAPACITY 64
+#define ORIENTATION_SYNC_MAX_CYCLES 100000ull
 
 #define PCM_HZ_ENABLED 44300
 #define PCM_HZ_DISABLED (44100 / 3)
@@ -139,6 +140,9 @@ struct SoC {
     uint32_t pacePatchCandidate;
 
     bool cardInserted;
+    bool sdPacePatchBlocked;
+    bool sdMmcActivitySeen;
+    uint64_t sdMmcLastActivity;
     char cardId[SD_CARD_ID_MAX_LEN + 1];
 
     struct AudioQueue *audioQueue;
@@ -499,7 +503,7 @@ SoC *socInit(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const
         if (!soc->pwm[3]) ERR("Cannot init PXA's PWM3");
     }
 
-    soc->mmc = pxaMmcInit(soc->mem, soc->ic, soc->dma);
+    soc->mmc = pxaMmcInit(soc->mem, soc->ic, soc->dma, socRev == 2);
     if (!soc->mmc) ERR("Cannot init PXA's MMC");
 
     DeviceDisplayConfiguration displayConfiguration;
@@ -607,7 +611,7 @@ void socSyncOrientation(SoC *soc) {
     if (!systemStateIsUiInitialized(soc->systemState) ||
         syscallDispatchInProgress(soc->syscallDispatch) ||
         !syscallDispatchM68kSupport(soc->syscallDispatch) ||
-        !syscallDispatchPrepare(soc->syscallDispatch))
+        !syscallDispatchTryPrepare(soc->syscallDispatch, ORIENTATION_SYNC_MAX_CYCLES))
         return;
 
     const uint16_t orientation =
@@ -798,7 +802,8 @@ static FORCE_INLINE uint64_t socRunUntil(SoC *soc, struct ArmCpu *cpu, uint64_t 
 uint64_t socRun(SoC *soc, uint64_t maxCycles, uint64_t cyclesPerSecond) {
     soc->paceBreakSyscall = 0;
 
-    if (deviceGetType(soc->dev) == deviceTypeTX && !soc->pacePatch->enterPace) {
+    if (deviceGetType(soc->dev) == deviceTypeTX && !soc->pacePatch->enterPace &&
+        !soc->sdPacePatchBlocked) {
         soc->pacePatchScanCycles += maxCycles;
         if (soc->pacePatchScanCycles >= cyclesPerSecond) {
             soc->pacePatchScanCycles %= cyclesPerSecond;
@@ -806,7 +811,23 @@ uint64_t socRun(SoC *soc, uint64_t maxCycles, uint64_t cyclesPerSecond) {
         }
     }
 
-    return socRunUntil<0, false>(soc, soc->cpu, maxCycles, cyclesPerSecond);
+    const uint64_t cycles = socRunUntil<0, false>(soc, soc->cpu, maxCycles, cyclesPerSecond);
+
+    if (soc->sdPacePatchBlocked) {
+        if (pxaMmcTakeActivity(soc->mmc)) {
+            soc->sdMmcActivitySeen = true;
+            soc->sdMmcLastActivity = soc->scheduler->GetTime();
+        } else if (soc->sdMmcActivitySeen &&
+                   soc->scheduler->GetTime() - soc->sdMmcLastActivity >= 500_msec) {
+            soc->sdPacePatchBlocked = false;
+            soc->pacePatchScanCycles = 0;
+            socPatchPaceFromRam(soc);
+        }
+    } else {
+        pxaMmcTakeActivity(soc->mmc);
+    }
+
+    return cycles;
 }
 
 bool socRunToPaceSyscall(struct SoC *soc, uint16_t syscall, uint64_t maxCycles,
@@ -952,6 +973,7 @@ struct Buffer socGetMemoryDirtyPages(struct SoC *soc) {
 
 bool socPatchPaceFromRam(struct SoC *soc) {
     if (deviceGetType(soc->dev) != deviceTypeTX) return false;
+    if (soc->sdPacePatchBlocked) return false;
     if (!pacePatchTryInit(soc->pacePatch, RAM_BASE, soc->bufferMemory.buffer, soc->ramSize))
         return false;
 
@@ -968,6 +990,7 @@ void socTryPatchPaceAfterRamWrite(struct SoC *soc, uint32_t address, uint32_t si
     if (deviceGetType(soc->dev) != deviceTypeTX || address < RAM_BASE ||
         address - RAM_BASE + size > soc->ramSize)
         return;
+    if (soc->sdPacePatchBlocked) return;
 
     if (soc->pacePatch->enterPace != 0 &&
         (address + size <= soc->pacePatch->enterPace ||
@@ -1018,6 +1041,28 @@ void socTryPatchPaceAfterRamWrite(struct SoC *soc, uint32_t address, uint32_t si
 void socSdInsert(struct SoC *soc) {
     if (soc->cardInserted || !sdCardInitialized()) return;
 
+    if (deviceGetType(soc->dev) == deviceTypeTX) {
+        soc->sdPacePatchBlocked = true;
+        soc->sdMmcActivitySeen = false;
+        pxaMmcTakeActivity(soc->mmc);
+
+        if (soc->pacePatch->enterPace) {
+            // The TX card-mount worker invokes a short 68K helper. Running
+            // that helper through accelerated PACE leaves Palm OS without a
+            // runnable UI task. Restore native PACE and warm boot once so the
+            // mount completes there, then reinstall the patch after MMC has
+            // been idle for 500 ms.
+            const uint32_t paceEntry = soc->pacePatch->enterPace;
+            if (!pacePatchRemove(soc->pacePatch, RAM_BASE, soc->bufferMemory.buffer,
+                                 soc->ramSize))
+                ERR("failed to suspend Palm TX PACE patch for SD card mount\n");
+
+            cpuInvalidateICacheRange(soc->cpu, paceEntry, 12);
+            soc->pacePatchCandidate = 0;
+            socReset(soc);
+        }
+    }
+
     vsdReset(soc->vSD, sdCardSectorCount());
     pxaMmcInsert(soc->mmc, soc->vSD);
     deviceSetSdCardInserted(soc->dev, true);
@@ -1046,6 +1091,11 @@ void socSdEject(struct SoC *soc) {
     deviceSetSdCardInserted(soc->dev, false);
 
     soc->cardInserted = false;
+    if (soc->sdPacePatchBlocked) {
+        soc->sdPacePatchBlocked = false;
+        soc->sdMmcActivitySeen = false;
+        socPatchPaceFromRam(soc);
+    }
 }
 
 bool socSdInserted(struct SoC *soc) { return soc->cardInserted; }

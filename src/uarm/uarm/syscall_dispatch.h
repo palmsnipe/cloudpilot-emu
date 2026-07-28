@@ -24,6 +24,7 @@ bool syscallDispatchInProgress(struct SyscallDispatch* sd);
 
 bool syscallDispatchM68kSupport(struct SyscallDispatch* sd);
 bool syscallDispatchPrepare(struct SyscallDispatch* sd);
+bool syscallDispatchTryPrepare(struct SyscallDispatch* sd, uint64_t maxCycles);
 
 bool syscallDispatch_strncpy_toHost(struct SyscallDispatch* sd, void* dest, uint32_t src,
                                     size_t maxlen);

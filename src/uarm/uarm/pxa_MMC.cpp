@@ -13,7 +13,7 @@
 #define PXA_MMC_BASE 0x41100000UL
 #define PXA_MMC_SIZE 0x00001000UL
 
-#define SAVESTATE_VERSION 0
+#define SAVESTATE_VERSION 1
 
 struct PxaMmc {
     struct SocDma *dma;
@@ -21,9 +21,10 @@ struct PxaMmc {
 
     uint32_t arg;
     uint16_t stat, readTo, blkLen, numBlks;
-    uint8_t spi, iMask, iReg, cmdat, clockSpeed, resTo, cmdReg;
+    uint16_t iMask, iReg;
+    uint8_t spi, cmdat, clockSpeed, resTo, cmdReg;
     uint16_t respBuf[8];
-    bool clockOn, cmdQueued, dataXferOngoing;
+    bool clockOn, cmdQueued, dataXferOngoing, pxa270, activity;
 
     struct VSD *vsd;
 
@@ -32,17 +33,29 @@ struct PxaMmc {
     uint8_t blockFifo[1024];
 
     template <typename T>
-    void DoSaveLoad(T &chunkHelper) {
+    void DoSaveLoad(T &chunkHelper, uint32_t version) {
+        uint8_t iMaskLow = iMask, iRegLow = iReg;
+
         chunkHelper.Do32(arg)
             .Do(typename T::Pack16() << stat << readTo)
             .Do(typename T::Pack16() << blkLen << numBlks)
-            .Do(typename T::Pack8() << spi << iMask << iReg << cmdat)
+            .Do(typename T::Pack8() << spi << iMaskLow << iRegLow << cmdat)
             .Do(typename T::Pack8() << clockSpeed << resTo << cmdReg)
             .DoBuffer16(respBuf, sizeof(respBuf) >> 1)
             .Do(typename T::BoolPack() << clockOn << cmdQueued << dataXferOngoing)
             .Do32(fifoBytes)
             .Do32(fifoOfst)
             .DoBuffer(blockFifo, sizeof(blockFifo));
+
+        if (version > 0) {
+            uint8_t iMaskHigh = iMask >> 8, iRegHigh = iReg >> 8;
+            chunkHelper.Do(typename T::Pack8() << iMaskHigh << iRegHigh);
+            iMask = iMaskLow | (iMaskHigh << 8);
+            iReg = iRegLow | (iRegHigh << 8);
+        } else {
+            iMask = iMaskLow | (pxa270 ? 0x1f00 : 0);
+            iReg = iRegLow;
+        }
     }
 };
 
@@ -68,6 +81,15 @@ static void pxaMmcPrvRecalcIregAndFifo(struct PxaMmc *mmc) {
 
     mmc->iReg &= ~7;
     mmc->iReg |= (mmc->stat >> 11) & 7;
+
+    if (mmc->pxa270) {
+        // PXA270 adds aggregate response/data-error interrupt lines above the
+        // seven interrupt bits implemented by the older controller.
+        mmc->iReg &= ~0x0380;
+        if (mmc->stat & 0x0022) mmc->iReg |= 0x0200;
+        if (mmc->stat & 0x001d) mmc->iReg |= 0x0100;
+        if (mmc->stat & 0x0001) mmc->iReg |= 0x0080;
+    }
 
     if ((mmc->cmdat & 4) && (mmc->cmdat & 8) && mmc->numBlks) {
         mmc->stat |= 0x40;
@@ -205,6 +227,7 @@ static bool mmcSendCommand(struct PxaMmc *mmc) {
     uint8_t reply[17];
     unsigned i, len;
 
+    mmc->activity = true;
     mmc->cmdQueued = false;
 
     if (mmc->vsd) {
@@ -408,7 +431,7 @@ static bool pxaMmcPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size, 
 
         case 10:
             if (write) {
-                mmc->iMask = val & 0x7f;
+                mmc->iMask = val & (mmc->pxa270 ? 0x1fff : 0x007f);
                 pxaMmcPrvIrqUpdate(mmc);
             } else
                 val = mmc->iMask;
@@ -486,7 +509,8 @@ static bool pxaMmcPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size, 
     return ret;
 }
 
-struct PxaMmc *pxaMmcInit(struct ArmMem *physMem, struct SocIc *ic, struct SocDma *dma) {
+struct PxaMmc *pxaMmcInit(struct ArmMem *physMem, struct SocIc *ic, struct SocDma *dma,
+                          bool pxa270) {
     struct PxaMmc *mmc = (struct PxaMmc *)malloc(sizeof(*mmc));
 
     if (!mmc) ERR("cannot alloc MMC");
@@ -495,7 +519,8 @@ struct PxaMmc *pxaMmcInit(struct ArmMem *physMem, struct SocIc *ic, struct SocDm
 
     mmc->ic = ic;
     mmc->dma = dma;
-    mmc->iMask = 0x7f;
+    mmc->pxa270 = pxa270;
+    mmc->iMask = pxa270 ? 0x1fff : 0x007f;
     mmc->cmdat = 0x80;
     mmc->resTo = 0x40;
     mmc->cmdReg = 0x40;
@@ -510,22 +535,30 @@ struct PxaMmc *pxaMmcInit(struct ArmMem *physMem, struct SocIc *ic, struct SocDm
 
 void pxaMmcInsert(struct PxaMmc *mmc, struct VSD *vsd) { mmc->vsd = vsd; }
 
+bool pxaMmcTakeActivity(struct PxaMmc *mmc) {
+    const bool activity = mmc->activity;
+    mmc->activity = false;
+    return activity;
+}
+
 template <typename T>
 void pxaMmcSave(struct PxaMmc *mmc, T &savestate) {
     auto chunk = savestate.GetChunk(ChunkType::pxaMmc, SAVESTATE_VERSION);
     if (!chunk) ERR("unable to allocate chunk");
 
     SaveChunkHelper helper(*chunk);
-    mmc->DoSaveLoad(helper);
+    mmc->DoSaveLoad(helper, SAVESTATE_VERSION);
 }
 
 template <typename T>
 void pxaMmcLoad(struct PxaMmc *mmc, T &loader) {
-    auto chunk = loader.GetChunkOrFail(ChunkType::pxaMmc, SAVESTATE_VERSION, "pxa mmc");
+    uint32_t version;
+    auto chunk =
+        loader.GetChunkOrFail(ChunkType::pxaMmc, SAVESTATE_VERSION, "pxa mmc", version);
     if (!chunk) return;
 
     LoadChunkHelper helper(*chunk);
-    mmc->DoSaveLoad(helper);
+    mmc->DoSaveLoad(helper, version);
 }
 
 template void pxaMmcSave<Savestate<ChunkType>>(PxaMmc *mmc, Savestate<ChunkType> &savestate);
