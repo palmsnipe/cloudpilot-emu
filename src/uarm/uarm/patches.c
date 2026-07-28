@@ -18,6 +18,72 @@ struct PatchContext {
     struct SoC* soc;
 };
 
+enum {
+    orientationUser = 0,
+    orientationPortrait = 1,
+    orientationLandscape = 2,
+    orientationReversePortrait = 3,
+    orientationReverseLandscape = 4,
+};
+
+static bool isValidPenCoordinate(int16_t coordinate) {
+    return coordinate != -1 && coordinate != 0x3fff;
+}
+
+static void penPortraitToCurrentOrientation(const struct PatchContext* patchContext, int16_t* x,
+                                            int16_t* y) {
+    if (patchContext->deviceType != deviceTypeTX || !isValidPenCoordinate(*x) ||
+        !isValidPenCoordinate(*y))
+        return;
+
+    const int16_t portraitX = *x;
+    const int16_t portraitY = *y;
+
+    switch (systemStateGetOrientation(patchContext->systemState)) {
+        case orientationLandscape:
+            *x = portraitY;
+            *y = 319 - portraitX;
+            break;
+
+        case orientationReversePortrait:
+            *x = 319 - portraitX;
+            *y = 479 - portraitY;
+            break;
+
+        case orientationReverseLandscape:
+            *x = 479 - portraitY;
+            *y = portraitX;
+            break;
+    }
+}
+
+static void penCurrentOrientationToPortrait(const struct PatchContext* patchContext, int16_t* x,
+                                            int16_t* y) {
+    if (patchContext->deviceType != deviceTypeTX || !isValidPenCoordinate(*x) ||
+        !isValidPenCoordinate(*y))
+        return;
+
+    const int16_t orientedX = *x;
+    const int16_t orientedY = *y;
+
+    switch (systemStateGetOrientation(patchContext->systemState)) {
+        case orientationLandscape:
+            *x = 319 - orientedY;
+            *y = orientedX;
+            break;
+
+        case orientationReversePortrait:
+            *x = 319 - orientedX;
+            *y = 479 - orientedY;
+            break;
+
+        case orientationReverseLandscape:
+            *x = orientedY;
+            *y = 479 - orientedX;
+            break;
+    }
+}
+
 static bool headpatch_SndPlaySystemSound(void* ctx, uint32_t syscall, uint32_t* registers) {
     struct PatchContext* patchContext = ctx;
     if (patchContext->deviceType != deviceTypeZire72 &&
@@ -52,6 +118,8 @@ static bool headpatch_PenRawToScreen(void* ctx, uint32_t syscall, uint32_t* regi
         if (y != -1 && y != 0x3fff) y = (y - 210) / 7;
     }
 
+    penPortraitToCurrentOrientation(patchContext, &x, &y);
+
     cpuMemOpExternal(patchContext->cpu, &x, pointP, 2, true);
     cpuMemOpExternal(patchContext->cpu, &y, pointP + 2, 2, true);
     registers[0] = 0;
@@ -67,6 +135,8 @@ static bool headpatch_PenScreenToRaw(void* ctx, uint32_t syscall, uint32_t* regi
     cpuMemOpExternal(patchContext->cpu, &x, pointP, 2, false);
     cpuMemOpExternal(patchContext->cpu, &y, pointP + 2, 2, false);
 
+    penCurrentOrientationToPortrait(patchContext, &x, &y);
+
     if (patchContext->deviceType == deviceTypeZire72 ||
         patchContext->deviceType == deviceTypeTX) {
         if (x != -1 && x != 0x3fff) x = 3775 - x * 9;
@@ -81,6 +151,29 @@ static bool headpatch_PenScreenToRaw(void* ctx, uint32_t syscall, uint32_t* regi
     registers[0] = 0;
 
     return false;
+}
+
+static void tailpatch_SysSetOrientation(void* ctx, uint32_t syscall,
+                                        const uint32_t* registersAtInvocation,
+                                        uint32_t* registers) {
+    struct PatchContext* patchContext = ctx;
+    const uint16_t orientation = registersAtInvocation[0];
+
+    if (registers[0] == 0 && patchContext->deviceType == deviceTypeTX &&
+        orientation != orientationUser &&
+        orientation <= orientationReverseLandscape)
+        systemStateSetOrientation(patchContext->systemState, orientation);
+}
+
+static void tailpatch_SysGetOrientation(void* ctx, uint32_t syscall,
+                                        const uint32_t* registersAtInvocation,
+                                        uint32_t* registers) {
+    struct PatchContext* patchContext = ctx;
+    const uint16_t orientation = registers[0];
+
+    if (patchContext->deviceType == deviceTypeTX && orientation >= orientationPortrait &&
+        orientation <= orientationReverseLandscape)
+        systemStateSetOrientation(patchContext->systemState, orientation);
 }
 
 static bool headpatch_SysSleep(void* ctx, uint32_t syscall, uint32_t* registers) {
@@ -135,6 +228,12 @@ struct PatchContext* registerPatches(struct PatchDispatch* patchDispatch,
 
     patchDispatchAddPatch(patchDispatch, SYSCALL_SND_PLAY_SYSTEM_SOUND,
                           headpatch_SndPlaySystemSound, NULL, ctx);
+
+    patchDispatchAddPatch(patchDispatch, SYSCALL_SYS_GET_ORIENTATION, NULL,
+                          tailpatch_SysGetOrientation, ctx);
+
+    patchDispatchAddPatch(patchDispatch, SYSCALL_SYS_SET_ORIENTATION, NULL,
+                          tailpatch_SysSetOrientation, ctx);
 
     patchDispatchAddPatch(patchDispatch, SYSCALL_SYS_SLEEP, headpatch_SysSleep, NULL, ctx);
 

@@ -33,6 +33,7 @@
 #include "sdcard.h"
 #include "session/session_file5.h"
 #include "syscall_dispatch.h"
+#include "system_state.h"
 
 using namespace std;
 
@@ -54,6 +55,22 @@ struct Options {
 namespace {
     constexpr size_t AUDIO_QUEUE_SIZE = 44100 / MAIN_LOOP_FPS * 10;
     constexpr size_t NAND_SIZE = 34603008;
+
+    Rotation systemOrientationToWindowRotation(uint16_t orientation) {
+        switch (orientation) {
+            case 2:
+                return Rotation::landscape_90;
+
+            case 3:
+                return Rotation::portrait_180;
+
+            case 4:
+                return Rotation::landscape_270;
+
+            default:
+                return Rotation::portrait_0;
+        }
+    }
 
     int windowWidth(DeviceDisplayConfiguration& displayConfiguration, Rotation rotation) {
         switch (rotation) {
@@ -282,7 +299,11 @@ namespace {
         DeviceDisplayConfiguration displayConfiguration;
         deviceGetDisplayConfiguration(deviceType, &displayConfiguration);
 
-        Rotation rotation = Rotation::portrait_0;
+        uint16_t systemOrientation =
+            systemStateGetOrientation(socGetSystemState(soc));
+        Rotation rotation = socGetDeviceType(soc) == deviceTypeTX
+                                ? systemOrientationToWindowRotation(systemOrientation)
+                                : Rotation::portrait_0;
         const int scale = options.smallWindow ? 1 : 2;
 
         SDL_Window* window = initSdl(displayConfiguration, scale, rotation);
@@ -314,6 +335,16 @@ namespace {
             if (!options.disableAudio) socSetPcmSuspended(soc, audioDriver.GetAudioBackpressure());
 
             mainLoop.Cycle(now);
+            socSyncOrientation(soc);
+            if (socGetDeviceType(soc) == deviceTypeTX) {
+                const uint16_t newSystemOrientation =
+                    systemStateGetOrientation(socGetSystemState(soc));
+                if (newSystemOrientation != systemOrientation) {
+                    systemOrientation = newSystemOrientation;
+                    commandContext.rotation =
+                        systemOrientationToWindowRotation(systemOrientation);
+                }
+            }
 
             sdlRenderer->Draw(sdlEventHandler.RedrawRequested());
             sdlEventHandler.ClearRedrawRequested();

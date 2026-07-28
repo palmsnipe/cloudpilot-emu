@@ -68,6 +68,7 @@ uint16_t syscall68k_SysUIAppSwitch(struct SyscallDispatch* sd, uint32_t flags, u
                                    uint32_t dbID, uint16_t cmd, uint32_t cmdPBP);
 uint16_t syscall68k_EvtEnqueueKey(struct SyscallDispatch* sd, uint32_t flags, uint16_t ascii,
                                   uint16_t keycode, uint16_t modifiers);
+uint16_t syscall68k_SysGetOrientation(struct SyscallDispatch* sd, uint32_t flags);
 bool syscall68k_SysLibFindByName(struct SyscallDispatch* sd, const char* name, uint16_t* refNum);
 
 #ifdef __cplusplus

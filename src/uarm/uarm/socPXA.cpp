@@ -121,6 +121,8 @@ struct SoC {
     SocIc *ic;
 
     bool penDown;
+    int penX;
+    int penY;
     uint64_t eventQueueTicks;
     uint64_t eventQueueTicksAtPenDown;
 
@@ -198,6 +200,7 @@ struct SoC {
 
     KeyId jammedKey;
     uint64_t releaseJammedKeyAt;
+    uint8_t orientationSyncCountdown;
 
     uint32_t DispatchTicks(uint32_t clientType, uint32_t batchedTicks);
 
@@ -575,11 +578,45 @@ void socKeyDown(SoC *soc, enum KeyId key) { soc->keyEventQueue->Push(KeyEvent::K
 void socKeyUp(SoC *soc, enum KeyId key) { soc->keyEventQueue->Push(KeyEvent::KeyUp(key)); }
 
 void socPenDown(SoC *soc, int x, int y) {
+    soc->penX = x;
+    soc->penY = y;
     soc->penEventQueue->Push(PenEvent::PenDown(std::min<int>(std::max<int>(x, 0), 320),
                                                std::min<int>(std::max<int>(y, 0), 480)));
 }
 
-void socPenUp(SoC *soc) { soc->penEventQueue->Push(PenEvent::PenUp()); }
+void socPenUp(SoC *soc) {
+    soc->penEventQueue->Push(PenEvent::PenUp());
+    // The TX moves its rotation control when the status bar changes orientation.
+    const bool portraitRotationControl =
+        soc->penX >= 250 && soc->penX <= 282 && soc->penY >= 448;
+    const bool landscapeRotationControl =
+        soc->penX >= 37 && soc->penX <= 69 && soc->penY < 32;
+    if (deviceGetType(soc->dev) == deviceTypeTX &&
+        (portraitRotationControl || landscapeRotationControl))
+        soc->orientationSyncCountdown = 3;
+}
+
+void socSyncOrientation(SoC *soc) {
+    if (soc->orientationSyncCountdown == 0) return;
+    if (soc->orientationSyncCountdown > 1) {
+        --soc->orientationSyncCountdown;
+        return;
+    }
+
+    // Inject only after PACE reaches a safe syscall boundary.
+    if (!systemStateIsUiInitialized(soc->systemState) ||
+        syscallDispatchInProgress(soc->syscallDispatch) ||
+        !syscallDispatchM68kSupport(soc->syscallDispatch) ||
+        !syscallDispatchPrepare(soc->syscallDispatch))
+        return;
+
+    const uint16_t orientation =
+        syscall68k_SysGetOrientation(soc->syscallDispatch, SC_EXECUTE_FULL);
+    if (orientation >= 1 && orientation <= 4)
+        systemStateSetOrientation(soc->systemState, orientation);
+
+    soc->orientationSyncCountdown = 0;
+}
 
 void socJamKey(SoC *soc, KeyId key, uint32_t durationMsec) {
     soc->jammedKey = key;
@@ -1103,6 +1140,7 @@ void SoC::Load(SavestateLoader<ChunkType> &loader) {
     deviceLoad(dev, loader);
     vsdLoad(vSD, loader);
     systemStateLoad(systemState, loader);
+    if (deviceGetType(dev) == deviceTypeTX) orientationSyncCountdown = 1;
 
     uint32_t version;
     Chunk *chunk = loader.GetChunkOrFail(ChunkType::pxaSoc, SAVESTATE_VERSION, "socPXA", version);

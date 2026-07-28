@@ -194,10 +194,10 @@ void SdlEventHandler::SetRotation(Rotation rotation) { this->rotation = rotation
 int SdlEventHandler::RotateX(int x, int y) {
     switch (rotation) {
         case Rotation::landscape_90:
-            return scale * width - y;
+            return scale * width - 1 - y;
 
         case Rotation::portrait_180:
-            return scale * width - x;
+            return scale * width - 1 - x;
 
         case Rotation::landscape_270:
             return y;
@@ -213,10 +213,10 @@ int SdlEventHandler::RotateY(int x, int y) {
             return x;
 
         case Rotation::portrait_180:
-            return scale * height - y;
+            return scale * height - 1 - y;
 
         case Rotation::landscape_270:
-            return scale * height - x;
+            return scale * height - 1 - x;
 
         default:
             return y;

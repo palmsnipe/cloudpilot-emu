@@ -442,6 +442,11 @@ uint16_t syscall68k_EvtEnqueueKey(struct SyscallDispatch* sd, uint32_t flags, ui
     });
 }
 
+uint16_t syscall68k_SysGetOrientation(struct SyscallDispatch* sd, uint32_t flags) {
+    return syscall68k(sd, flags, SYSCALL_68K_PINS_DISPATCH, false,
+                      []() { paceSetDreg(2, SYSCALL_68K_PINS_GET_ORIENTATION_SELECTOR); });
+}
+
 bool syscall68k_SysLibFindByName(struct SyscallDispatch* sd, const char* name, uint16_t* refNum) {
     if (!name || !refNum || !syscallDispatchPrepare(sd)) return false;
 
