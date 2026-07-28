@@ -253,6 +253,7 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
         socGpioSetState(sp->gpio, 0, true);   // battery high
         socGpioSetState(sp->gpio, 1, true);   // reset button
         socGpioSetState(sp->gpio, 10, true);  // no HotSync button
+        socGpioSetState(sp->gpio, 12, true);  // external power connected
         socGpioSetState(sp->gpio, 14, true);  // no SD card
         socGpioSetState(sp->gpio, 37, true);  // no manufacturing test rig
         socGpioSetState(sp->gpio, 90, true);  // no USB cable
@@ -332,8 +333,7 @@ void devicePlayToneSequence(struct Device *dev, const uint16_t *frequencies,
 void deviceTouch(struct Device *dev, int x, int y) {
     if (dev->type == deviceTypeZire72 || dev->type == deviceTypeTX) {
         wm9712LsetPen(dev->wm9712L, x >= 0 ? 320 + 9 * x : -1,
-                      y >= 0 ? 3800 - 8 * y : -1,
-                      dev->type == deviceTypeTX ? 1000 : 100);
+                      y >= 0 ? 3800 - 8 * y : -1, 100);
     } else {
         wm9712LsetPen(dev->wm9712L, (x >= 0 && y >= 0) ? 280 + 10 * x : -1,
                       (x >= 0 && y >= 0) ? 210 + 7 * y : -1, 1000);

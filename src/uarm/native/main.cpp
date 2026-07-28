@@ -118,8 +118,9 @@ namespace {
     }
 
     bool readSession(const Options& options, Buffer& nor, Buffer& nand, Buffer& ram,
-                     Buffer& savestate, uint32_t& ramSize) {
+                     Buffer& savestate, uint32_t& ramSize, DeviceType5& sessionDeviceType) {
         SessionFile5 sessionFile;
+        sessionDeviceType = deviceTypeInvalid;
 
         size_t norOrSessionLen{0};
         unique_ptr<uint8_t[]> norOrSessionData;
@@ -133,6 +134,7 @@ namespace {
             }
 
             ramSize = sessionFile.GetRamSize();
+            sessionDeviceType = static_cast<DeviceType5>(sessionFile.GetDeviceId());
             copy(nor, sessionFile.GetNorSize(), sessionFile.GetNor());
             copy(nand, sessionFile.GetNandSize(), sessionFile.GetNand());
             copy(ram, sessionFile.GetMemorySize(), sessionFile.GetMemory());
@@ -172,17 +174,22 @@ namespace {
 
         Buffer nor, nand, memory, savestate;
         uint32_t ramSize{0};
+        DeviceType5 sessionDeviceType{deviceTypeInvalid};
 
-        if (!readSession(options, nor, nand, memory, savestate, ramSize)) return false;
+        if (!readSession(options, nor, nand, memory, savestate, ramSize, sessionDeviceType))
+            return false;
 
         RomInfo5 romInfo(reinterpret_cast<uint8_t*>(nor.data), nor.size);
         cerr << romInfo;
 
-        DeviceType5 deviceType = romInfo.GetDeviceType();
+        DeviceType5 deviceType = sessionDeviceType == deviceTypeInvalid
+                                     ? romInfo.GetDeviceType()
+                                     : sessionDeviceType;
         if (options.device == "zire72") deviceType = deviceTypeZire72;
         if (options.device == "tx") deviceType = deviceTypeTX;
 
-        if ((options.device == "auto" && !romInfo.IsValid()) ||
+        if ((options.device == "auto" && sessionDeviceType == deviceTypeInvalid &&
+             !romInfo.IsValid()) ||
             deviceType == DeviceType5::deviceTypeInvalid)
             return false;
 

@@ -20,7 +20,9 @@ struct PatchContext {
 
 static bool headpatch_SndPlaySystemSound(void* ctx, uint32_t syscall, uint32_t* registers) {
     struct PatchContext* patchContext = ctx;
-    if (patchContext->deviceType != deviceTypeZire72) return true;
+    if (patchContext->deviceType != deviceTypeZire72 &&
+        patchContext->deviceType != deviceTypeTX)
+        return true;
 
     socPlaySystemSound(patchContext->soc, registers[0]);
     registers[0] = 0;
@@ -36,14 +38,13 @@ static bool headpatch_SysSetAutoOffTime(void* ctx, uint32_t syscall, uint32_t* r
 
 static bool headpatch_PenRawToScreen(void* ctx, uint32_t syscall, uint32_t* registers) {
     struct PatchContext* patchContext = ctx;
-    if (patchContext->deviceType == deviceTypeTX) return true;
-
     const uint32_t pointP = registers[0];
     int16_t x, y;
 
     cpuMemOpExternal(patchContext->cpu, &x, pointP, 2, false);
     cpuMemOpExternal(patchContext->cpu, &y, pointP + 2, 2, false);
-    if (patchContext->deviceType == deviceTypeZire72) {
+    if (patchContext->deviceType == deviceTypeZire72 ||
+        patchContext->deviceType == deviceTypeTX) {
         if (x != -1 && x != 0x3fff) x = (3775 - x) / 9;
         if (y != -1 && y != 0x3fff) y = (y - 295) / 8;
     } else {
@@ -60,15 +61,14 @@ static bool headpatch_PenRawToScreen(void* ctx, uint32_t syscall, uint32_t* regi
 
 static bool headpatch_PenScreenToRaw(void* ctx, uint32_t syscall, uint32_t* registers) {
     struct PatchContext* patchContext = ctx;
-    if (patchContext->deviceType == deviceTypeTX) return true;
-
     const uint32_t pointP = registers[0];
     int16_t x, y;
 
     cpuMemOpExternal(patchContext->cpu, &x, pointP, 2, false);
     cpuMemOpExternal(patchContext->cpu, &y, pointP + 2, 2, false);
 
-    if (patchContext->deviceType == deviceTypeZire72) {
+    if (patchContext->deviceType == deviceTypeZire72 ||
+        patchContext->deviceType == deviceTypeTX) {
         if (x != -1 && x != 0x3fff) x = 3775 - x * 9;
         if (y != -1 && y != 0x3fff) y = 295 + y * 8;
     } else {
