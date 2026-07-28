@@ -17,12 +17,16 @@ int32_t dbInstallerInstall(struct SyscallDispatch* sd, size_t len, void* data) {
     if (!syscallDispatchM68kSupport(sd)) return DB_INSTALL_RESULT_ERR_NOT_SUPPORTED;
     if (!syscallDispatchPrepare(sd)) return DB_INSTALL_RESULT_ERR_NOT_CURRENTLY_POSSIBLE;
 
-    const uint32_t scratch = syscall68k_MemPtrNew(sd, SC_EXECUTE_PURE, 5);
+    const uint32_t scratch = syscall68k_MemPtrNew(sd, SC_EXECUTE_PURE, 12);
     if (!scratch) return DB_INSTALL_RESULT_ERR_UNKNOWN;
 
     const uint32_t deleteProcP = scratch;
     const uint32_t readProcP = scratch + 2;
     const uint32_t needsResetP = scratch + 4;
+    // Some Palm OS 5 ROMs always write the resulting LocalID. Keep it aligned
+    // and pass valid storage even though the installer does not use the value.
+    const uint32_t dbIDP = scratch + 8;
+    paceSet8(needsResetP, false);
     size_t bytesRead = 0;
     bool couldNotOverwrite = false;
 
@@ -72,7 +76,7 @@ int32_t dbInstallerInstall(struct SyscallDispatch* sd, size_t len, void* data) {
         syscallDispatchUnregisterM68kStub(sd, deleteProcP);
     });
 
-    uint16_t err = syscall68k_ExgDBRead(sd, SC_EXECUTE_FULL, readProcP, deleteProcP, 0, 0, 0,
+    uint16_t err = syscall68k_ExgDBRead(sd, SC_EXECUTE_FULL, readProcP, deleteProcP, 0, dbIDP, 0,
                                         needsResetP, true);
     bool needsReset = paceGet8(needsResetP);
 
