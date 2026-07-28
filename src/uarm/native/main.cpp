@@ -246,6 +246,7 @@ namespace {
         if (memory.data) {
             memcpy(socGetMemoryData(soc).data, memory.data, memory.size);
             free(memory.data);
+            socPatchPaceFromRam(soc);
         }
 
         if (!socLoad(soc, savestate.size, savestate.data)) {

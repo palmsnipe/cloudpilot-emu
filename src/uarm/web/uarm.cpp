@@ -111,7 +111,10 @@ bool Uarm::Launch(unsigned int romSize, void* romData) {
         memorySize = 0;
         free(memoryData);
     }
-    if (memoryData) memcpy(memory.data, memoryData, memorySize);
+    if (memoryData) {
+        memcpy(memory.data, memoryData, memorySize);
+        socPatchPaceFromRam(soc);
+    }
 
     if (memoryData && !socLoad(soc, savestateSize, savestateData)) {
         cerr << "failed to restore savestate" << endl;
