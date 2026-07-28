@@ -1,0 +1,39 @@
+#include "resource.h"
+
+DATA "code" ID 1 "code0001.bin"
+
+ALERT ID PassAlert
+INFORMATION
+BEGIN
+    TITLE "BLX LR: PASS"
+    MESSAGE "The CPU branched to the incoming LR target before updating LR."
+    BUTTONS "OK"
+END
+
+ALERT ID FailAlert
+ERROR
+BEGIN
+    TITLE "BLX LR: FAIL"
+    MESSAGE "The CPU skipped the incoming LR target and used the updated link address."
+    BUTTONS "OK"
+END
+
+ALERT ID ErrorAlert
+ERROR
+BEGIN
+    TITLE "BLX LR: ERROR"
+    MESSAGE "The ARMlet resource could not be loaded on this device."
+    BUTTONS "OK"
+END
+
+ALERT ID UnsupportedAlert
+ERROR
+BEGIN
+    TITLE "Palm OS 5 Required"
+    MESSAGE "This test requires a native ARM Palm OS 5 device such as the Tungsten E2."
+    BUTTONS "OK"
+END
+
+APPLICATIONICONNAME ID AppName "BLX LR Test"
+VERSION ID AppVersion "0.1.0"
+STRING ID AppVersion "0.1.0"
