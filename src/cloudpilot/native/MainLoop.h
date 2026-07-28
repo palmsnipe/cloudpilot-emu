@@ -14,7 +14,7 @@
 
 class MainLoop {
    public:
-    MainLoop(SDL_Window* window, SDL_Renderer* renderer, int scale);
+    MainLoop(SDL_Window* window, SDL_Renderer* renderer, int scale, double emulationSpeed);
     ~MainLoop();
 
     bool IsRunning() const;
@@ -43,6 +43,7 @@ class MainLoop {
     SDL_Texture* silkscreenTexture{nullptr};
 
     int scale{1};
+    double emulationSpeed{1};
     ScreenDimensions screenDimensions;
     Frame frame{320 * 480 * 4};
 
