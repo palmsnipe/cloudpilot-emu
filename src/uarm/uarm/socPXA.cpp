@@ -133,6 +133,8 @@ struct SoC {
 
     uint64_t injectedTimeNsec;
     uint16_t paceBreakSyscall;
+    uint64_t pacePatchScanCycles;
+    uint32_t pacePatchCandidate;
 
     bool cardInserted;
     char cardId[SD_CARD_ID_MAX_LEN + 1];
@@ -759,6 +761,14 @@ static FORCE_INLINE uint64_t socRunUntil(SoC *soc, struct ArmCpu *cpu, uint64_t 
 uint64_t socRun(SoC *soc, uint64_t maxCycles, uint64_t cyclesPerSecond) {
     soc->paceBreakSyscall = 0;
 
+    if (deviceGetType(soc->dev) == deviceTypeTX && !soc->pacePatch->enterPace) {
+        soc->pacePatchScanCycles += maxCycles;
+        if (soc->pacePatchScanCycles >= cyclesPerSecond) {
+            soc->pacePatchScanCycles %= cyclesPerSecond;
+            socPatchPaceFromRam(soc);
+        }
+    }
+
     return socRunUntil<0, false>(soc, soc->cpu, maxCycles, cyclesPerSecond);
 }
 
@@ -901,6 +911,71 @@ struct Buffer socGetMemoryData(struct SoC *soc) {
 
 struct Buffer socGetMemoryDirtyPages(struct SoC *soc) {
     return {.size = soc->bufferMemory.dirtyPagesSize, .data = soc->bufferMemory.dirtyPages};
+}
+
+bool socPatchPaceFromRam(struct SoC *soc) {
+    if (deviceGetType(soc->dev) != deviceTypeTX) return false;
+    if (!pacePatchTryInit(soc->pacePatch, RAM_BASE, soc->bufferMemory.buffer, soc->ramSize))
+        return false;
+
+    cpuInvalidateICacheRange(soc->cpu, soc->pacePatch->enterPace, 12);
+    return true;
+}
+
+void socTryPatchPaceAfterRamWrite(struct SoC *soc, uint32_t address, uint32_t size) {
+    static const uint32_t paceFirstInstruction = 0xe92d4ff1;
+    static const uint32_t paceLastInstruction = 0xe12fff1e;
+    static const uint32_t pacePatternSize = 104;
+    static const uint32_t paceLastCalloutOffset = 0x25b30 - 0x1fd28;
+
+    if (deviceGetType(soc->dev) != deviceTypeTX || address < RAM_BASE ||
+        address - RAM_BASE + size > soc->ramSize)
+        return;
+
+    if (soc->pacePatch->enterPace != 0 &&
+        (address + size <= soc->pacePatch->enterPace ||
+         address >= soc->pacePatch->enterPace + pacePatternSize))
+        return;
+
+    const uint32_t offset = address - RAM_BASE;
+    const uint8_t *written = soc->bufferMemory.buffer + offset;
+
+    if (soc->pacePatchCandidate != 0 &&
+        address <= soc->pacePatchCandidate + paceLastCalloutOffset &&
+        address + size >=
+            soc->pacePatchCandidate + paceLastCalloutOffset + sizeof(uint32_t)) {
+        const uint32_t candidateOffset = soc->pacePatchCandidate - RAM_BASE;
+        if (pacePatchTryInit(soc->pacePatch, soc->pacePatchCandidate,
+                             soc->bufferMemory.buffer + candidateOffset, pacePatternSize)) {
+            cpuInvalidateICacheRange(soc->cpu, soc->pacePatchCandidate, 12);
+            soc->pacePatchCandidate = 0;
+            return;
+        }
+    }
+
+    for (uint32_t i = 0; i + sizeof(uint32_t) <= size; i += sizeof(uint32_t)) {
+        uint32_t instruction;
+        memcpy(&instruction, written + i, sizeof(instruction));
+        if (instruction != paceLastInstruction ||
+            offset + i + sizeof(instruction) < pacePatternSize)
+            continue;
+
+        const uint32_t candidateOffset =
+            offset + i + sizeof(instruction) - pacePatternSize;
+        const uint32_t candidateAddress = RAM_BASE + candidateOffset;
+        if (candidateAddress == soc->pacePatch->enterPace &&
+            *(const uint32_t *)(soc->bufferMemory.buffer + candidateOffset) ==
+                paceFirstInstruction)
+            soc->pacePatch->enterPace = 0;
+
+        if (pacePatchTryInit(soc->pacePatch, candidateAddress,
+                             soc->bufferMemory.buffer + candidateOffset, pacePatternSize)) {
+            cpuInvalidateICacheRange(soc->cpu, candidateAddress, 12);
+            soc->pacePatchCandidate = 0;
+        } else {
+            soc->pacePatchCandidate = candidateAddress;
+        }
+    }
 }
 
 void socSdInsert(struct SoC *soc) {

@@ -5,15 +5,16 @@
 #include <string.h>
 
 #define findCallout(var, name, location)                                                     \
-    const uint32_t var = decodeBBlBlx(rom, enterPace + location - 0x1fd28);                  \
+    const uint32_t var =                                                                     \
+        decodeBBlBlx(buffer, bufferBase, enterPace + location - 0x1fd28);                    \
     if (!var) {                                                                              \
-        fprintf(stderr, "unable to locate callout for" name ", PACE will not be patched\n"); \
-        return;                                                                              \
+        fprintf(stderr, "unable to locate callout for " name ", PACE will not be patched\n"); \
+        return false;                                                                        \
     }                                                                                        \
     printf("found PACE callout for " name " at %#010x\n", var);
 
-static uint32_t decodeBBlBlx(void* rom, uint32_t addr) {
-    const uint32_t instruction = *(uint32_t*)(rom + addr);
+static uint32_t decodeBBlBlx(void* buffer, uint32_t bufferBase, uint32_t addr) {
+    const uint32_t instruction = *(uint32_t*)(buffer + addr - bufferBase);
     const uint8_t prefix = instruction >> 24;
 
     int32_t offset = instruction << 8;
@@ -43,7 +44,8 @@ struct PacePatch* createPacePatch() {
     return patch;
 }
 
-void pacePatchInit(struct PacePatch* patch, uint32_t romBase, void* rom, size_t romSize) {
+bool pacePatchTryInit(struct PacePatch* patch, uint32_t bufferBase, void* buffer,
+                      size_t bufferSize) {
     static const uint8_t paceStartPattern[] = {
         0xF1, 0x4F, 0x2D, 0xE9, 0x00, 0x00, 0x9D, 0xE5, 0x44, 0xA0, 0x90, 0xE5, 0x48, 0x40, 0x90,
         0xE5, 0x04, 0x50, 0x80, 0xE2, 0x24, 0x60, 0x80, 0xE2, 0xB2, 0x70, 0xDA, 0xE0, 0x44, 0xB0,
@@ -53,28 +55,42 @@ void pacePatchInit(struct PacePatch* patch, uint32_t romBase, void* rom, size_t 
         0xE2, 0x44, 0xA0, 0x80, 0xE5, 0x48, 0x40, 0x80, 0xE5, 0x00, 0x80, 0x80, 0xE5, 0x18, 0x90,
         0x9D, 0xE5, 0x00, 0x00, 0xA0, 0xE3, 0xF2, 0x4F, 0xBD, 0xE8, 0x1E, 0xFF, 0x2F, 0xE1};
 
-    if (!rom) return;
+    static const uint32_t patchedStartPattern[] = {
+        INSTR_PACE_ENTER,
+        INSTR_PACE_RESUME,
+        INSTR_PACE_RETURN_FROM_CALLOUT,
+    };
 
-    uint32_t paceLocation = 0;
-    for (uint32_t i = 0; i < romSize - sizeof(paceStartPattern); i += 4) {
-        if (memcmp(rom + i, paceStartPattern, sizeof(paceStartPattern)) != 0) continue;
+    if (!buffer) return false;
 
-        if (paceLocation != 0) {
+    uint32_t paceLocation = UINT32_MAX;
+    bool alreadyPatched = false;
+    if (bufferSize < sizeof(paceStartPattern)) return false;
+
+    for (uint32_t i = 0; i <= bufferSize - sizeof(paceStartPattern); i += 4) {
+        const bool original =
+            memcmp(buffer + i, paceStartPattern, sizeof(paceStartPattern)) == 0;
+        const bool patched =
+            memcmp(buffer + i, patchedStartPattern, sizeof(patchedStartPattern)) == 0 &&
+            memcmp(buffer + i + sizeof(patchedStartPattern),
+                   paceStartPattern + sizeof(patchedStartPattern),
+                   sizeof(paceStartPattern) - sizeof(patchedStartPattern)) == 0;
+        if (!original && !patched) continue;
+
+        if (paceLocation != UINT32_MAX) {
             fprintf(stderr,
                     "PACE signature found in both %#010x and %#010x, PACE will not be patched\n",
                     paceLocation, i);
-            return;
+            return false;
         }
 
         paceLocation = i;
+        alreadyPatched = patched;
     }
 
-    if (!paceLocation) {
-        fprintf(stderr, "unable to locate PACE, will not be patched\n");
-        return;
-    }
+    if (paceLocation == UINT32_MAX) return false;
 
-    const uint32_t enterPace = romBase + paceLocation;
+    const uint32_t enterPace = bufferBase + paceLocation;
     printf("found PACE entry at %#010x\n", enterPace);
 
     findCallout(calloutSyscall, "syscall", 0x25894);
@@ -87,9 +103,11 @@ void pacePatchInit(struct PacePatch* patch, uint32_t romBase, void* rom, size_t 
     findCallout(calloutTrap8, "trap 8", 0x25844);
     findCallout(calloutUnimplementedInstr, "unimplemented instruction", 0x25b30);
 
-    ((uint32_t*)rom)[(paceLocation >> 2)] = INSTR_PACE_ENTER;
-    ((uint32_t*)rom)[(paceLocation >> 2) + 1] = INSTR_PACE_RESUME;
-    ((uint32_t*)rom)[(paceLocation >> 2) + 2] = INSTR_PACE_RETURN_FROM_CALLOUT;
+    if (!alreadyPatched) {
+        ((uint32_t*)buffer)[(paceLocation >> 2)] = INSTR_PACE_ENTER;
+        ((uint32_t*)buffer)[(paceLocation >> 2) + 1] = INSTR_PACE_RESUME;
+        ((uint32_t*)buffer)[(paceLocation >> 2) + 2] = INSTR_PACE_RETURN_FROM_CALLOUT;
+    }
 
     patch->enterPace = enterPace;
     patch->resumePace = patch->enterPace + 4;
@@ -106,5 +124,10 @@ void pacePatchInit(struct PacePatch* patch, uint32_t romBase, void* rom, size_t 
 
     printf("patching PACE\n");
 
-    return;
+    return true;
+}
+
+void pacePatchInit(struct PacePatch* patch, uint32_t romBase, void* rom, size_t romSize) {
+    if (!pacePatchTryInit(patch, romBase, rom, romSize))
+        fprintf(stderr, "unable to locate PACE, will not be patched\n");
 }

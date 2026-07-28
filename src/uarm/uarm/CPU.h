@@ -104,6 +104,7 @@ uint32_t cpuGetRegExternal(struct ArmCpu *cpu, uint_fast8_t reg);
 void cpuSetReg(struct ArmCpu *cpu, uint_fast8_t reg, uint32_t val);
 bool cpuMemOpExternal(struct ArmCpu *cpu, void *buf, uint32_t vaddr, uint_fast8_t size,
                       bool write);  // for external use
+void cpuInvalidateICacheRange(struct ArmCpu *cpu, uint32_t addr, uint32_t size);
 
 void cpuCoprocessorRegister(struct ArmCpu *cpu, uint8_t cpNum, struct ArmCoprocessor *coproc);
 

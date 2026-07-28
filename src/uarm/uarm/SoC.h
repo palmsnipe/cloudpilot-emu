@@ -72,6 +72,8 @@ void socSetNandDirty(struct SoC *soc, bool isDirty);
 
 struct Buffer socGetMemoryData(struct SoC *soc);
 struct Buffer socGetMemoryDirtyPages(struct SoC *soc);
+bool socPatchPaceFromRam(struct SoC *soc);
+void socTryPatchPaceAfterRamWrite(struct SoC *soc, uint32_t address, uint32_t size);
 
 bool socSave(struct SoC *soc);
 bool socLoad(struct SoC *soc, size_t savestateSize, void *savestateData);

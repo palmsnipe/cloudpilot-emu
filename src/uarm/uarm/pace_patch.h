@@ -1,6 +1,7 @@
 #ifndef _PACE_PATCH_H_
 #define _PACE_PATCH_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -31,6 +32,8 @@ struct PacePatch {
 struct PacePatch* createPacePatch();
 
 void pacePatchInit(struct PacePatch* patch, uint32_t romBase, void* rom, size_t romSize);
+bool pacePatchTryInit(struct PacePatch* patch, uint32_t bufferBase, void* buffer,
+                      size_t bufferSize);
 
 #ifdef __cplusplus
 }

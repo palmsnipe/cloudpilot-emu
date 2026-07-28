@@ -105,6 +105,8 @@ bool ramAccessF(void* userData, uint32_t pa, uint_fast8_t size, bool write, void
             default:
                 return false;
         }
+
+        socTryPatchPaceAfterRamWrite(ram->soc, pa, size);
     } else {
         switch (size) {
             case 1:

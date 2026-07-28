@@ -762,6 +762,10 @@ bool cpuMemOpExternal(struct ArmCpu *cpu, void *buf, uint32_t vaddr, uint_fast8_
     }
 }
 
+void cpuInvalidateICacheRange(struct ArmCpu *cpu, uint32_t addr, uint32_t size) {
+    icacheInvalRange(cpu->ic, addr, size);
+}
+
 #ifdef SUPPORT_AXIM_PRINTF
 static uint32_t cpuPrvAximSysPrintfGetParam(struct ArmCpu *cpu, uint32_t *atP) {
     uint32_t at = *atP;
