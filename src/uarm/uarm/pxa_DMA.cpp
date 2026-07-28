@@ -80,6 +80,11 @@ static void socDmaPrvChannelIrqRecalc(struct SocDma* dma, uint_fast8_t channel) 
 
         dma->DINT |= 1 << channel;
     }
+    if ((dma->channels[channel].CSR & 0x00800010ul) == 0x00800010ul) {
+        // A peripheral request made after the channel stopped raises an
+        // interrupt when RASIRQEN is enabled.
+        dma->DINT |= 1 << channel;
+    }
 
     socIcInt(dma->ic, PXA_I_DMA, !!dma->DINT);
 }
@@ -401,10 +406,22 @@ void socDmaExternalReq(struct SocDma* dma, uint_fast8_t chNum, bool requested) {
     uint32_t cfg = dma->CMR[chNum];
 
     if (cfg & 0x80) {
-        if (!requested)
-            dma->channels[cfg & 0x1f].CSR &= ~0x100;
-        else
-            dma->channels[cfg & 0x1f].CSR |= 0x100;
+        const uint_fast8_t channel = cfg & 0x1f;
+        struct PxaDmaChannel* ch = &dma->channels[channel];
+
+        if (!requested) {
+            ch->CSR &= ~0x100;
+        } else {
+            ch->CSR |= 0x100;
+
+            // PXA270 latches RASIntr whenever a mapped peripheral requests
+            // service after its channel has stopped. The status bit is
+            // independent of RASIRQEN and remains set until software clears it.
+            if (!socDmaPrvChannelRunning(dma, ch) && !(ch->CSR & 0x10)) {
+                ch->CSR |= 0x10;
+                socDmaPrvChannelIrqRecalc(dma, channel);
+            }
+        }
     }
 }
 
