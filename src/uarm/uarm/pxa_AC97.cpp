@@ -91,7 +91,7 @@ static void socAC97prvIrqUpdate(struct SocAC97 *ac97) {
     irq = irq || !!(ac97->misr & (ac97->micr << 1) & 0x14);
 
     irq = irq || (ac97->gcr & ac97->gsr & 0x300);
-    irq = irq || (ac97->gsr & 0x000c0000ul);
+    irq = irq || (ac97->gcr & ac97->gsr & 0x000c0000ul);
 
     socIcInt(ac97->ic, PXA_I_AC97, irq);
 }
@@ -354,14 +354,15 @@ static bool socAC97PrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
 
     if (cd) {
         uint16_t readVal = cd->prevReadVal;
-
         pa &= 0x3f;
         pa *= 2;
 
         if (write && cd->regW && cd->regW(cd->userData, pa, val))
             ac97->gsr |= 0x00080000ul;
-        else if (!write && cd->regR && cd->regR(cd->userData, pa, &cd->prevReadVal))
+        else if (!write && cd->regR && cd->regR(cd->userData, pa, &cd->prevReadVal)) {
             ac97->gsr |= 0x00040000ul;
+            if (cd == &ac97->primaryAudio && pa == 0x7a) readVal = cd->prevReadVal;
+        }
 
         ac97->car = 0;
         val = readVal;

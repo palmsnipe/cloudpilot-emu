@@ -2,9 +2,13 @@
 
 ## Current behavior
 
-Palm OS system sounds work through the emulator's synthesized tone path. Streamed audio reaches
-Palm's software buffers, but Pocket Tunes playback remains blocked before Palm's mixer consumes
-those buffers.
+Palm OS system sounds and streamed audio both reach the host audio queue. Pocket Tunes decodes an
+MP3, feeds Palm's mixer, advances its playback position, and produces nonzero PCM through the TX's
+real ping-pong AC97 DMA path.
+
+Sessions saved before working codec completion may contain a stopped audio driver. Reset the Palm
+once after loading such a session so Palm OS initializes the codec and DMA with the corrected
+hardware state.
 
 ## Verified stream path
 
@@ -16,8 +20,8 @@ Tracing the Palm OS sound calls and the 68K callback bridge established the foll
 - Palm OS invokes the callback four times during stream prefill.
 - Every callback returns success, and the amount of nonzero decoded PCM increases on each call.
 
-The MP3 decoder and the 68K-to-ARM callback bridge are therefore working. The failure is after
-software prefill, in the path that should consume those buffers and program AC97 DMA.
+This established that the original failure was after software prefill, in the path that should
+consume those buffers and program AC97 DMA.
 
 ## Palm audio driver handoff
 
@@ -30,11 +34,11 @@ Reverse engineering the Palm TX AudioExt and HAL code located the missing handof
 - DMA completion callback `0x20096f74` releases the semaphore that lets the mixer reuse a buffer.
 - The mixer then submits the other ping-pong buffer and repeats.
 
-The third `HALSoundWrite` blocks because the mixer never consumes the ring. A direct host-audio
-bridge confirmed the PCM and pacing, but blocked the entire emulated CPU while the host queue was
-full, so it was rejected and removed.
+Before codec completion was fixed, the third `HALSoundWrite` blocked because the mixer never
+consumed the ring. A direct host-audio bridge confirmed the PCM and pacing, but blocked the entire
+emulated CPU while the host queue was full, so it was rejected and removed.
 
-## Hardware state after prefill
+## Historical hardware state after prefill
 
 After the fourth callback:
 
@@ -49,46 +53,39 @@ After the fourth callback:
 This shows that the existing AC97 FIFO and host audio queue are downstream of the blocker. Changing
 sample conversion or the SDL audio driver cannot fix this state.
 
-## Codec completion experiment
+## Codec completion and power-status fix
 
 Recognized WM9712 register reads reported success, but recognized register writes updated the codec
 model and returned `false`. As a result, the PXA controller never set `GSR.CDONE` for those writes.
 The controller also asserted its interrupt for `SDONE` and `CDONE` regardless of the corresponding
 `GCR` enable bits.
 
-An experiment that returned success for codec writes and gated completion interrupts with `GCR`
-changed Pocket Tunes from stopped to apparently playing. It was not a valid fix:
-
-- no PCM DMA was started;
-- the playback position still did not advance;
-- a fresh Palm TX boot reached touchscreen calibration, but pen input no longer completed
-  calibration.
-
-The isolated experiment was removed. A later experiment combined three changes:
+Correct codec transaction completion requires three controller/codec behaviors:
 
 - recognized WM9712 writes report successful completion;
 - `SDONE` and `CDONE` assert the AC97 interrupt only when their `GCR` enables are set;
 - `DIGI_RES` returns the digitizer conversion produced by the current access rather than the
   preceding codec transaction.
 
-This combination booted without an SD card and was tested through repeated taps in an alert, the
-launcher, Media, and Pocket Tunes. Returning successful writes without the interrupt gating or
-current `DIGI_RES` value either stalled boot or left touchscreen coordinates stale.
+The combination initially left a fresh or SD-triggered warm boot on a blank screen. An exact build
+of the pre-completion commit resumed the same session and card normally, confirming that this was
+an AC97 regression rather than an SD/PACE mount failure.
 
-It was still rejected: with the same saved launcher session and SD image, the pre-change emulator
-resumed normally, while successful codec completion forced Palm through a reset and left the
-post-boot UI blank. Delaying completion until the next AC97 controller access did not remove the
-regression. Codec completion must therefore be implemented together with the reset/card-mount PACE
-path, not committed in isolation.
+AC97 transaction tracing showed Palm repeatedly reading WM9712 register `0x26`. The emulator stored
+and returned that register as an ordinary writable value, but its low nibble is read-only status:
+`REF`, `ANL`, `DAC`, and `ADC` report whether their corresponding power domains are ready. Palm had
+successfully powered the codec, then waited forever for status bits that the emulator never
+generated.
+
+The fix stores only the writable `PR6..PR0` controls and derives the four ready flags as the inverse
+of `PR2`, `PR3`, `PR1`, and `PR0`, as specified by the WM9712 datasheet. With valid power status,
+Palm completes audio initialization, the SD/PACE mount completes, and touchscreen input remains
+functional.
 
 Two follow-up transaction models were also rejected:
 
 - completing the transaction on the next emulated PCM tick caused stale touchscreen coordinates;
 - completing it on the next AC97 MMIO access still broke touchscreen calibration.
-
-Separately gating the `CDONE` interrupt did not help. The presence of `GSR.CDONE` itself, rather
-than only its IRQ timing, changes Palm's later codec handling. Any future completion implementation
-must account for how Palm clears or consumes the status before enabling the write-success result.
 
 The PXA27x controller has known slot-12 errata around `SDONE` and `CDONE`. Linux uses a hybrid
 interrupt/timeout protocol and performs a second codec read after completion because that read
@@ -98,18 +95,20 @@ transaction state machine:
 - [Linux PXA2xx AC97 transaction implementation](https://codebrowser.dev/linux/linux/sound/arm/pxa2xx-ac97-lib.c.html)
 - [Linux PXA2xx AC97 register definitions](https://android.googlesource.com/kernel/common/+/refs/tags/android15-6.6.100_r00/sound/arm/pxa2xx-ac97-regs.h)
 
-## Recommended next steps
+## Final verification
 
-1. Determine why successful AC-Link completion forces a Palm reset and why the TX SD-mount PACE
-   suspension does not recover its UI after that reset. Require the same saved launcher session and
-   SD image to resume normally before accepting the codec change.
-2. Keep the completion interrupt gated by `GCR` and the current-value handling for `DIGI_RES` when
-   retesting; both are required for working boot and touch without a card.
-3. Re-run the Pocket Tunes test and require all of the following before accepting streamed audio:
-   advancing playback time, repeated stream callbacks after prefill, nonzero DMA source data,
-   nonzero WM9712 PCM samples, and working touchscreen input after a cold boot.
-4. If the mixer still blocks, trace whether the first channel-0 completion reaches callback
-   `0x20096f74` and signals the low-level driver's buffer semaphore.
+The accepted implementation was tested from a launcher session that performs the TX SD-card warm
+boot, rather than from a session containing previously initialized audio state:
+
+- the card mounted and PACE acceleration was restored after MMC became idle;
+- a command-generated tap left Date & Time preferences, proving touchscreen input still worked;
+- channel 0 alternated the two 4096-byte AC97 output buffers and delivered completion interrupts;
+- Pocket Tunes repeatedly invoked `HALSoundWrite` with decoded buffers containing nonzero PCM;
+- nonzero samples reached the WM9712 output callback and host audio queue;
+- Pocket Tunes advanced from `0:00` to `0:11`.
+
+The WM9712 power/status definitions were checked against the
+[WM9712L datasheet](https://www.mouser.com/datasheet/2/76/WM9712L_v4.6-1142166.pdf).
 
 Saved test assets and sessions live outside the repository under
 `palm-dev/.local/palmtx-mp3-test`. They must not be committed because they include Palm ROM state

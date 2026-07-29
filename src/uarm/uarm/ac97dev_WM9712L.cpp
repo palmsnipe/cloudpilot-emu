@@ -225,7 +225,11 @@ static bool wm9712LprvCodecRegR(void *userData, uint32_t regAddr, uint16_t *regV
             break;
 
         case PDOWN2:
-            val = wm->pdown2;
+            val = wm->pdown2 & 0x7f00;
+            if (!(wm->pdown2 & 0x0400)) val |= 0x0008;  // VREF ready
+            if (!(wm->pdown2 & 0x0800)) val |= 0x0004;  // analogue mixers ready
+            if (!(wm->pdown2 & 0x0200)) val |= 0x0002;  // DACs ready
+            if (!(wm->pdown2 & 0x0100)) val |= 0x0001;  // ADCs ready
             break;
 
         case EXTDAUDIOID:
@@ -372,7 +376,7 @@ static bool wm9712LprvCodecRegW(void *userData, uint32_t regAddr, uint16_t val) 
             break;
 
         case PDOWN2:
-            wm->pdown2 = val;
+            wm->pdown2 = val & 0x7f00;
             break;
 
         case EXTDAUDIOCTL:
@@ -453,7 +457,7 @@ static bool wm9712LprvCodecRegW(void *userData, uint32_t regAddr, uint16_t val) 
                     (unsigned)regAddr);
             return false;
     }
-    return false;
+    return true;
 }
 
 static bool wm9712LprvUnusedRegR(void *userData, uint32_t regAddr, uint16_t *regValP) {
