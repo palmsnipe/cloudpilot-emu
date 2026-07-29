@@ -169,6 +169,32 @@ static bool headpatch_SysSleep(void* ctx, uint32_t syscall, uint32_t* registers)
     return false;
 }
 
+static bool writeKeyEvent(struct PatchContext* patchContext, uint32_t eventP, uint16_t key) {
+    uint8_t event[24] = {0};
+    event[0] = 4;  // keyDownEvent
+    event[8] = key;
+    event[9] = key >> 8;
+    for (size_t i = 0; i < sizeof(event); ++i)
+        if (!cpuMemOpExternal(patchContext->cpu, &event[i], eventP + i, 1, true)) return false;
+
+    return true;
+}
+
+static bool headpatch_EvtGetSysEvent(void* ctx, uint32_t syscall, uint32_t* registers) {
+    struct PatchContext* patchContext = ctx;
+    uint16_t key;
+    if (registers[0] && syscallDispatchTakeNativeKey(patchContext->sd, &key) &&
+        writeKeyEvent(patchContext, registers[0], key))
+        return false;
+
+    if (patchContext->deviceType == deviceTypeZire72 ||
+        patchContext->deviceType == deviceTypeTX) {
+        const int32_t timeout = registers[1];
+        if (timeout < 0 || timeout > 2) registers[1] = 2;
+    }
+    return true;
+}
+
 static void tailpatch_uiInitialize(void* ctx, uint32_t syscall,
                                    const uint32_t* registersAtinvocation, uint32_t* registers) {
     struct PatchContext* patchContext = ctx;
@@ -218,6 +244,9 @@ struct PatchContext* registerPatches(struct PatchDispatch* patchDispatch,
                           tailpatch_SysSetOrientation, ctx);
 
     patchDispatchAddPatch(patchDispatch, SYSCALL_SYS_SLEEP, headpatch_SysSleep, NULL, ctx);
+
+    patchDispatchAddPatch(patchDispatch, SYSCALL_EVT_GET_SYS_EVENT, headpatch_EvtGetSysEvent, NULL,
+                          ctx);
 
     patchDispatchAddPatch(patchDispatch, SYSCALL_UI_INITIALIZE, NULL, tailpatch_uiInitialize, ctx);
 

@@ -23,7 +23,7 @@
 
 #define PREPARE_INJECTED_CALL_IPS 50000000ull
 #define PREPARE_INJECTED_CALL_TIMEOUT_SEC 1
-#define PREPARE_KEYBOARD_CALL_MAX_CYCLES 5000000ull
+#define PREPARE_KEYBOARD_PACE_CALL_MAX_CYCLES 5000000ull
 
 #define INSTRUCTION_M68K_TRAP0 0x4E40
 
@@ -88,14 +88,13 @@ struct ScratchState {
 };
 
 struct SyscallDispatch {
-    enum class KeyboardMode { unknown, pace, native };
-
     struct SoC* soc;
 
     ScratchState scratchStates[MAX_NEST_LEVEL];
     size_t nestLevel{0};
     bool deadMansSwitch{false};
-    KeyboardMode keyboardMode{KeyboardMode::unknown};
+    bool nativeKeyPending{false};
+    uint16_t nativeKey{0};
 };
 
 struct SyscallDispatch* initSyscallDispatch(struct SoC* soc) {
@@ -110,10 +109,6 @@ struct SyscallDispatch* initSyscallDispatch(struct SoC* soc) {
 bool syscallDispatchInProgress(struct SyscallDispatch* sd) { return sd->nestLevel > 0; }
 
 bool syscallDispatchM68kSupport(struct SyscallDispatch* sd) { return socIsPacePatched(sd->soc); }
-
-void syscallDispatchResetKeyboardMode(struct SyscallDispatch* sd) {
-    sd->keyboardMode = SyscallDispatch::KeyboardMode::unknown;
-}
 
 bool syscallDispatchTryPrepare(struct SyscallDispatch* sd, uint64_t maxCycles) {
     if (!syscallDispatchM68kSupport(sd)) return false;
@@ -317,22 +312,6 @@ uint16_t syscall_FtrGet(struct SyscallDispatch* sd, uint32_t flags, uint32_t cre
     return err;
 }
 
-static uint16_t syscall_EvtEnqueueKey(struct SyscallDispatch* sd, uint32_t flags, uint16_t chr,
-                                      uint16_t keyCode, uint16_t modifiers) {
-    const size_t nestLevel = pushState(sd, nativeCallPushType(flags));
-    uint32_t* registers = cpuGetRegisters(socGetCpu(sd->soc));
-
-    registers[0] = chr;
-    registers[1] = keyCode;
-    registers[2] = modifiers;
-    executeInjectedSyscall(sd, flags, SYSCALL_EVT_ENQUEUE_KEY);
-
-    const uint16_t err = registers[0];
-    popState(sd, nestLevel);
-
-    return err;
-}
-
 static uint32_t syscall68k(struct SyscallDispatch* sd, uint32_t flags, uint16_t syscall,
                            bool returnPtr, std::function<void()> setupStack) {
     const size_t nestLevel = pushState(
@@ -476,22 +455,27 @@ bool syscallDispatchEnqueueKey(struct SyscallDispatch* sd, uint16_t key) {
         !systemStateIsUiInitialized(socGetSystemState(sd->soc)))
         return false;
 
-    if (sd->keyboardMode == SyscallDispatch::KeyboardMode::native)
-        return syscall_EvtEnqueueKey(sd, SC_EXECUTE_FULL, key, 0, 0) == 0;
-
-    const bool wasModePace = cpuIsModePace(socGetCpu(sd->soc));
-    if (!wasModePace) {
-        sd->keyboardMode = SyscallDispatch::KeyboardMode::native;
-        return syscall_EvtEnqueueKey(sd, SC_EXECUTE_FULL, key, 0, 0) == 0;
+    if (!cpuIsModePace(socGetCpu(sd->soc))) {
+        if (sd->nativeKeyPending) return false;
+        sd->nativeKey = key;
+        sd->nativeKeyPending = true;
+        return true;
     }
 
     if (syscallDispatchM68kSupport(sd) &&
-        syscallDispatchTryPrepare(sd, PREPARE_KEYBOARD_CALL_MAX_CYCLES)) {
-        sd->keyboardMode = SyscallDispatch::KeyboardMode::pace;
+        syscallDispatchTryPrepare(sd, PREPARE_KEYBOARD_PACE_CALL_MAX_CYCLES)) {
         return syscall68k_EvtEnqueueKey(sd, SC_EXECUTE_FULL, key, 0, 0) == 0;
     }
 
     return false;
+}
+
+bool syscallDispatchTakeNativeKey(struct SyscallDispatch* sd, uint16_t* key) {
+    if (!sd->nativeKeyPending || !key) return false;
+
+    *key = sd->nativeKey;
+    sd->nativeKeyPending = false;
+    return true;
 }
 
 uint16_t syscall68k_SysGetOrientation(struct SyscallDispatch* sd, uint32_t flags) {

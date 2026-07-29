@@ -25,7 +25,7 @@ bool syscallDispatchInProgress(struct SyscallDispatch* sd);
 bool syscallDispatchM68kSupport(struct SyscallDispatch* sd);
 bool syscallDispatchPrepare(struct SyscallDispatch* sd);
 bool syscallDispatchTryPrepare(struct SyscallDispatch* sd, uint64_t maxCycles);
-void syscallDispatchResetKeyboardMode(struct SyscallDispatch* sd);
+bool syscallDispatchTakeNativeKey(struct SyscallDispatch* sd, uint16_t* key);
 
 bool syscallDispatch_strncpy_toHost(struct SyscallDispatch* sd, void* dest, uint32_t src,
                                     size_t maxlen);

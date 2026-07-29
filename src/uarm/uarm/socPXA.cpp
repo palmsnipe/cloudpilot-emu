@@ -584,7 +584,6 @@ void socKeyUp(SoC *soc, enum KeyId key) { soc->keyEventQueue->Push(KeyEvent::Key
 void socPenDown(SoC *soc, int x, int y) {
     soc->penX = x;
     soc->penY = y;
-    syscallDispatchResetKeyboardMode(soc->syscallDispatch);
     soc->penEventQueue->Push(PenEvent::PenDown(std::min<int>(std::max<int>(x, 0), 320),
                                                std::min<int>(std::max<int>(y, 0), 480)));
 }
