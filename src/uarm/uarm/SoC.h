@@ -51,6 +51,7 @@ void socKeyDown(struct SoC *soc, enum KeyId key);
 void socKeyUp(struct SoC *soc, enum KeyId key);
 void socPenDown(struct SoC *soc, int x, int y);
 void socPenUp(struct SoC *soc);
+bool socPenInputPending(struct SoC *soc);
 void socSyncOrientation(struct SoC *soc);
 
 void socSleep(struct SoC *soc);

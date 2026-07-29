@@ -71,8 +71,6 @@ void SdlAudioDriver::AudioCallback(uint8_t* stream, int len) {
 
     if (!audioBuffering && samplesPending < bufferThresholdStart) {
         audioBuffering = true;
-
-        std::cout << "audio underrun" << std::endl;
     }
 
     if (!audioBackpressure && samplesPending > backpressureThresholdStart) audioBackpressure = true;

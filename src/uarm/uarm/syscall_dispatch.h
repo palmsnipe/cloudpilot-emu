@@ -25,6 +25,7 @@ bool syscallDispatchInProgress(struct SyscallDispatch* sd);
 bool syscallDispatchM68kSupport(struct SyscallDispatch* sd);
 bool syscallDispatchPrepare(struct SyscallDispatch* sd);
 bool syscallDispatchTryPrepare(struct SyscallDispatch* sd, uint64_t maxCycles);
+void syscallDispatchResetKeyboardMode(struct SyscallDispatch* sd);
 
 bool syscallDispatch_strncpy_toHost(struct SyscallDispatch* sd, void* dest, uint32_t src,
                                     size_t maxlen);
@@ -41,6 +42,8 @@ uint16_t syscall_MemPtrFree(struct SyscallDispatch* sd, uint32_t flags, uint32_t
 
 uint16_t syscall_FtrGet(struct SyscallDispatch* sd, uint32_t flags, uint32_t creator,
                         uint16_t ftrNum, uint32_t valueP);
+
+bool syscallDispatchEnqueueKey(struct SyscallDispatch* sd, uint16_t key);
 
 uint32_t syscall68k_SysGetOsVersionString(struct SyscallDispatch* sd, uint32_t flags);
 uint32_t syscall68k_MemPtrNew(struct SyscallDispatch* sd, uint32_t flags, uint32_t size);

@@ -16,6 +16,7 @@
 #include "icache.h"
 #include "mem.h"
 #include "memcpy.h"
+#include "netlib.h"
 #include "pace.h"
 #include "patch68k.h"
 #include "patch_dispatch.h"
@@ -738,6 +739,18 @@ static FORCE_INLINE bool cpuPrvMemOp(struct ArmCpu *cpu, void *buf, uint32_t vad
 
     return false;
 #endif
+}
+
+static FORCE_INLINE bool cpuPrvMemOpWord(struct ArmCpu *cpu, uint32_t *value, uint32_t vaddr,
+                                         bool write, bool priviledged, uint_fast8_t *fsrP) {
+    const uint_fast8_t rotation = (vaddr & 3) * 8;
+    if (!rotation || cp15AlignmentFaultsEnabled(cpu->cp15))
+        return cpuPrvMemOp<4>(cpu, value, vaddr, write, priviledged, fsrP);
+
+    if (!cpuPrvMemOp<4>(cpu, value, vaddr & ~3UL, write, priviledged, fsrP)) return false;
+
+    if (!write) *value = cpuPrvROR(*value, rotation);
+    return true;
 }
 
 // for external use
@@ -1823,7 +1836,7 @@ static void execFn_load_store_2(struct ArmCpu *cpu, uint32_t instr) {
 
     if (mode & ARM_MODE_2_LOAD) {
         if (mode & ARM_MODE_2_WORD) {
-            ok = cpuPrvMemOp<4>(cpu, &memVal32, ea, false, privileged, &fsr);
+            ok = cpuPrvMemOpWord(cpu, &memVal32, ea, false, privileged, &fsr);
             if (!ok) {
                 cpuPrvHandleMemErr(cpu, ea, false, false, fsr);
                 return;
@@ -1863,7 +1876,7 @@ static void execFn_load_store_2(struct ArmCpu *cpu, uint32_t instr) {
 
         if (mode & ARM_MODE_2_WORD) {
             memVal32 = op1;
-            ok = cpuPrvMemOp<4>(cpu, &memVal32, ea, true, privileged, &fsr);
+            ok = cpuPrvMemOpWord(cpu, &memVal32, ea, true, privileged, &fsr);
             if (!ok) {
                 cpuPrvHandleMemErr(cpu, ea, true, false, fsr);
                 return;
@@ -3520,6 +3533,9 @@ ATTR_EMCC_NOINLINE static uint32_t cpuCycleArm(struct ArmCpu *cpu, uint32_t cycl
 
     while (cycleAcc < cycles) {
         cpu->curInstrPC = cpu->regs[REG_NO_PC];  // needed for stub to get proper pc
+        if (unlikely(netlibNativeCallPossible(cpu->curInstrPC)) &&
+            netlibHandleNative(cpu, cpu->curInstrPC))
+            continue;
         gdbStubReportPc(cpu->debugStub, cpu->regs[REG_NO_PC],
                         true);  // early in case it changes PC
 

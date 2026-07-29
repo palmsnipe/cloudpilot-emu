@@ -175,15 +175,10 @@ void Uarm::QueueKey(uint16_t key) {
 }
 
 void Uarm::ProcessPendingKey() {
-    if (pendingKeys.empty()) return;
+    if (pendingKeys.empty() || socPenInputPending(soc)) return;
 
     SyscallDispatch* sd = socGetSyscallDispatch(soc);
-    if (!syscallDispatchM68kSupport(sd) || syscallDispatchInProgress(sd) ||
-        !syscallDispatchPrepare(sd))
-        return;
-
-    if (syscall68k_EvtEnqueueKey(sd, SC_EXECUTE_FULL, pendingKeys.front(), 0, 0) == 0)
-        pendingKeys.pop_front();
+    if (syscallDispatchEnqueueKey(sd, pendingKeys.front())) pendingKeys.pop_front();
 }
 
 uint32_t Uarm::PendingSamples() { return audioQueuePendingSamples(audioQueue); }

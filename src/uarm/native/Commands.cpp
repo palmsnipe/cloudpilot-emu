@@ -598,13 +598,9 @@ void commands::ProcessPendingInput(Context& context) {
         context.penGestureActive = false;
         return;
     }
-    if (context.pendingKeys.empty()) return;
+    if (context.pendingKeys.empty() || socPenInputPending(context.soc)) return;
 
     SyscallDispatch* sd = socGetSyscallDispatch(context.soc);
-    if (!syscallDispatchM68kSupport(sd) || syscallDispatchInProgress(sd) ||
-        !syscallDispatchPrepare(sd))
-        return;
-
-    if (syscall68k_EvtEnqueueKey(sd, SC_EXECUTE_FULL, context.pendingKeys.front(), 0, 0) == 0)
+    if (syscallDispatchEnqueueKey(sd, context.pendingKeys.front()))
         context.pendingKeys.pop_front();
 }

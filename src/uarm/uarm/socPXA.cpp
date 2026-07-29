@@ -90,6 +90,7 @@
 #define PCM_HZ_DISABLED (44100 / 3)
 
 #define MIN_EVENT_QUEUE_TICKS_BEFORE_PEN_UP 2
+#define EVENT_QUEUE_TICKS_BEFORE_KEYBOARD_INPUT 8
 
 struct PenEvent {
     bool penDown;
@@ -126,6 +127,7 @@ struct SoC {
     int penY;
     uint64_t eventQueueTicks;
     uint64_t eventQueueTicksAtPenDown;
+    uint64_t eventQueueTicksAtPenUp;
 
     bool enablePcmOutput;
     bool pcmSuspended;
@@ -582,6 +584,7 @@ void socKeyUp(SoC *soc, enum KeyId key) { soc->keyEventQueue->Push(KeyEvent::Key
 void socPenDown(SoC *soc, int x, int y) {
     soc->penX = x;
     soc->penY = y;
+    syscallDispatchResetKeyboardMode(soc->syscallDispatch);
     soc->penEventQueue->Push(PenEvent::PenDown(std::min<int>(std::max<int>(x, 0), 320),
                                                std::min<int>(std::max<int>(y, 0), 480)));
 }
@@ -598,6 +601,13 @@ void socPenUp(SoC *soc) {
         soc->orientationSyncCountdown = 3;
         soc->orientationSyncRetries = 10;
     }
+}
+
+bool socPenInputPending(SoC *soc) {
+    return soc->penDown || soc->penEventQueue->GetSize() > 0 ||
+           (soc->eventQueueTicksAtPenUp > 0 &&
+            soc->eventQueueTicks - soc->eventQueueTicksAtPenUp <
+                EVENT_QUEUE_TICKS_BEFORE_KEYBOARD_INPUT);
 }
 
 void socSyncOrientation(SoC *soc) {
@@ -655,6 +665,7 @@ static void socPumpPenEventQueue(SoC *soc) {
 
     if (evt.penDown || soc->penDown) {
         if (evt.penDown && !soc->penDown) soc->eventQueueTicksAtPenDown = soc->eventQueueTicks;
+        if (!evt.penDown && soc->penDown) soc->eventQueueTicksAtPenUp = soc->eventQueueTicks;
         soc->penDown = evt.penDown;
 
         deviceTouch(soc->dev, evt.x, evt.y);

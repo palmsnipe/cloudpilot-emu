@@ -118,6 +118,9 @@ static bool cp15prvCoprocRegXferFunc(struct ArmCpu* cpu, void* userData, bool tw
                         mmuSetS(cp15->mmu, (val & 0x00000100UL) != 0);
                         cp15->control ^= 0x00000100UL;
                     }
+                    if (tmp & 0x00000002UL) {  // A bit
+                        cp15->control ^= 0x00000002UL;
+                    }
                     if (tmp & 0x00000001UL) {  // M bit
 
                         cp15->mmuSwitchCy = 2;
@@ -358,6 +361,10 @@ struct ArmCP15* cp15Init(struct ArmCpu* cpu, struct ArmMmu* mmu, struct icache* 
 void cp15SetFaultStatus(struct ArmCP15* cp15, uint32_t addr, uint_fast8_t faultStatus) {
     cp15->FAR = addr;
     cp15->FSR = faultStatus;
+}
+
+bool cp15AlignmentFaultsEnabled(struct ArmCP15* cp15) {
+    return (cp15->control & 0x00000002UL) != 0;
 }
 
 template <typename T>

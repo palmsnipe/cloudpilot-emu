@@ -83,7 +83,6 @@ static void penCurrentOrientationToPortrait(const struct PatchContext* patchCont
 }
 
 static bool headpatch_SysSetAutoOffTime(void* ctx, uint32_t syscall, uint32_t* registers) {
-    fprintf(stderr, "overriding auto off %u -> 0\n", registers[0]);
     registers[0] = 0;
 
     return true;

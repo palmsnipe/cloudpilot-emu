@@ -174,15 +174,10 @@ void SdlEventHandler::HandleTextInput(const char* text) {
 void SdlEventHandler::QueueKey(uint16_t key) { pendingKeys.push_back(key); }
 
 void SdlEventHandler::ProcessPendingKey() {
-    if (pendingKeys.empty()) return;
+    if (pendingKeys.empty() || socPenInputPending(soc)) return;
 
     SyscallDispatch* sd = socGetSyscallDispatch(soc);
-    if (!syscallDispatchM68kSupport(sd) || syscallDispatchInProgress(sd) ||
-        !syscallDispatchPrepare(sd))
-        return;
-
-    if (syscall68k_EvtEnqueueKey(sd, SC_EXECUTE_FULL, pendingKeys.front(), 0, 0) == 0)
-        pendingKeys.pop_front();
+    if (syscallDispatchEnqueueKey(sd, pendingKeys.front())) pendingKeys.pop_front();
 }
 
 bool SdlEventHandler::RedrawRequested() const { return redrawRequested; }
