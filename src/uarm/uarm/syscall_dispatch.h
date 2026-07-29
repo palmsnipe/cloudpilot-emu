@@ -74,6 +74,9 @@ uint16_t syscall68k_EvtEnqueueKey(struct SyscallDispatch* sd, uint32_t flags, ui
                                   uint16_t keycode, uint16_t modifiers);
 uint16_t syscall68k_SysGetOrientation(struct SyscallDispatch* sd, uint32_t flags);
 bool syscall68k_SysLibFindByName(struct SyscallDispatch* sd, const char* name, uint16_t* refNum);
+uint32_t syscall68k_GetResourcePointer(struct SyscallDispatch* sd, uint32_t databaseType,
+                                       uint32_t databaseCreator, uint32_t resourceType,
+                                       uint16_t resourceId);
 
 #ifdef __cplusplus
 }

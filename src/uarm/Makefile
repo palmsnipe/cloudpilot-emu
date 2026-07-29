@@ -65,6 +65,8 @@ SOURCE_C = 								\
 SOURCE_CXX =		 					\
 	uarm/socPXA.cpp						\
 	uarm/netlib.cpp						\
+	uarm/netlib_backend.cpp				\
+	uarm/netlib_native.cpp				\
 	MainLoop.cpp						\
 	uarm/patch_dispatch.cpp				\
 	uarm/icache.cpp						\

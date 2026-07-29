@@ -287,8 +287,18 @@ namespace {
             cerr << "could not locate Net.lib in the restored Palm OS session" << endl;
             return false;
         }
-        netlibConfigure(options.netNative, options.traceNetlib, netRefNum);
-        if (options.netNative) cerr << "native NetLib redirection enabled for refnum " << netRefNum << endl;
+        const uint32_t nativeNetlibCode =
+            options.netNative
+                ? syscall68k_GetResourcePointer(socGetSyscallDispatch(soc), 0x6c696272,
+                                                0x6e65746c, 0x616d6463, 0)
+                : 0;
+        const bool nativeNetlibConfigured =
+            netlibConfigure(options.netNative, options.traceNetlib, netRefNum, socGetCpu(soc),
+                            nativeNetlibCode);
+        if (options.netNative)
+            cerr << "native NetLib redirection enabled for refnum " << netRefNum << endl;
+        if (options.netNative && !nativeNetlibConfigured)
+            cerr << "native ARM NetLib entry points were not discovered" << endl;
 
         AudioQueue* audioQueue = audioQueueCreate(AUDIO_QUEUE_SIZE);
         socSetAudioQueue(soc, audioQueue);

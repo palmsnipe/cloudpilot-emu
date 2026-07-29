@@ -523,3 +523,50 @@ bool syscall68k_SysLibFindByName(struct SyscallDispatch* sd, const char* name, u
     syscall68k_MemPtrFree(sd, SC_EXECUTE_PURE, scratch);
     return ok;
 }
+
+uint32_t syscall68k_GetResourcePointer(struct SyscallDispatch* sd, uint32_t databaseType,
+                                       uint32_t databaseCreator, uint32_t resourceType,
+                                       uint16_t resourceId) {
+    if (!syscallDispatchPrepare(sd)) return 0;
+
+    const uint32_t database =
+        syscall68k(sd, SC_EXECUTE_FULL, SYSCALL_68K_DM_OPEN_DATABASE_BY_TYPE_CREATOR, true, [=]() {
+            pacePush16(1);  // dmModeReadOnly
+            pacePush32(databaseCreator);
+            pacePush32(databaseType);
+        });
+    if (!database) return 0;
+
+    const uint16_t resourceIndex =
+        syscall68k(sd, SC_EXECUTE_FULL, SYSCALL_68K_DM_FIND_RESOURCE, false, [=]() {
+            pacePush32(0);
+            pacePush16(resourceId);
+            pacePush32(resourceType);
+            pacePush32(database);
+        });
+    const uint32_t resource =
+        resourceIndex == 0xffff
+            ? 0
+            : syscall68k(sd, SC_EXECUTE_FULL, SYSCALL_68K_DM_GET_RESOURCE_INDEX, true, [=]() {
+                  pacePush16(resourceIndex);
+                  pacePush32(database);
+              });
+    const uint32_t pointer =
+        resource ? syscall68k(sd, SC_EXECUTE_FULL, SYSCALL_68K_MEM_HANDLE_LOCK, true,
+                             [=]() { pacePush32(resource); })
+                 : 0;
+
+    if (resource) {
+        if (pointer)
+            syscall68k(sd, SC_EXECUTE_FULL, SYSCALL_68K_MEM_HANDLE_UNLOCK, false,
+                       [=]() { pacePush32(resource); });
+        syscall68k(sd, SC_EXECUTE_FULL, SYSCALL_68K_DM_RELEASE_RESOURCE, false,
+                   [=]() { pacePush32(resource); });
+    }
+    syscall68k(sd, SC_EXECUTE_FULL, SYSCALL_68K_DM_CLOSE_DATABASE, false,
+               [=]() { pacePush32(database); });
+
+    // The caller uses this only as a short-lived address for inspecting a code
+    // resource that Palm OS has already loaded.
+    return pointer;
+}
