@@ -33,23 +33,23 @@ void SdlAudioDriver::Start() {
                                         .callback = ::audioCallback,
                                         .userdata = this};
 
-    SDL_AudioSpec audioSpecActual;
+    SDL_AudioSpec audioSpecActual{};
 
     audioDevice = SDL_OpenAudioDevice(nullptr, 0, &audioSpecRequested, &audioSpecActual,
                                       SDL_AUDIO_ALLOW_SAMPLES_CHANGE);
     if (audioDevice == 0) {
         std::cout << "failed to open audio device" << std::endl;
-    } else {
-        std::cout << "audio running, period size " << audioSpecActual.samples << std::endl;
+        return;
     }
+    std::cout << "audio running, period size " << audioSpecActual.samples << std::endl;
 
     socSetPcmOutputEnabled(soc, true);
     SDL_PauseAudioDevice(audioDevice, 0);
 
     bufferThresholdStart = audioSpecActual.samples;
     bufferThresholdStop = 44100 / MAIN_LOOP_FPS * 4;
-    backpressureThresholdStart = 44100 / MAIN_LOOP_FPS * 7;
-    backpressureThresholdStop = 44100 / MAIN_LOOP_FPS * 8;
+    backpressureThresholdStart = 44100 / MAIN_LOOP_FPS * 8;
+    backpressureThresholdStop = 44100 / MAIN_LOOP_FPS * 7;
 
     initialized = true;
 }

@@ -11,13 +11,12 @@ extern "C" {
 
 struct ArmCpu;
 struct PatchContext;
-struct SoC;
 struct SystemState;
 
 struct PatchContext* registerPatches(struct PatchDispatch* patchDispatch,
                                      struct SyscallDispatch* syscallDispatch, struct ArmCpu* cpu,
                                      struct SystemState* systemState,
-                                     enum DeviceType5 deviceType, struct SoC* soc);
+                                     enum DeviceType5 deviceType);
 
 #ifdef __cplusplus
 }

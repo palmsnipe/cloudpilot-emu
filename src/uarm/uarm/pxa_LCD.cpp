@@ -7,7 +7,6 @@
 #include <string.h>
 
 #include <algorithm>
-#include <vector>
 
 #include "CPEndian.h"
 #include "SoC.h"
@@ -67,6 +66,8 @@ struct PxaLcd {
     uint8_t framebufferBpp;
     bool framebufferDirty;
     bool framebufferTrackingActive;
+    uint8_t *overlayBuffer;
+    size_t overlayBufferSize;
 
     template <typename T>
     void DoSaveLoad(T &chunkHelper) {
@@ -548,12 +549,20 @@ static void pxaLcdPrvOverlay2Dma(struct PxaLcd *lcd) {
         (lcd->ldcmd[4] & 0x001fffffUL) < chromaSize)
         return;
 
-    std::vector<uint8_t> yPlane(ySize);
-    std::vector<uint8_t> cbPlane(chromaSize);
-    std::vector<uint8_t> crPlane(chromaSize);
-    pxaLcdPrvDma(lcd, yPlane.data(), lcd->fsadr[2], ySize);
-    pxaLcdPrvDma(lcd, cbPlane.data(), lcd->fsadr[3], chromaSize);
-    pxaLcdPrvDma(lcd, crPlane.data(), lcd->fsadr[4], chromaSize);
+    const size_t requiredBufferSize = ySize + 2 * chromaSize;
+    if (requiredBufferSize > lcd->overlayBufferSize) {
+        void *resizedBuffer = realloc(lcd->overlayBuffer, requiredBufferSize);
+        if (!resizedBuffer) return;
+        lcd->overlayBuffer = static_cast<uint8_t *>(resizedBuffer);
+        lcd->overlayBufferSize = requiredBufferSize;
+    }
+
+    uint8_t *yPlane = lcd->overlayBuffer;
+    uint8_t *cbPlane = yPlane + ySize;
+    uint8_t *crPlane = cbPlane + chromaSize;
+    pxaLcdPrvDma(lcd, yPlane, lcd->fsadr[2], ySize);
+    pxaLcdPrvDma(lcd, cbPlane, lcd->fsadr[3], chromaSize);
+    pxaLcdPrvDma(lcd, crPlane, lcd->fsadr[4], chromaSize);
 
     const uint32_t drawWidth = std::min<uint32_t>(overlayWidth, lcd->width - xPosition);
     const uint32_t drawHeight = std::min<uint32_t>(overlayHeight, lcd->height - yPosition);
@@ -666,6 +675,8 @@ uint32_t *pxaLcdGetPendingFrame(struct PxaLcd *lcd) {
     return lcd->frame_pending ? lcd->front_buffer : NULL;
 }
 
+uint32_t *pxaLcdGetCurrentFrame(struct PxaLcd *lcd) { return lcd->front_buffer; }
+
 void pxaLcdResetPendingFrame(struct PxaLcd *lcd) { lcd->frame_pending = false; }
 
 void pxaLcdSetFramebufferDirty(struct PxaLcd *lcd) { lcd->framebufferDirty = true; }
@@ -688,6 +699,8 @@ struct PxaLcd *pxaLcdInit(struct ArmMem *physMem, struct SoC *soc, struct SocIc 
 
     lcd->front_buffer = (uint32_t *)malloc(width * height * 4);
     lcd->back_buffer = (uint32_t *)malloc(width * height * 4);
+    memset(lcd->front_buffer, 0xff, width * height * 4);
+    memset(lcd->back_buffer, 0xff, width * height * 4);
 
     memcpy(&lcd->paletteBuffer, buffer, sizeof(*buffer));
 

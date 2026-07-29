@@ -23,6 +23,7 @@ void pxaLcdResetPaletteBuffer(struct PxaLcd *lcd);
 void pxaLcdTick(struct PxaLcd *lcd);
 
 uint32_t *pxaLcdGetPendingFrame(struct PxaLcd *lcd);
+uint32_t *pxaLcdGetCurrentFrame(struct PxaLcd *lcd);
 void pxaLcdResetPendingFrame(struct PxaLcd *lcd);
 
 void pxaLcdSetFramebufferDirty(struct PxaLcd *lcd);

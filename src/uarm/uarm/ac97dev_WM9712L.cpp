@@ -98,16 +98,6 @@ struct WM9712L {
 
     struct AudioQueue *audioQueue;
 
-    struct ToneSegment {
-        uint16_t frequency;
-        uint16_t durationMs;
-    } toneSegments[8];
-    size_t toneSegmentCount;
-    size_t toneSegmentIndex;
-    uint32_t tonePhase;
-    uint32_t toneSamplesRemaining;
-    int16_t toneAmplitude;
-
     template <typename T>
     void DoSaveLoad(T &chunkHelper) {
         chunkHelper.DoBuffer16(digiRegs, sizeof(digiRegs) >> 1)
@@ -518,40 +508,7 @@ struct WM9712L *wm9712LInit(struct SocAC97 *ac97, struct SocGpio *gpio, int8_t p
     return wm;
 }
 
-static int16_t wm9712LprvClampSample(int32_t sample) {
-    if (sample > INT16_MAX) return INT16_MAX;
-    if (sample < INT16_MIN) return INT16_MIN;
-    return sample;
-}
-
-static void wm9712LprvStartToneSegment(struct WM9712L *wm) {
-    if (wm->toneSegmentIndex >= wm->toneSegmentCount) return;
-
-    wm->tonePhase = 0;
-    wm->toneSamplesRemaining =
-        44100 * wm->toneSegments[wm->toneSegmentIndex].durationMs / 1000;
-}
-
 static void wm9712LprvNewAudioPlaybackSample(struct WM9712L *wm, uint32_t samp) {
-    if (wm->toneSegmentIndex < wm->toneSegmentCount) {
-        const uint16_t frequency = wm->toneSegments[wm->toneSegmentIndex].frequency;
-        int16_t toneSample = 0;
-        if (frequency) {
-            wm->tonePhase += frequency;
-            if (wm->tonePhase >= 44100) wm->tonePhase -= 44100;
-            toneSample = wm->tonePhase < 22050 ? wm->toneAmplitude : -wm->toneAmplitude;
-        }
-
-        const int16_t left = wm9712LprvClampSample((int16_t)(samp & 0xffff) + toneSample);
-        const int16_t right = wm9712LprvClampSample((int16_t)(samp >> 16) + toneSample);
-        samp = (uint16_t)left | ((uint32_t)(uint16_t)right << 16);
-
-        if (--wm->toneSamplesRemaining == 0) {
-            ++wm->toneSegmentIndex;
-            wm9712LprvStartToneSegment(wm);
-        }
-    }
-
     if (wm->audioQueue) audioQueuePush(wm->audioQueue, samp);
 }
 
@@ -736,20 +693,6 @@ void wm9712LsetAudioQueue(struct WM9712L *wm, struct AudioQueue *audioQueue) {
     wm->audioQueue = audioQueue;
 }
 
-void wm9712LplayToneSequence(struct WM9712L *wm, const uint16_t *frequencies,
-                             const uint16_t *durationsMs, size_t count, int16_t amplitude) {
-    wm->toneSegmentCount = count < 8 ? count : 8;
-    wm->toneSegmentIndex = 0;
-    wm->toneAmplitude = amplitude;
-
-    for (size_t i = 0; i < wm->toneSegmentCount; ++i) {
-        wm->toneSegments[i].frequency = frequencies[i];
-        wm->toneSegments[i].durationMs = durationsMs[i];
-    }
-
-    wm9712LprvStartToneSegment(wm);
-}
-
 template <typename T>
 void wm9712Lsave(struct WM9712L *wm, T &savestate) {
     auto chunk = savestate.GetChunk(ChunkType::wm9712L, SAVESTATE_VERSION);
@@ -767,9 +710,6 @@ void wm9712Load(struct WM9712L *wm, T &loader) {
     LoadChunkHelper helper(*chunk);
     wm->DoSaveLoad(helper);
 
-    wm->toneSegmentCount = 0;
-    wm->toneSegmentIndex = 0;
-    wm->toneSamplesRemaining = 0;
     wm9712LsetPen(wm, 0, 0, -1);
 }
 
