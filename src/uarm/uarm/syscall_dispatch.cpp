@@ -24,7 +24,6 @@
 #define PREPARE_INJECTED_CALL_IPS 50000000ull
 #define PREPARE_INJECTED_CALL_TIMEOUT_SEC 1
 #define PREPARE_KEYBOARD_CALL_MAX_CYCLES 5000000ull
-#define PREPARE_KEYBOARD_CALL_MAX_ATTEMPTS 10
 
 #define INSTRUCTION_M68K_TRAP0 0x4E40
 
@@ -97,7 +96,6 @@ struct SyscallDispatch {
     size_t nestLevel{0};
     bool deadMansSwitch{false};
     KeyboardMode keyboardMode{KeyboardMode::unknown};
-    unsigned keyboardPrepareAttempts{0};
 };
 
 struct SyscallDispatch* initSyscallDispatch(struct SoC* soc) {
@@ -115,7 +113,6 @@ bool syscallDispatchM68kSupport(struct SyscallDispatch* sd) { return socIsPacePa
 
 void syscallDispatchResetKeyboardMode(struct SyscallDispatch* sd) {
     sd->keyboardMode = SyscallDispatch::KeyboardMode::unknown;
-    sd->keyboardPrepareAttempts = 0;
 }
 
 bool syscallDispatchTryPrepare(struct SyscallDispatch* sd, uint64_t maxCycles) {
@@ -483,17 +480,18 @@ bool syscallDispatchEnqueueKey(struct SyscallDispatch* sd, uint16_t key) {
         return syscall_EvtEnqueueKey(sd, SC_EXECUTE_FULL, key, 0, 0) == 0;
 
     const bool wasModePace = cpuIsModePace(socGetCpu(sd->soc));
+    if (!wasModePace) {
+        sd->keyboardMode = SyscallDispatch::KeyboardMode::native;
+        return syscall_EvtEnqueueKey(sd, SC_EXECUTE_FULL, key, 0, 0) == 0;
+    }
+
     if (syscallDispatchM68kSupport(sd) &&
         syscallDispatchTryPrepare(sd, PREPARE_KEYBOARD_CALL_MAX_CYCLES)) {
         sd->keyboardMode = SyscallDispatch::KeyboardMode::pace;
-        sd->keyboardPrepareAttempts = 0;
         return syscall68k_EvtEnqueueKey(sd, SC_EXECUTE_FULL, key, 0, 0) == 0;
     }
-    if (wasModePace || sd->keyboardMode == SyscallDispatch::KeyboardMode::pace) return false;
-    if (++sd->keyboardPrepareAttempts < PREPARE_KEYBOARD_CALL_MAX_ATTEMPTS) return false;
 
-    sd->keyboardMode = SyscallDispatch::KeyboardMode::native;
-    return syscall_EvtEnqueueKey(sd, SC_EXECUTE_FULL, key, 0, 0) == 0;
+    return false;
 }
 
 uint16_t syscall68k_SysGetOrientation(struct SyscallDispatch* sd, uint32_t flags) {
