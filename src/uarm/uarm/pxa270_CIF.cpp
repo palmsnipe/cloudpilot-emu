@@ -26,9 +26,11 @@ constexpr uint32_t kCisrQuickDisable = 1u << 6;
 constexpr uint32_t kCisrDisableDone = 1u << 5;
 constexpr uint32_t kCisrStartOfFrame = 1u << 4;
 constexpr uint32_t kCisrEndOfFrame = 1u << 3;
+constexpr uint32_t kCicr1PlanarYcbcr = 1u << 10;
 constexpr uint32_t kPurpleY = 0x69696969;
 constexpr uint32_t kPurpleCb = 0xd4d4d4d4;
 constexpr uint32_t kPurpleCr = 0xebebebeb;
+constexpr uint32_t kPurpleUyvy = 0x69eb69d4;
 constexpr uint32_t kFrameCooldownTicks = 500;
 constexpr uint8_t kOv9640WriteAddress = 0x60;
 constexpr uint8_t kOv9640ReadAddress = 0x61;
@@ -48,6 +50,17 @@ struct PxaCif {
     struct SocDma* dma;
     struct SocIc* ic;
 };
+
+static uint32_t pxaCifChannelBytes(const PxaCif* cif, uint32_t channel) {
+    const uint32_t pixelsPerLine = ((cif->registers[0x04 / 4] >> 15) & 0x7ff) + 1;
+    const uint32_t linesPerFrame = (cif->registers[0x0c / 4] & 0x7ff) + 1;
+    const uint32_t pixelsPerFrame = pixelsPerLine * linesPerFrame;
+
+    if (!(cif->registers[0x04 / 4] & kCicr1PlanarYcbcr))
+        return channel == 0 ? pixelsPerFrame * 2 : 0;
+
+    return channel == 0 ? pixelsPerFrame : pixelsPerFrame / 2;
+}
 
 static void pxaCifUpdateIrq(PxaCif* cif) {
     if (!cif->captureStarted) {
@@ -105,9 +118,13 @@ static void pxaCifUpdateDma(PxaCif* cif) {
                           (kCicr0DmaEnable | kCicr0Enable)) ==
                              (kCicr0DmaEnable | kCicr0Enable) &&
                          !cif->frameComplete;
-    socDmaExternalReq(cif->dma, DMA_CMR_QCIF_RX_0, enabled);
-    socDmaExternalReq(cif->dma, DMA_CMR_QCIF_RX_1, enabled);
-    socDmaExternalReq(cif->dma, DMA_CMR_QCIF_RX_2, enabled);
+
+    socDmaExternalReq(cif->dma, DMA_CMR_QCIF_RX_0,
+                      enabled && cif->fifoBytes[0] < pxaCifChannelBytes(cif, 0));
+    socDmaExternalReq(cif->dma, DMA_CMR_QCIF_RX_1,
+                      enabled && cif->fifoBytes[1] < pxaCifChannelBytes(cif, 1));
+    socDmaExternalReq(cif->dma, DMA_CMR_QCIF_RX_2,
+                      enabled && cif->fifoBytes[2] < pxaCifChannelBytes(cif, 2));
 }
 
 static bool pxaCifAccess(void* userData, uint32_t pa, uint_fast8_t size, bool write, void* buf) {
@@ -169,14 +186,16 @@ static bool pxaCifAccess(void* userData, uint32_t pa, uint_fast8_t size, bool wr
             case kCibr2: {
                 const uint32_t channel = (offset - kCibr0) / 8;
                 static constexpr uint32_t values[] = {kPurpleY, kPurpleCb, kPurpleCr};
-                value = values[channel];
+                value = channel == 0 &&
+                                !(cif->registers[0x04 / 4] & kCicr1PlanarYcbcr)
+                            ? kPurpleUyvy
+                            : values[channel];
                 cif->captureStarted = true;
                 cif->fifoBytes[channel] += 4;
 
-                const uint32_t pixelsPerLine =
-                    ((cif->registers[0x04 / 4] >> 15) & 0x7ff) + 1;
-                const uint32_t linesPerFrame = (cif->registers[0x0c / 4] & 0x7ff) + 1;
-                if (channel == 0 && cif->fifoBytes[0] >= pixelsPerLine * linesPerFrame) {
+                if (cif->fifoBytes[0] >= pxaCifChannelBytes(cif, 0) &&
+                    cif->fifoBytes[1] >= pxaCifChannelBytes(cif, 1) &&
+                    cif->fifoBytes[2] >= pxaCifChannelBytes(cif, 2)) {
                     cif->frameComplete = true;
                     cif->frameCooldown = kFrameCooldownTicks;
                     cif->registers[kCisr / 4] |= kCisrEndOfFrame;
