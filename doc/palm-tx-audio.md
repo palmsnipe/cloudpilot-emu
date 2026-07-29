@@ -53,6 +53,15 @@ The experiment was removed. It proves that codec completion affects the real Pal
 completion timing and the boot-time WM9712 transaction protocol must be emulated together. Do not
 commit the isolated `regW -> true` change.
 
+Two follow-up transaction models were also rejected:
+
+- completing the transaction on the next emulated PCM tick caused stale touchscreen coordinates;
+- completing it on the next AC97 MMIO access still broke touchscreen calibration.
+
+Separately gating the `CDONE` interrupt did not help. The presence of `GSR.CDONE` itself, rather
+than only its IRQ timing, changes Palm's later codec handling. Any future completion implementation
+must account for how Palm clears or consumes the status before enabling the write-success result.
+
 The PXA27x controller has known slot-12 errata around `SDONE` and `CDONE`. Linux uses a hybrid
 interrupt/timeout protocol and performs a second codec read after completion because that read
 starts another AC-Link cycle. That behavior is a useful reference when implementing the controller
@@ -63,13 +72,17 @@ transaction state machine:
 
 ## Recommended next steps
 
-1. Model codec reads and writes as pending AC-Link transactions instead of setting completion in
-   the same MMIO access.
-2. Verify the two-read codec protocol and clear/enable behavior of `GSR.SDONE`, `GSR.CDONE`, and
-   `CAR.CAIP` against both Palm TX boot and touchscreen calibration.
-3. Trace the AudioExt initialization after a fresh successful boot and confirm that it programs
-   `POCR`, DMA request 12, and an audio descriptor chain.
-4. Re-run the Pocket Tunes test and require all of the following before accepting the change:
+1. Trace the handoff inside AudioExt after the fourth successful stream callback. A clean soft reset
+   programs and runs one 4096-byte silence descriptor on DMA channel 0, but starting Pocket Tunes
+   causes no later channel-0 register writes at all. The immediate blocker is therefore before DMA
+   restart: AudioExt never installs or starts a descriptor for the decoded stream.
+2. Identify the Palm interrupt, timer, or deferred task that should consume the prefilled buffers.
+   Confirm that it runs after `SndStreamStart` and determine why it does not reach the hardware
+   programming path.
+3. Return to AC-Link completion only after the missing AudioExt handoff is understood. Verify the
+   two-read protocol and clear/enable behavior of `GSR.SDONE`, `GSR.CDONE`, and `CAR.CAIP` against
+   both Palm TX boot and touchscreen calibration.
+4. Re-run the Pocket Tunes test and require all of the following before accepting an audio fix:
    advancing playback time, repeated stream callbacks after prefill, nonzero DMA source data,
    nonzero WM9712 PCM samples, and working touchscreen input after a cold boot.
 

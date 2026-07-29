@@ -283,8 +283,9 @@ static void socDmaPrvChannelMaybeStart(struct SocDma* dma, struct PxaDmaChannel*
 
         dma->reschedule.rescheduleCb(dma->reschedule.ctx, RESCHEDULE_TASK_DMA);
 
-        ch->CSR &= ~0x100;
-
+        // REQPEND reflects the peripheral's level-sensitive request. Keep it
+        // asserted when a stopped channel is restarted so an already-active
+        // request can immediately service the new descriptor.
         if (!(ch->CSR & 0x40000000ul)) {  // not no-fetch mode
 
             ch->CR &= ~0x1fff;  // so we fatch descr on first request
