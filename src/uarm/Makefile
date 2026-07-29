@@ -126,7 +126,8 @@ SOURCE_C_TEST = $(SOURCE_C)
 SOURCE_CXX_TEST =						\
 	$(SOURCE_CXX)						\
 	test/scheduler.cpp 					\
-	test/queue.cpp
+	test/queue.cpp						\
+	test/vsd.cpp
 
 OBJECTS_EXTRA_NATIVE = ../common/libcommon.a
 OBJECTS_EXTRA_TEST = ../common/libcommon.a

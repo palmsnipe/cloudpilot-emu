@@ -13,6 +13,10 @@
 
 #define SAVESTATE_VERSION 0
 
+#define SD_SWITCH_STATUS_SIZE 64
+#define SD_SWITCH_GROUP_COUNT 6
+#define SD_SWITCH_NO_CHANGE 0x0f
+
 // this is not and will never be a full SD card emulator, deal with it!
 
 enum RejectReason {
@@ -49,7 +53,7 @@ struct VSD {
     uint8_t initWaitLeft;
     uint32_t prevAcmd41Param;
 
-    uint8_t curBuf[8];
+    uint8_t curBuf[SD_SWITCH_STATUS_SIZE];
     uint32_t curSec;
     uint16_t curBufLen;
     bool bufIsData;
@@ -57,6 +61,7 @@ struct VSD {
 
     bool haveExpectedNumBlocks;
     uint32_t numBlocksExpected;
+    uint32_t selectedFunctions;
 
     template <typename T>
     void DoSaveLoad(T &chunkHelper) {
@@ -71,7 +76,8 @@ struct VSD {
             .Do32(prevAcmd41Param)
             .Do32(curSec)
             .Do32(numBlocksExpected)
-            .DoBuffer(curBuf, sizeof(curBuf));
+            .DoBuffer(curBuf, sizeof(curBuf))
+            .Do32(selectedFunctions);
 
         state = static_cast<State>(state8);
     }
@@ -90,6 +96,66 @@ static void vsdCardReset(struct VSD *vsd) {
     vsd->state = StateIdle;
     vsd->prevAcmd41Param = 0;
     vsd->initWaitLeft = 20;
+    vsd->selectedFunctions = 0;
+}
+
+static uint16_t vsdSupportedSwitchFunctions(unsigned group) {
+    // Function group 1 supports default speed and high speed. The remaining
+    // groups only expose their mandatory default function.
+    return group == 0 ? 0x0003 : 0x0001;
+}
+
+static void vsdPrepareSwitchStatus(struct VSD *vsd, uint32_t param) {
+    bool validSelection = true;
+    uint8_t requestedFunctions[SD_SWITCH_GROUP_COUNT];
+
+    memset(vsd->curBuf, 0, sizeof(vsd->curBuf));
+
+    for (unsigned group = 0; group < SD_SWITCH_GROUP_COUNT; group++) {
+        const uint16_t supported = vsdSupportedSwitchFunctions(group);
+        const unsigned supportOffset = 12 - group * 2;
+        const uint8_t requested = (param >> (group * 4)) & 0x0f;
+
+        vsd->curBuf[supportOffset] = supported >> 8;
+        vsd->curBuf[supportOffset + 1] = supported;
+        requestedFunctions[group] = requested;
+
+        if (requested != SD_SWITCH_NO_CHANGE && !(supported & (1u << requested)))
+            validSelection = false;
+    }
+
+    if ((param >> 31) && validSelection) {
+        for (unsigned group = 0; group < SD_SWITCH_GROUP_COUNT; group++) {
+            const uint8_t requested = requestedFunctions[group];
+
+            if (requested == SD_SWITCH_NO_CHANGE) continue;
+            vsd->selectedFunctions &= ~(0x0fu << (group * 4));
+            vsd->selectedFunctions |= (uint32_t)requested << (group * 4);
+        }
+    }
+
+    for (unsigned group = 0; group < SD_SWITCH_GROUP_COUNT; group++) {
+        const uint8_t requested = requestedFunctions[group];
+        uint8_t selected;
+
+        if (requested != SD_SWITCH_NO_CHANGE &&
+            !(vsdSupportedSwitchFunctions(group) & (1u << requested)))
+            selected = SD_SWITCH_NO_CHANGE;
+        else if (requested == SD_SWITCH_NO_CHANGE || (param >> 31))
+            selected = (vsd->selectedFunctions >> (group * 4)) & 0x0f;
+        else
+            selected = requested;
+
+        const unsigned selectionOffset = 16 - group / 2;
+        const unsigned selectionShift = (group & 1) * 4;
+        vsd->curBuf[selectionOffset] |= selected << selectionShift;
+    }
+
+    if (validSelection) {
+        // Maximum current consumption, in mA, for the selected functions.
+        vsd->curBuf[0] = 0x00;
+        vsd->curBuf[1] = 0xc8;
+    }
 }
 
 static uint32_t vsdCalcR1resp(struct VSD *vsd, uint32_t r1bicBits, uint32_t r1orrBits) {
@@ -310,10 +376,12 @@ enum SdReplyType vsdCommand(struct VSD *vsd, uint8_t cmd, uint32_t param,
                 if (vsd->state != StateTran)
                     replTyp = vsdRejectCmd(vsd, cmd, param, reply, InvalidInCurrentState, wasAcmd);
                 else {
+                    vsdPrepareSwitchStatus(vsd, param);
+                    vsd->bufIsData = false;
+                    vsd->bufContinuous = false;
+                    vsd->curBufLen = SD_SWITCH_STATUS_SIZE;
                     vsd->state = StateData;
-
-                    // exists, required, but we do not support it in vSD yet
-                    ERR("CMD6 not implemented\n");
+                    replTyp = vsdPrepareR1resp(vsd, cmd, reply, 0, 0);
                 }
             }
             break;
