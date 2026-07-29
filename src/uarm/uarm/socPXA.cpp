@@ -205,6 +205,7 @@ struct SoC {
     KeyId jammedKey;
     uint64_t releaseJammedKeyAt;
     uint8_t orientationSyncCountdown;
+    uint8_t orientationSyncRetries;
 
     uint32_t DispatchTicks(uint32_t clientType, uint32_t batchedTicks);
 
@@ -593,8 +594,10 @@ void socPenUp(SoC *soc) {
     const bool landscapeRotationControl =
         soc->penX >= 37 && soc->penX <= 69 && soc->penY < 32;
     if (deviceGetType(soc->dev) == deviceTypeTX &&
-        (portraitRotationControl || landscapeRotationControl))
+        (portraitRotationControl || landscapeRotationControl)) {
         soc->orientationSyncCountdown = 3;
+        soc->orientationSyncRetries = 10;
+    }
 }
 
 void socSyncOrientation(SoC *soc) {
@@ -613,8 +616,15 @@ void socSyncOrientation(SoC *soc) {
 
     const uint16_t orientation =
         syscall68k_SysGetOrientation(soc->syscallDispatch, SC_EXECUTE_FULL);
-    if (orientation >= 1 && orientation <= 4)
+    if (orientation >= 1 && orientation <= 4 &&
+        orientation != systemStateGetOrientation(soc->systemState)) {
         systemStateSetOrientation(soc->systemState, orientation);
+        soc->orientationSyncRetries = 0;
+    } else if (soc->orientationSyncRetries > 1) {
+        --soc->orientationSyncRetries;
+        soc->orientationSyncCountdown = 6;
+        return;
+    }
 
     soc->orientationSyncCountdown = 0;
 }
@@ -1148,7 +1158,10 @@ void SoC::Load(SavestateLoader<ChunkType> &loader) {
     deviceLoad(dev, loader);
     vsdLoad(vSD, loader);
     systemStateLoad(systemState, loader);
-    if (deviceGetType(dev) == deviceTypeTX) orientationSyncCountdown = 1;
+    if (deviceGetType(dev) == deviceTypeTX) {
+        orientationSyncCountdown = 1;
+        orientationSyncRetries = 1;
+    }
 
     uint32_t version;
     Chunk *chunk = loader.GetChunkOrFail(ChunkType::pxaSoc, SAVESTATE_VERSION, "socPXA", version);
