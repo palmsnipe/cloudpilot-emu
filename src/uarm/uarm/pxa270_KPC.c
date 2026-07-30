@@ -96,14 +96,14 @@ static void pxaKpcPrvMatrixRecalc(struct PxaKpc *kpc, bool lastKeyChangeWasDown)
     } else {  // manual mode?
 
         // calculate
-        for (c = 0; c < ((kpc->kpc >> 23) & 7); c++) {
+        for (c = 0; c <= ((kpc->kpc >> 23) & 7); c++) {
             if (!(kpc->kpc & (1 << (12 + c)))) continue;
 
             val |= kpc->matrixKeys[c];
         }
 
         // mask off unused row
-        val &= ~((1 << (((kpc->kpc >> 26) & 7) + 1)) - 1);
+        val &= (1 << (((kpc->kpc >> 26) & 7) + 1)) - 1;
 
         // irq if nonzero
         if (val) kpc->kpc |= 0x00400000ul;
@@ -248,11 +248,11 @@ struct PxaKpc *pxaKpcInit(struct ArmMem *physMem, struct SocIc *ic) {
 }
 
 void pxaKpcMatrixKeyChange(struct PxaKpc *kpc, uint_fast8_t row, uint_fast8_t col, bool isDown) {
-    bool cur = !!((kpc->matrixKeys[col] >> row) & 1);
-
     if (row >= 8) ERR("only eight matrix key rows exist\n");
 
     if (col >= 8) ERR("only eight matrix key cols exist\n");
+
+    bool cur = !!((kpc->matrixKeys[col] >> row) & 1);
 
     if (!cur != !isDown) {  // change
 
@@ -269,9 +269,9 @@ void pxaKpcMatrixKeyChange(struct PxaKpc *kpc, uint_fast8_t row, uint_fast8_t co
 }
 
 void pxaKpcDirectKeyChange(struct PxaKpc *kpc, uint_fast8_t keyIdx, bool isDown) {
-    bool cur = !!((kpc->directKeys >> keyIdx) & 1);
-
     if (keyIdx >= 8) ERR("only eight direct keys exist\n");
+
+    bool cur = !!((kpc->directKeys >> keyIdx) & 1);
 
     if (!(kpc->kpc & 2)) fprintf(stderr, "setting direct keys when direct keypad is disabled\n");
 
@@ -283,9 +283,9 @@ void pxaKpcDirectKeyChange(struct PxaKpc *kpc, uint_fast8_t keyIdx, bool isDown)
 }
 
 void pxaKpcJogInput(struct PxaKpc *kpc, uint_fast8_t jogIdx, bool up) {
-    uint8_t cur = kpc->jogSta[jogIdx] & 0xff;
-
     if (jogIdx >= 2) ERR("only two jog dials exist\n");
+
+    uint8_t cur = kpc->jogSta[jogIdx] & 0xff;
 
     if (!(kpc->kpc & (1 << (2 + jogIdx))))
         fprintf(stderr, "setting jog value for something that configured as a jog dial\n");

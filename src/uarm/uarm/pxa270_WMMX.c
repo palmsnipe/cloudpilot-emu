@@ -49,6 +49,31 @@ static void pxa270wmmxPrvSetFlagsForLogical64(struct Pxa270wmmx *wmmx, uint64_t 
     pxa270wmmxPrvControlRegsChanged(wmmx);
 }
 
+static uint32_t pxa270wmmxPrvAdditionFlags(uint64_t left, uint64_t right,
+                                           uint_fast8_t bits) {
+    const uint64_t mask = bits == 32 ? UINT32_MAX : (UINT64_C(1) << bits) - 1;
+    const uint64_t sign = UINT64_C(1) << (bits - 1);
+    const uint64_t resultWide = (left & mask) + (right & mask);
+    const uint64_t result = resultWide & mask;
+
+    return (result & sign ? 8u : 0u) | (result == 0 ? 4u : 0u) |
+           (resultWide > mask ? 2u : 0u) |
+           ((~(left ^ right) & (left ^ result) & sign) ? 1u : 0u);
+}
+
+static uint32_t pxa270wmmxPrvSubtractionFlags(uint64_t left, uint64_t right,
+                                              uint_fast8_t bits) {
+    const uint64_t mask = bits == 32 ? UINT32_MAX : (UINT64_C(1) << bits) - 1;
+    const uint64_t sign = UINT64_C(1) << (bits - 1);
+    left &= mask;
+    right &= mask;
+    const uint64_t result = (left - right) & mask;
+
+    return (result & sign ? 8u : 0u) | (result == 0 ? 4u : 0u) |
+           (left >= right ? 2u : 0u) |
+           (((left ^ right) & (left ^ result) & sign) ? 1u : 0u);
+}
+
 static void pxa270wmmxPrvAlign(struct Pxa270wmmx *wmmx, uint_fast8_t CRd, uint_fast8_t CRn,
                                uint_fast8_t CRm, uint_fast8_t by) {
     union REG64 ret;
@@ -170,8 +195,9 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
         case 0b0100:  // WSRA.h
             wmmx->wCASF = 0;
             for (i = 0; i < 4; i++) {
+                const int16_t value = wmmx->wR[CRn].s16[ACCESS_REG_16(i)];
                 wmmx->wR[CRd].v16[ACCESS_REG_16(i)] = tf16 =
-                    wmmx->wR[CRn].s16[ACCESS_REG_16(i)] >> by;
+                    by >= 16 ? (value < 0 ? 0xffffu : 0u) : value >> by;
                 if (!tf16) wmmx->wCASF |= 0x40ul << (i * 8);
                 if (tf16 & 0x8000) wmmx->wCASF |= 0x80ul << (i * 8);
             }
@@ -182,8 +208,9 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
         case 0b1000:  // WSRA.w
             wmmx->wCASF = 0;
             for (i = 0; i < 2; i++) {
+                const int32_t value = wmmx->wR[CRn].s32[ACCESS_REG_32(i)];
                 wmmx->wR[CRd].v32[ACCESS_REG_32(i)] = tf32 =
-                    wmmx->wR[CRn].s32[ACCESS_REG_32(i)] >> by;
+                    by >= 32 ? (value < 0 ? 0xfffffffful : 0u) : value >> by;
                 if (!tf32) wmmx->wCASF |= 0x4000ul << (i * 16);
                 if (tf32 & 0x80000000ul) wmmx->wCASF |= 0x8000ul << (i * 16);
             }
@@ -192,7 +219,9 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             break;
 
         case 0b1100:  // WSRA.d
-            wmmx->wR[CRd].v64 = tmp = wmmx->wR[CRn].s64 >> by;
+            wmmx->wR[CRd].v64 = tmp =
+                by >= 64 ? (wmmx->wR[CRn].s64 < 0 ? UINT64_MAX : 0)
+                         : wmmx->wR[CRn].s64 >> by;
             pxa270wmmxPrvSetFlagsForLogical64(wmmx, tmp);
             pxa270wmmxPrvDataRegsChanged(wmmx);
             break;
@@ -200,8 +229,8 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
         case 0b0101:  // WSLL.h
             wmmx->wCASF = 0;
             for (i = 0; i < 4; i++) {
-                wmmx->wR[CRd].v16[ACCESS_REG_16(i)] = tf16 = wmmx->wR[CRn].v16[ACCESS_REG_16(i)]
-                                                             << by;
+                wmmx->wR[CRd].v16[ACCESS_REG_16(i)] = tf16 =
+                    by >= 16 ? 0 : wmmx->wR[CRn].v16[ACCESS_REG_16(i)] << by;
                 if (!tf16) wmmx->wCASF |= 0x40ul << (i * 8);
                 if (tf16 & 0x8000) wmmx->wCASF |= 0x80ul << (i * 8);
             }
@@ -212,8 +241,8 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
         case 0b1001:  // WSLL.w
             wmmx->wCASF = 0;
             for (i = 0; i < 2; i++) {
-                wmmx->wR[CRd].v32[ACCESS_REG_32(i)] = tf32 = wmmx->wR[CRn].v32[ACCESS_REG_32(i)]
-                                                             << by;
+                wmmx->wR[CRd].v32[ACCESS_REG_32(i)] = tf32 =
+                    by >= 32 ? 0 : wmmx->wR[CRn].v32[ACCESS_REG_32(i)] << by;
                 if (!tf32) wmmx->wCASF |= 0x4000ul << (i * 16);
                 if (tf32 & 0x80000000ul) wmmx->wCASF |= 0x8000ul << (i * 16);
             }
@@ -222,7 +251,7 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             break;
 
         case 0b1101:  // WSLL.d
-            wmmx->wR[CRd].v64 = tmp = wmmx->wR[CRn].v64 << by;
+            wmmx->wR[CRd].v64 = tmp = by >= 64 ? 0 : wmmx->wR[CRn].v64 << by;
             pxa270wmmxPrvSetFlagsForLogical64(wmmx, tmp);
             pxa270wmmxPrvDataRegsChanged(wmmx);
             break;
@@ -231,7 +260,7 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             wmmx->wCASF = 0;
             for (i = 0; i < 4; i++) {
                 wmmx->wR[CRd].v16[ACCESS_REG_16(i)] = tf16 =
-                    wmmx->wR[CRn].v16[ACCESS_REG_16(i)] >> by;
+                    by >= 16 ? 0 : wmmx->wR[CRn].v16[ACCESS_REG_16(i)] >> by;
                 if (!tf16) wmmx->wCASF |= 0x40ul << (i * 8);
                 if (tf16 & 0x8000) wmmx->wCASF |= 0x80ul << (i * 8);
             }
@@ -243,7 +272,7 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             wmmx->wCASF = 0;
             for (i = 0; i < 2; i++) {
                 wmmx->wR[CRd].v32[ACCESS_REG_32(i)] = tf32 =
-                    wmmx->wR[CRn].v32[ACCESS_REG_32(i)] >> by;
+                    by >= 32 ? 0 : wmmx->wR[CRn].v32[ACCESS_REG_32(i)] >> by;
                 if (!tf32) wmmx->wCASF |= 0x4000ul << (i * 16);
                 if (tf32 & 0x80000000ul) wmmx->wCASF |= 0x8000ul << (i * 16);
             }
@@ -252,12 +281,13 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             break;
 
         case 0b1110:  // WSRL.d
-            wmmx->wR[CRd].v64 = tmp = wmmx->wR[CRn].v64 >> by;
+            wmmx->wR[CRd].v64 = tmp = by >= 64 ? 0 : wmmx->wR[CRn].v64 >> by;
             pxa270wmmxPrvSetFlagsForLogical64(wmmx, tmp);
             pxa270wmmxPrvDataRegsChanged(wmmx);
             break;
 
         case 0b0111:  // WROR.h
+            by &= 15;
             wmmx->wCASF = 0;
             for (i = 0; i < 4; i++) {
                 if (by)
@@ -274,6 +304,7 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             break;
 
         case 0b1011:  // WROR.w
+            by &= 31;
             wmmx->wCASF = 0;
             for (i = 0; i < 2; i++) {
                 if (by)
@@ -290,6 +321,7 @@ static bool pxa270wmmxPrvDataProcessingShift(struct Pxa270wmmx *wmmx, bool cp1, 
             break;
 
         case 0b1111:  // WROR.d
+            by &= 63;
             if (by)
                 tmp = (wmmx->wR[CRn].v64 >> by) | (wmmx->wR[CRn].v64 << (64 - by));
             else
@@ -537,7 +569,7 @@ static bool pxa270wmmxPrvDataProcessingPack(struct Pxa270wmmx *wmmx, uint_fast8_
                     wmmx->wCASF |= 0x8000ul << (i * 16);
                 } else {
                     if (!ts64) wmmx->wCASF |= 0x4000ul << (i * 16);
-                    if (ts64 & 0x800000ul) wmmx->wCASF |= 0x8000ul << (i * 16);
+                    if (ts64 & 0x80000000ul) wmmx->wCASF |= 0x8000ul << (i * 16);
                 }
 
                 ret.v32[ACCESS_REG_32(i)] = ts64;
@@ -1066,111 +1098,101 @@ static bool pxa270wmmxPrvDataProcessingAddition(struct Pxa270wmmx *wmmx, uint_fa
     switch (op1) {
         case 0b0000:  // WADD.b
             for (i = 0; i < 8; i++) {
+                const uint8_t left = wmmx->wR[CRn].v8[ACCESS_REG_8(i)];
+                const uint8_t right = wmmx->wR[CRm].v8[ACCESS_REG_8(i)];
                 wmmx->wR[CRd].s8[ACCESS_REG_8(i)] = sf16 =
                     (int_fast16_t)wmmx->wR[CRn].s8[ACCESS_REG_8(i)] +
                     (int_fast16_t)wmmx->wR[CRm].s8[ACCESS_REG_8(i)];
-                if (((int8_t)sf16) < 0) wmmx->wCASF |= 0x8ul << (i * 4);
-                if (!(int8_t)sf16) wmmx->wCASF |= 0x4ul << (i * 4);
-                if (sf16 & 0x0100) wmmx->wCASF |= 0x2ul << (i * 4);
-                sf16 >>= 7;
-                sf16 &= 3;
-                if (sf16 != 0 && sf16 != 3) wmmx->wCASF |= 0x1ul << (i * 4);
+                wmmx->wCASF |= pxa270wmmxPrvAdditionFlags(left, right, 8) << (i * 4);
             }
             break;
 
         case 0b0100:  // WADD.h
             for (i = 0; i < 4; i++) {
+                const uint16_t left = wmmx->wR[CRn].v16[ACCESS_REG_16(i)];
+                const uint16_t right = wmmx->wR[CRm].v16[ACCESS_REG_16(i)];
                 wmmx->wR[CRd].s16[ACCESS_REG_16(i)] = sf32 =
                     (int_fast32_t)wmmx->wR[CRn].s16[ACCESS_REG_16(i)] +
                     (int_fast32_t)wmmx->wR[CRm].s16[ACCESS_REG_16(i)];
-                if (((int16_t)sf32) < 0) wmmx->wCASF |= 0x80ul << (i * 8);
-                if (!(int16_t)sf32) wmmx->wCASF |= 0x40ul << (i * 8);
-                if (sf32 & 0x010000l) wmmx->wCASF |= 0x20ul << (i * 8);
-                sf32 >>= 15;
-                sf32 &= 3;
-                if (sf32 != 0 && sf32 != 3) wmmx->wCASF |= 0x10ul << (i * 8);
+                wmmx->wCASF |= pxa270wmmxPrvAdditionFlags(left, right, 16) << (i * 8);
             }
             break;
 
         case 0b1000:  // WADD.w
             for (i = 0; i < 2; i++) {
+                const uint32_t left = wmmx->wR[CRn].v32[ACCESS_REG_32(i)];
+                const uint32_t right = wmmx->wR[CRm].v32[ACCESS_REG_32(i)];
                 wmmx->wR[CRd].s32[ACCESS_REG_32(i)] = sf64 =
                     (int_fast64_t)wmmx->wR[CRn].s32[ACCESS_REG_32(i)] +
                     (int_fast64_t)wmmx->wR[CRm].s32[ACCESS_REG_32(i)];
-                if (((int32_t)sf64) < 0) wmmx->wCASF |= 0x8000ul << (i * 16);
-                if (!(int32_t)sf64) wmmx->wCASF |= 0x4000ul << (i * 16);
-                if (sf64 & 0x0100000000ll) wmmx->wCASF |= 0x2000ul << (i * 16);
-                sf64 >>= 31;
-                sf64 &= 3;
-                if (sf64 != 0 && sf64 != 3) wmmx->wCASF |= 0x1000ul << (i * 16);
+                wmmx->wCASF |= pxa270wmmxPrvAdditionFlags(left, right, 32) << (i * 16);
             }
             break;
 
         case 0b0001:  // WADDUS.b
             for (i = 0; i < 8; i++) {
-                wmmx->wR[CRd].s8[ACCESS_REG_8(i)] = sf16 =
-                    (int_fast16_t)wmmx->wR[CRn].s8[ACCESS_REG_8(i)] +
-                    (int_fast16_t)wmmx->wR[CRm].s8[ACCESS_REG_8(i)];
+                const uint_fast8_t left = wmmx->wR[CRn].v8[ACCESS_REG_8(i)];
+                const uint_fast8_t right = wmmx->wR[CRm].v8[ACCESS_REG_8(i)];
+                const uint_fast16_t result = (uint_fast16_t)left + (uint_fast16_t)right;
 
-                if (sf16 >> 8) {
-                    wmmx->wR[CRd].s8[ACCESS_REG_8(i)] = 0xff;
+                if (result > 0xff) {
+                    wmmx->wR[CRd].v8[ACCESS_REG_8(i)] = 0xff;
                     wmmx->wCASF |= 0x8ul << (i * 4);
                     wmmx->wCSSF |= 1 << i;
                 } else {
-                    if (((int8_t)sf16) < 0) wmmx->wCASF |= 0x8ul << (i * 4);
-                    if (!(int8_t)sf16) wmmx->wCASF |= 0x4ul << (i * 4);
-                    if (sf16 & 0x0100) wmmx->wCASF |= 0x2ul << (i * 4);
-                    sf16 >>= 7;
-                    sf16 &= 3;
-                    if (sf16 != 0 && sf16 != 3) wmmx->wCASF |= 0x1ul << (i * 4);
+                    wmmx->wR[CRd].v8[ACCESS_REG_8(i)] = result;
+                    if (result & 0x80) wmmx->wCASF |= 0x8ul << (i * 4);
+                    if (!result) wmmx->wCASF |= 0x4ul << (i * 4);
+                    if (((~(left ^ right)) & (left ^ result) & 0x80))
+                        wmmx->wCASF |= 0x1ul << (i * 4);
                 }
             }
             break;
 
         case 0b0101:  // WADDUS.h
             for (i = 0; i < 4; i++) {
-                wmmx->wR[CRd].s16[ACCESS_REG_16(i)] = sf32 =
-                    (int_fast32_t)wmmx->wR[CRn].s16[ACCESS_REG_16(i)] +
-                    (int_fast32_t)wmmx->wR[CRm].s16[ACCESS_REG_16(i)];
+                const uint_fast16_t left = wmmx->wR[CRn].v16[ACCESS_REG_16(i)];
+                const uint_fast16_t right = wmmx->wR[CRm].v16[ACCESS_REG_16(i)];
+                const uint_fast32_t result = (uint_fast32_t)left + (uint_fast32_t)right;
 
-                if (sf32 >> 16) {
-                    wmmx->wR[CRd].s16[ACCESS_REG_16(i)] = 0xffff;
+                if (result > 0xffff) {
+                    wmmx->wR[CRd].v16[ACCESS_REG_16(i)] = 0xffff;
                     wmmx->wCASF |= 0x80ul << (i * 8);
                     wmmx->wCSSF |= 1 << (2 * i);
                 } else {
-                    if (((int16_t)sf32) < 0) wmmx->wCASF |= 0x80ul << (i * 8);
-                    if (!(int16_t)sf32) wmmx->wCASF |= 0x40ul << (i * 8);
-                    if (sf32 & 0x010000l) wmmx->wCASF |= 0x20ul << (i * 8);
-                    sf32 >>= 15;
-                    sf32 &= 3;
-                    if (sf32 != 0 && sf32 != 3) wmmx->wCASF |= 0x10ul << (i * 8);
+                    wmmx->wR[CRd].v16[ACCESS_REG_16(i)] = result;
+                    if (result & 0x8000) wmmx->wCASF |= 0x80ul << (i * 8);
+                    if (!result) wmmx->wCASF |= 0x40ul << (i * 8);
+                    if (((~(left ^ right)) & (left ^ result) & 0x8000))
+                        wmmx->wCASF |= 0x10ul << (i * 8);
                 }
             }
             break;
 
         case 0b1001:  // WADDUS.w
             for (i = 0; i < 2; i++) {
-                wmmx->wR[CRd].s32[ACCESS_REG_32(i)] = sf64 =
-                    (int_fast64_t)wmmx->wR[CRn].s32[ACCESS_REG_32(i)] +
-                    (int_fast64_t)wmmx->wR[CRm].s32[ACCESS_REG_32(i)];
+                const uint_fast32_t left = wmmx->wR[CRn].v32[ACCESS_REG_32(i)];
+                const uint_fast32_t right = wmmx->wR[CRm].v32[ACCESS_REG_32(i)];
+                const uint_fast64_t result = (uint_fast64_t)left + (uint_fast64_t)right;
 
-                if (sf64 >> 32) {
-                    wmmx->wR[CRd].s32[ACCESS_REG_32(i)] = 0xffffffl;
+                if (result > 0xfffffffful) {
+                    wmmx->wR[CRd].v32[ACCESS_REG_32(i)] = 0xfffffffful;
                     wmmx->wCASF |= 0x8000ul << (i * 16);
                     wmmx->wCSSF |= 1 << (4 * i);
                 } else {
-                    if (((int32_t)sf64) < 0) wmmx->wCASF |= 0x8000ul << (i * 16);
-                    if (!(int32_t)sf64) wmmx->wCASF |= 0x4000ul << (i * 16);
-                    if (sf64 & 0x0100000000ll) wmmx->wCASF |= 0x2000ul << (i * 16);
-                    sf64 >>= 31;
-                    sf64 &= 3;
-                    if (sf64 != 0 && sf64 != 3) wmmx->wCASF |= 0x1000ul << (i * 16);
+                    wmmx->wR[CRd].v32[ACCESS_REG_32(i)] = result;
+                    if (result & 0x80000000ul) wmmx->wCASF |= 0x8000ul << (i * 16);
+                    if (!result) wmmx->wCASF |= 0x4000ul << (i * 16);
+                    if (((~(left ^ right)) & (left ^ result) & 0x80000000ul))
+                        wmmx->wCASF |= 0x1000ul << (i * 16);
                 }
             }
             break;
 
         case 0b0011:  // WADDSS.b
             for (i = 0; i < 8; i++) {
+                const uint8_t left = wmmx->wR[CRn].v8[ACCESS_REG_8(i)];
+                const uint8_t right = wmmx->wR[CRm].v8[ACCESS_REG_8(i)];
                 wmmx->wR[CRd].s8[ACCESS_REG_8(i)] = sf16 =
                     (int_fast16_t)wmmx->wR[CRn].s8[ACCESS_REG_8(i)] +
                     (int_fast16_t)wmmx->wR[CRm].s8[ACCESS_REG_8(i)];
@@ -1183,18 +1205,15 @@ static bool pxa270wmmxPrvDataProcessingAddition(struct Pxa270wmmx *wmmx, uint_fa
                     wmmx->wCASF |= 0x8ul << (i * 4);
                     wmmx->wCSSF |= 1 << i;
                 } else {
-                    if (((int8_t)sf16) < 0) wmmx->wCASF |= 0x8ul << (i * 4);
-                    if (!(int8_t)sf16) wmmx->wCASF |= 0x4ul << (i * 4);
-                    if (sf16 & 0x0100) wmmx->wCASF |= 0x2ul << (i * 4);
-                    sf16 >>= 7;
-                    sf16 &= 3;
-                    if (sf16 != 0 && sf16 != 3) wmmx->wCASF |= 0x1ul << (i * 4);
+                    wmmx->wCASF |= pxa270wmmxPrvAdditionFlags(left, right, 8) << (i * 4);
                 }
             }
             break;
 
         case 0b0111:  // WADDSS.h
             for (i = 0; i < 4; i++) {
+                const uint16_t left = wmmx->wR[CRn].v16[ACCESS_REG_16(i)];
+                const uint16_t right = wmmx->wR[CRm].v16[ACCESS_REG_16(i)];
                 wmmx->wR[CRd].s16[ACCESS_REG_16(i)] = sf32 =
                     (int_fast32_t)wmmx->wR[CRn].s16[ACCESS_REG_16(i)] +
                     (int_fast32_t)wmmx->wR[CRm].s16[ACCESS_REG_16(i)];
@@ -1207,18 +1226,15 @@ static bool pxa270wmmxPrvDataProcessingAddition(struct Pxa270wmmx *wmmx, uint_fa
                     wmmx->wCASF |= 0x80ul << (i * 8);
                     wmmx->wCSSF |= 1 << (2 * i);
                 } else {
-                    if (((int16_t)sf32) < 0) wmmx->wCASF |= 0x80ul << (i * 8);
-                    if (!(int16_t)sf32) wmmx->wCASF |= 0x40ul << (i * 8);
-                    if (sf32 & 0x010000l) wmmx->wCASF |= 0x20ul << (i * 8);
-                    sf32 >>= 15;
-                    sf32 &= 3;
-                    if (sf32 != 0 && sf32 != 3) wmmx->wCASF |= 0x10ul << (i * 8);
+                    wmmx->wCASF |= pxa270wmmxPrvAdditionFlags(left, right, 16) << (i * 8);
                 }
             }
             break;
 
         case 0b1011:  // WADDSS.w
             for (i = 0; i < 2; i++) {
+                const uint32_t left = wmmx->wR[CRn].v32[ACCESS_REG_32(i)];
+                const uint32_t right = wmmx->wR[CRm].v32[ACCESS_REG_32(i)];
                 wmmx->wR[CRd].s32[ACCESS_REG_32(i)] = sf64 =
                     (int_fast64_t)wmmx->wR[CRn].s32[ACCESS_REG_32(i)] +
                     (int_fast64_t)wmmx->wR[CRm].s32[ACCESS_REG_32(i)];
@@ -1231,12 +1247,7 @@ static bool pxa270wmmxPrvDataProcessingAddition(struct Pxa270wmmx *wmmx, uint_fa
                     wmmx->wCASF |= 0x8000ul << (i * 16);
                     wmmx->wCSSF |= 1 << (4 * i);
                 } else {
-                    if (((int32_t)sf64) < 0) wmmx->wCASF |= 0x8000ul << (i * 16);
-                    if (!(int32_t)sf64) wmmx->wCASF |= 0x4000ul << (i * 16);
-                    if (sf64 & 0x0100000000ll) wmmx->wCASF |= 0x2000ul << (i * 16);
-                    sf64 >>= 31;
-                    sf64 &= 3;
-                    if (sf64 != 0 && sf64 != 3) wmmx->wCASF |= 0x1000ul << (i * 16);
+                    wmmx->wCASF |= pxa270wmmxPrvAdditionFlags(left, right, 32) << (i * 16);
                 }
             }
             break;
@@ -1261,111 +1272,104 @@ static bool pxa270wmmxPrvDataProcessingSubtraction(struct Pxa270wmmx *wmmx, uint
     switch (op1) {
         case 0b0000:  // WSUB.b
             for (i = 0; i < 8; i++) {
+                const uint8_t left = wmmx->wR[CRn].v8[ACCESS_REG_8(i)];
+                const uint8_t right = wmmx->wR[CRm].v8[ACCESS_REG_8(i)];
                 wmmx->wR[CRd].s8[ACCESS_REG_8(i)] = sf16 =
                     (int_fast16_t)wmmx->wR[CRn].s8[ACCESS_REG_8(i)] -
                     (int_fast16_t)wmmx->wR[CRm].s8[ACCESS_REG_8(i)];
-                if (((int8_t)sf16) < 0) wmmx->wCASF |= 0x8ul << (i * 4);
-                if (!(int8_t)sf16) wmmx->wCASF |= 0x4ul << (i * 4);
-                if (!(sf16 & 0x0100)) wmmx->wCASF |= 0x2ul << (i * 4);
-                sf16 >>= 7;
-                sf16 &= 3;
-                if (sf16 != 0 && sf16 != 3) wmmx->wCASF |= 0x1ul << (i * 4);
+                wmmx->wCASF |= pxa270wmmxPrvSubtractionFlags(left, right, 8) << (i * 4);
             }
             break;
 
         case 0b0100:  // WSUB.h
             for (i = 0; i < 4; i++) {
+                const uint16_t left = wmmx->wR[CRn].v16[ACCESS_REG_16(i)];
+                const uint16_t right = wmmx->wR[CRm].v16[ACCESS_REG_16(i)];
                 wmmx->wR[CRd].s16[ACCESS_REG_16(i)] = sf32 =
                     (int_fast32_t)wmmx->wR[CRn].s16[ACCESS_REG_16(i)] -
                     (int_fast32_t)wmmx->wR[CRm].s16[ACCESS_REG_16(i)];
-                if (((int16_t)sf32) < 0) wmmx->wCASF |= 0x80ul << (i * 8);
-                if (!(int16_t)sf32) wmmx->wCASF |= 0x40ul << (i * 8);
-                if (!(sf32 & 0x010000l)) wmmx->wCASF |= 0x20ul << (i * 8);
-                sf32 >>= 15;
-                sf32 &= 3;
-                if (sf32 != 0 && sf32 != 3) wmmx->wCASF |= 0x10ul << (i * 8);
+                wmmx->wCASF |= pxa270wmmxPrvSubtractionFlags(left, right, 16) << (i * 8);
             }
             break;
 
         case 0b1000:  // WSUB.w
             for (i = 0; i < 2; i++) {
+                const uint32_t left = wmmx->wR[CRn].v32[ACCESS_REG_32(i)];
+                const uint32_t right = wmmx->wR[CRm].v32[ACCESS_REG_32(i)];
                 wmmx->wR[CRd].s32[ACCESS_REG_32(i)] = sf64 =
                     (int_fast64_t)wmmx->wR[CRn].s32[ACCESS_REG_32(i)] -
                     (int_fast64_t)wmmx->wR[CRm].s32[ACCESS_REG_32(i)];
-                if (((int32_t)sf64) < 0) wmmx->wCASF |= 0x8000ul << (i * 16);
-                if (!(int32_t)sf64) wmmx->wCASF |= 0x4000ul << (i * 16);
-                if (!(sf64 & 0x0100000000ll)) wmmx->wCASF |= 0x2000ul << (i * 16);
-                sf64 >>= 31;
-                sf64 &= 3;
-                if (sf64 != 0 && sf64 != 3) wmmx->wCASF |= 0x1000ul << (i * 16);
+                wmmx->wCASF |= pxa270wmmxPrvSubtractionFlags(left, right, 32) << (i * 16);
             }
             break;
 
         case 0b0001:  // WSUBUS.b
             for (i = 0; i < 8; i++) {
-                wmmx->wR[CRd].s8[ACCESS_REG_8(i)] = sf16 =
-                    (int_fast16_t)wmmx->wR[CRn].s8[ACCESS_REG_8(i)] -
-                    (int_fast16_t)wmmx->wR[CRm].s8[ACCESS_REG_8(i)];
+                const uint_fast8_t left = wmmx->wR[CRn].v8[ACCESS_REG_8(i)];
+                const uint_fast8_t right = wmmx->wR[CRm].v8[ACCESS_REG_8(i)];
 
-                if (sf16 >> 8) {
-                    wmmx->wR[CRd].s8[ACCESS_REG_8(i)] = 0xff;
-                    wmmx->wCASF |= 0x8ul << (i * 4);
+                if (left < right) {
+                    wmmx->wR[CRd].v8[ACCESS_REG_8(i)] = 0;
+                    wmmx->wCASF |= 0x4ul << (i * 4);
                     wmmx->wCSSF |= 1 << i;
                 } else {
-                    if (((int8_t)sf16) < 0) wmmx->wCASF |= 0x8ul << (i * 4);
-                    if (!(int8_t)sf16) wmmx->wCASF |= 0x4ul << (i * 4);
-                    if (!(sf16 & 0x0100)) wmmx->wCASF |= 0x2ul << (i * 4);
-                    sf16 >>= 7;
-                    sf16 &= 3;
-                    if (sf16 != 0 && sf16 != 3) wmmx->wCASF |= 0x1ul << (i * 4);
+                    const uint_fast8_t result = left - right;
+                    wmmx->wR[CRd].v8[ACCESS_REG_8(i)] = result;
+                    if (result & 0x80) wmmx->wCASF |= 0x8ul << (i * 4);
+                    if (!result) wmmx->wCASF |= 0x4ul << (i * 4);
+                    wmmx->wCASF |= 0x2ul << (i * 4);
+                    if (((left ^ right) & (left ^ result) & 0x80))
+                        wmmx->wCASF |= 0x1ul << (i * 4);
                 }
             }
             break;
 
         case 0b0101:  // WSUBUS.h
             for (i = 0; i < 4; i++) {
-                wmmx->wR[CRd].s16[ACCESS_REG_16(i)] = sf32 =
-                    (int_fast32_t)wmmx->wR[CRn].s16[ACCESS_REG_16(i)] -
-                    (int_fast32_t)wmmx->wR[CRm].s16[ACCESS_REG_16(i)];
+                const uint_fast16_t left = wmmx->wR[CRn].v16[ACCESS_REG_16(i)];
+                const uint_fast16_t right = wmmx->wR[CRm].v16[ACCESS_REG_16(i)];
 
-                if (sf32 >> 16) {
-                    wmmx->wR[CRd].s16[ACCESS_REG_16(i)] = 0xffff;
-                    wmmx->wCASF |= 0x80ul << (i * 8);
+                if (left < right) {
+                    wmmx->wR[CRd].v16[ACCESS_REG_16(i)] = 0;
+                    wmmx->wCASF |= 0x40ul << (i * 8);
                     wmmx->wCSSF |= 1 << (2 * i);
                 } else {
-                    if (((int16_t)sf32) < 0) wmmx->wCASF |= 0x80ul << (i * 8);
-                    if (!(int16_t)sf32) wmmx->wCASF |= 0x40ul << (i * 8);
-                    if (!(sf32 & 0x010000l)) wmmx->wCASF |= 0x20ul << (i * 8);
-                    sf32 >>= 15;
-                    sf32 &= 3;
-                    if (sf32 != 0 && sf32 != 3) wmmx->wCASF |= 0x10ul << (i * 8);
+                    const uint_fast16_t result = left - right;
+                    wmmx->wR[CRd].v16[ACCESS_REG_16(i)] = result;
+                    if (result & 0x8000) wmmx->wCASF |= 0x80ul << (i * 8);
+                    if (!result) wmmx->wCASF |= 0x40ul << (i * 8);
+                    wmmx->wCASF |= 0x20ul << (i * 8);
+                    if (((left ^ right) & (left ^ result) & 0x8000))
+                        wmmx->wCASF |= 0x10ul << (i * 8);
                 }
             }
             break;
 
         case 0b1001:  // WSUBUS.w
             for (i = 0; i < 2; i++) {
-                wmmx->wR[CRd].s32[ACCESS_REG_32(i)] = sf64 =
-                    (int_fast64_t)wmmx->wR[CRn].s32[ACCESS_REG_32(i)] -
-                    (int_fast64_t)wmmx->wR[CRm].s32[ACCESS_REG_32(i)];
+                const uint_fast32_t left = wmmx->wR[CRn].v32[ACCESS_REG_32(i)];
+                const uint_fast32_t right = wmmx->wR[CRm].v32[ACCESS_REG_32(i)];
 
-                if (sf64 >> 32) {
-                    wmmx->wR[CRd].s32[ACCESS_REG_32(i)] = 0xffffffl;
-                    wmmx->wCASF |= 0x8000ul << (i * 16);
+                if (left < right) {
+                    wmmx->wR[CRd].v32[ACCESS_REG_32(i)] = 0;
+                    wmmx->wCASF |= 0x4000ul << (i * 16);
                     wmmx->wCSSF |= 1 << (4 * i);
                 } else {
-                    if (((int32_t)sf64) < 0) wmmx->wCASF |= 0x8000ul << (i * 16);
-                    if (!(int32_t)sf64) wmmx->wCASF |= 0x4000ul << (i * 16);
-                    if (!(sf64 & 0x0100000000ll)) wmmx->wCASF |= 0x2000ul << (i * 16);
-                    sf64 >>= 31;
-                    sf64 &= 3;
-                    if (sf64 != 0 && sf64 != 3) wmmx->wCASF |= 0x1000ul << (i * 16);
+                    const uint_fast32_t result = left - right;
+                    wmmx->wR[CRd].v32[ACCESS_REG_32(i)] = result;
+                    if (result & 0x80000000ul) wmmx->wCASF |= 0x8000ul << (i * 16);
+                    if (!result) wmmx->wCASF |= 0x4000ul << (i * 16);
+                    wmmx->wCASF |= 0x2000ul << (i * 16);
+                    if (((left ^ right) & (left ^ result) & 0x80000000ul))
+                        wmmx->wCASF |= 0x1000ul << (i * 16);
                 }
             }
             break;
 
         case 0b0011:  // WSUBSS.b
             for (i = 0; i < 8; i++) {
+                const uint8_t left = wmmx->wR[CRn].v8[ACCESS_REG_8(i)];
+                const uint8_t right = wmmx->wR[CRm].v8[ACCESS_REG_8(i)];
                 wmmx->wR[CRd].s8[ACCESS_REG_8(i)] = sf16 =
                     (int_fast16_t)wmmx->wR[CRn].s8[ACCESS_REG_8(i)] -
                     (int_fast16_t)wmmx->wR[CRm].s8[ACCESS_REG_8(i)];
@@ -1378,18 +1382,16 @@ static bool pxa270wmmxPrvDataProcessingSubtraction(struct Pxa270wmmx *wmmx, uint
                     wmmx->wCASF |= 0x8ul << (i * 4);
                     wmmx->wCSSF |= 1 << i;
                 } else {
-                    if (((int8_t)sf16) < 0) wmmx->wCASF |= 0x8ul << (i * 4);
-                    if (!(int8_t)sf16) wmmx->wCASF |= 0x4ul << (i * 4);
-                    if (!(sf16 & 0x0100)) wmmx->wCASF |= 0x2ul << (i * 4);
-                    sf16 >>= 7;
-                    sf16 &= 3;
-                    if (sf16 != 0 && sf16 != 3) wmmx->wCASF |= 0x1ul << (i * 4);
+                    wmmx->wCASF |=
+                        pxa270wmmxPrvSubtractionFlags(left, right, 8) << (i * 4);
                 }
             }
             break;
 
         case 0b0111:  // WSUBSS.h
             for (i = 0; i < 4; i++) {
+                const uint16_t left = wmmx->wR[CRn].v16[ACCESS_REG_16(i)];
+                const uint16_t right = wmmx->wR[CRm].v16[ACCESS_REG_16(i)];
                 wmmx->wR[CRd].s16[ACCESS_REG_16(i)] = sf32 =
                     (int_fast32_t)wmmx->wR[CRn].s16[ACCESS_REG_16(i)] -
                     (int_fast32_t)wmmx->wR[CRm].s16[ACCESS_REG_16(i)];
@@ -1402,18 +1404,16 @@ static bool pxa270wmmxPrvDataProcessingSubtraction(struct Pxa270wmmx *wmmx, uint
                     wmmx->wCASF |= 0x80ul << (i * 8);
                     wmmx->wCSSF |= 1 << (2 * i);
                 } else {
-                    if (((int16_t)sf32) < 0) wmmx->wCASF |= 0x80ul << (i * 8);
-                    if (!(int16_t)sf32) wmmx->wCASF |= 0x40ul << (i * 8);
-                    if (!(sf32 & 0x010000l)) wmmx->wCASF |= 0x20ul << (i * 8);
-                    sf32 >>= 15;
-                    sf32 &= 3;
-                    if (sf32 != 0 && sf32 != 3) wmmx->wCASF |= 0x10ul << (i * 8);
+                    wmmx->wCASF |=
+                        pxa270wmmxPrvSubtractionFlags(left, right, 16) << (i * 8);
                 }
             }
             break;
 
         case 0b1011:  // WSUBSS.w
             for (i = 0; i < 2; i++) {
+                const uint32_t left = wmmx->wR[CRn].v32[ACCESS_REG_32(i)];
+                const uint32_t right = wmmx->wR[CRm].v32[ACCESS_REG_32(i)];
                 wmmx->wR[CRd].s32[ACCESS_REG_32(i)] = sf64 =
                     (int_fast64_t)wmmx->wR[CRn].s32[ACCESS_REG_32(i)] -
                     (int_fast64_t)wmmx->wR[CRm].s32[ACCESS_REG_32(i)];
@@ -1426,12 +1426,8 @@ static bool pxa270wmmxPrvDataProcessingSubtraction(struct Pxa270wmmx *wmmx, uint
                     wmmx->wCASF |= 0x8000ul << (i * 16);
                     wmmx->wCSSF |= 1 << (4 * i);
                 } else {
-                    if (((int32_t)sf64) < 0) wmmx->wCASF |= 0x8000ul << (i * 16);
-                    if (!(int32_t)sf64) wmmx->wCASF |= 0x4000ul << (i * 16);
-                    if (!(sf64 & 0x0100000000ll)) wmmx->wCASF |= 0x2000ul << (i * 16);
-                    sf64 >>= 31;
-                    sf64 &= 3;
-                    if (sf64 != 0 && sf64 != 3) wmmx->wCASF |= 0x1000ul << (i * 16);
+                    wmmx->wCASF |=
+                        pxa270wmmxPrvSubtractionFlags(left, right, 32) << (i * 16);
                 }
             }
             break;
@@ -1540,7 +1536,7 @@ static bool pxa270wmmxPrvRegXferTmcrTmrc(struct Pxa270wmmx *wmmx, struct ArmCpu 
             if (read)
                 val = wmmx->wCon;
             else
-                wmmx->wCon = val & 3;
+                wmmx->wCon &= ~(val & 3);
             break;
 
         case 0b0010:  // wCSSF
@@ -1571,7 +1567,10 @@ static bool pxa270wmmxPrvRegXferTmcrTmrc(struct Pxa270wmmx *wmmx, struct ArmCpu 
             return false;
     }
 
-    if (read) pxa270wmmxPrvSetCoreReg(cpu, Rx, val);
+    if (read)
+        pxa270wmmxPrvSetCoreReg(cpu, Rx, val);
+    else if (CRn != 0b0001)
+        pxa270wmmxPrvControlRegsChanged(wmmx);
 
     return true;
 }
@@ -1602,6 +1601,7 @@ static bool pxa270wmmxPrvRegXferTmia(struct Pxa270wmmx *wmmx, struct ArmCpu *cpu
         default:
             return false;
     }
+    pxa270wmmxPrvDataRegsChanged(wmmx);
     return true;
 }
 

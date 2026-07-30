@@ -692,6 +692,7 @@ static void socPumpKeyEventQueue(SoC *soc) {
 static void socPumpEventQueues(SoC *soc) {
     soc->eventQueueTicks++;
 
+    if (soc->socRev == 2) pxaCifPeriodic(soc->cif);
     socPumpPenEventQueue(soc);
     socPumpKeyEventQueue(soc);
 }
@@ -722,7 +723,6 @@ void socWakeup(SoC *soc, uint8_t wakeupSource) {
 }
 
 static void socCycleBatch0(struct SoC *soc) {
-    if (soc->socRev == 2) pxaCifPeriodic(soc->cif);
     socDmaPeriodic(soc->dma);
     socUartProcess(soc->ffUart);
     if (soc->hwUart) socUartProcess(soc->hwUart);

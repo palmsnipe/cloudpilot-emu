@@ -58,7 +58,7 @@ static void socIcPrvHandleChanges(struct SocIc *ic) {
 }
 
 static uint32_t socIcPrvCalcHighestPrio(struct SocIc *ic) {
-    uint32_t activeIrq[2], activeFiq[2], ret = 0x001f001ful;
+    uint32_t activeIrq[2], activeFiq[2], ret = 0x003f003ful;
     uint_fast8_t i;
 
     for (i = 0; i < 2; i++) {
@@ -72,13 +72,13 @@ static uint32_t socIcPrvCalcHighestPrio(struct SocIc *ic) {
 
             if (!(ret & 0x80000000ul) && ((activeIrq[periph / 32] >> (periph % 32)) & 1)) {
                 ret |= 0x80000000ul;
-                ret &= ~0x001f0000ul;
+                ret &= ~0x003f0000ul;
                 ret |= ((uint32_t)periph) << 16;
             }
 
             if (!(ret & 0x8000) && ((activeFiq[periph / 32] >> (periph % 32)) & 1)) {
                 ret |= 0x8000;
-                ret &= ~0x001f;
+                ret &= ~0x003f;
                 ret |= periph;
             }
         }

@@ -31,7 +31,7 @@ constexpr uint32_t kPurpleY = 0x69696969;
 constexpr uint32_t kPurpleCb = 0xd4d4d4d4;
 constexpr uint32_t kPurpleCr = 0xebebebeb;
 constexpr uint32_t kPurpleUyvy = 0x69eb69d4;
-constexpr uint32_t kFrameCooldownTicks = 500;
+constexpr uint32_t kFrameCooldownTicks = 2;
 constexpr uint8_t kOv9640WriteAddress = 0x60;
 constexpr uint8_t kOv9640ReadAddress = 0x61;
 }
@@ -54,6 +54,7 @@ struct PxaCif {
     uint32_t frameWidth;
     uint32_t frameHeight;
     bool framePlanar;
+    bool frameDataDirty;
     struct SocDma* dma;
     struct SocIc* ic;
 };
@@ -203,18 +204,21 @@ static bool pxaCifPrepareFrame(PxaCif* cif) {
 
 static uint32_t pxaCifFrameWord(const PxaCif* cif, uint32_t channel) {
     const size_t pixels = static_cast<size_t>(cif->frameWidth) * cif->frameHeight;
-    size_t offset = cif->fifoBytes[channel];
+    const size_t channelBytes = pxaCifChannelBytes(cif, channel);
+    const size_t channelOffset = cif->fifoBytes[channel];
+    size_t base = 0;
     if (cif->framePlanar) {
         if (channel == 1)
-            offset += pixels;
+            base = pixels;
         else if (channel == 2)
-            offset += pixels + pixels / 2;
+            base = pixels + pixels / 2;
     }
 
-    return static_cast<uint32_t>(cif->frameData[offset]) |
-           (static_cast<uint32_t>(cif->frameData[offset + 1]) << 8) |
-           (static_cast<uint32_t>(cif->frameData[offset + 2]) << 16) |
-           (static_cast<uint32_t>(cif->frameData[offset + 3]) << 24);
+    uint32_t value = 0;
+    for (size_t i = 0; i < 4 && channelOffset + i < channelBytes; i++)
+        value |= static_cast<uint32_t>(cif->frameData[base + channelOffset + i]) << (8 * i);
+
+    return value;
 }
 
 static void pxaCifUpdateIrq(PxaCif* cif) {
@@ -340,8 +344,10 @@ static bool pxaCifAccess(void* userData, uint32_t pa, uint_fast8_t size, bool wr
             case kCibr1:
             case kCibr2: {
                 const uint32_t channel = (offset - kCibr0) / 8;
+                const uint32_t channelBytes = pxaCifChannelBytes(cif, channel);
+                const bool hasData = cif->fifoBytes[channel] < channelBytes;
                 static constexpr uint32_t values[] = {kPurpleY, kPurpleCb, kPurpleCr};
-                if (pxaCifPrepareFrame(cif))
+                if (hasData && pxaCifPrepareFrame(cif))
                     value = pxaCifFrameWord(cif, channel);
                 else
                     value = channel == 0 &&
@@ -349,7 +355,12 @@ static bool pxaCifAccess(void* userData, uint32_t pa, uint_fast8_t size, bool wr
                                 ? kPurpleUyvy
                                 : values[channel];
                 cif->captureStarted = true;
-                cif->fifoBytes[channel] += 4;
+                if (hasData)
+                    cif->fifoBytes[channel] =
+                        channelBytes - cif->fifoBytes[channel] < 4
+                            ? channelBytes
+                            : cif->fifoBytes[channel] + 4;
+                pxaCifUpdateDma(cif);
 
                 if (cif->fifoBytes[0] >= pxaCifChannelBytes(cif, 0) &&
                     cif->fifoBytes[1] >= pxaCifChannelBytes(cif, 1) &&
@@ -388,12 +399,17 @@ void pxaCifReset(struct PxaCif* cif) {
     cif->frameCooldown = 0;
     cif->frameComplete = false;
     cif->captureStarted = false;
+    cif->frameDataDirty = false;
     pxaCifUpdateDma(cif);
     pxaCifUpdateIrq(cif);
 }
 
 void pxaCifPeriodic(struct PxaCif* cif) {
     if (cif->frameComplete && cif->frameCooldown > 0 && --cif->frameCooldown == 0) {
+        if (cif->frameDataDirty) {
+            pxaCifClearFrame(cif);
+            cif->frameDataDirty = false;
+        }
         memset(cif->fifoBytes, 0, sizeof(cif->fifoBytes));
         cif->frameComplete = false;
         cif->registers[kCisr / 4] |= kCisrStartOfFrame;
@@ -419,7 +435,12 @@ bool pxaCifSetRgbImage(struct PxaCif* cif, const uint8_t* pixels, uint32_t width
     cif->rgbImage = image;
     cif->imageWidth = width;
     cif->imageHeight = height;
-    pxaCifClearFrame(cif);
+    if (cif->captureStarted && !cif->frameComplete)
+        cif->frameDataDirty = true;
+    else {
+        pxaCifClearFrame(cif);
+        cif->frameDataDirty = false;
+    }
 
     return true;
 }

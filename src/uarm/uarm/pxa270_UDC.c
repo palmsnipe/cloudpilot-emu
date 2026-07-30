@@ -95,14 +95,14 @@ static bool pxa270UdcPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t siz
 
             case 0x0c / 4:  // UDICISR0
                 if (write)
-                    udc->udcisr[0] = val;
+                    udc->udcisr[0] &= ~val;
                 else
                     val = udc->udcisr[0];
                 break;
 
             case 0x10 / 4:  // UDICISR1
                 if (write)
-                    udc->udcisr[1] = val & 0xf800fffful;
+                    udc->udcisr[1] &= ~(val & 0xf800fffful);
                 else
                     val = udc->udcisr[1];
                 break;
