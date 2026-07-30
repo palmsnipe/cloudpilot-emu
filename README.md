@@ -199,6 +199,15 @@ cp-uarm --camera-live zire72.session
 macOS asks for camera permission the first time. Dropping an image onto the
 emulator replaces the live feed.
 
+The Zire 72 microphone can use either a WAV file or live host input:
+
+```bash
+cp-uarm --microphone-file recording.wav zire72.session
+cp-uarm --microphone zire72.session
+```
+
+Live input asks for microphone permission the first time on macOS.
+
 # Reporting issues
 
 Please report issues on the [Github tracker](https://github.com/cloudpilot-emu/cloudpilot-emu/issues).

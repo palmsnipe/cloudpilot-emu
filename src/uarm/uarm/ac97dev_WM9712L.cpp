@@ -11,6 +11,8 @@
 #include "savestate/savestateAll.h"
 
 #define SAVESTATE_VERSION 0
+#define HOST_MIC_SAMPLE_RATE 44100
+#define PCM_PERIODIC_RATE 44300
 
 enum WM9712REG {
     RESET = 0x00,
@@ -74,7 +76,8 @@ struct WM9712L {
     int8_t penDownPin;
 
     uint16_t digiRegs[3];
-    uint16_t addFunc1, vendorTest, addFunc2, pdown1, pdown2, extdCtl, recSel;
+    uint16_t addFunc1, vendorTest, addFunc2, alcCtl, alcNoiseGate, pdown1, pdown2, extdCtl,
+        recSel;
 
     // gpio
     uint16_t gpioCfg, gpioPolTyp, gpioSticky, gpioWake, gpioStatus, gpioSharing;
@@ -97,6 +100,10 @@ struct WM9712L {
     uint16_t otherTwo[2];
 
     struct AudioQueue *audioQueue;
+    struct AudioQueue *micQueue;
+    uint32_t micInputPhase;
+    uint32_t micOutputPhase;
+    int16_t micSample;
 
     template <typename T>
     void DoSaveLoad(T &chunkHelper) {
@@ -278,6 +285,14 @@ static bool wm9712LprvCodecRegR(void *userData, uint32_t regAddr, uint16_t *regV
             val = wm->addFunc2;
             break;
 
+        case ALCCTL:
+            val = wm->alcCtl;
+            break;
+
+        case ALCNOISEGATE:
+            val = wm->alcNoiseGate;
+            break;
+
         case DIGI1:
             val = wm->digiRegs[0];
             break;
@@ -434,6 +449,14 @@ static bool wm9712LprvCodecRegW(void *userData, uint32_t regAddr, uint16_t val) 
             wm->addFunc2 = val;
             break;
 
+        case ALCCTL:
+            wm->alcCtl = val;
+            break;
+
+        case ALCNOISEGATE:
+            wm->alcNoiseGate = val;
+            break;
+
         case DIGI1:
             wm->digiRegs[0] = val;
             break;
@@ -476,6 +499,8 @@ struct WM9712L *wm9712LInit(struct SocAC97 *ac97, struct SocGpio *gpio, int8_t p
     // misc regs
     wm->addFunc1 = 0x0008;
     wm->extdCtl = 0x0410;
+    wm->alcCtl = 0xb032;
+    wm->alcNoiseGate = 0x3e00;
 
     // gpio regs
     wm->gpioCfg = 0xf83e;
@@ -513,7 +538,28 @@ static void wm9712LprvNewAudioPlaybackSample(struct WM9712L *wm, uint32_t samp) 
 }
 
 static bool wm9712LprvHaveAudioOutSample(struct WM9712L *wm, uint32_t *sampP) {
-    *sampP = 0;
+    wm->micInputPhase += HOST_MIC_SAMPLE_RATE;
+    if (wm->micInputPhase >= PCM_PERIODIC_RATE) {
+        wm->micInputPhase -= PCM_PERIODIC_RATE;
+
+        uint32_t sourceSample;
+        if (wm->micQueue && audioQueuePopChunk(wm->micQueue, &sourceSample, 1))
+            wm->micSample = static_cast<int16_t>(sourceSample);
+        else if (wm->micQueue)
+            wm->micSample = 0;
+    }
+
+    const uint32_t requestedRate = wm->extdCtl & 1
+                                       ? (wm->adcRate ? wm->adcRate : HOST_MIC_SAMPLE_RATE)
+                                       : HOST_MIC_SAMPLE_RATE;
+    const uint32_t sampleRate =
+        requestedRate < HOST_MIC_SAMPLE_RATE ? requestedRate : HOST_MIC_SAMPLE_RATE;
+    wm->micOutputPhase += sampleRate;
+    if (wm->micOutputPhase < PCM_PERIODIC_RATE) return false;
+
+    wm->micOutputPhase -= PCM_PERIODIC_RATE;
+    const uint16_t sample = static_cast<uint16_t>(wm->micSample);
+    *sampP = sample | (static_cast<uint32_t>(sample) << 16);
     return true;
 }
 
@@ -691,6 +737,10 @@ void wm9712LsetPen(struct WM9712L *wm, int16_t x, int16_t y,
 
 void wm9712LsetAudioQueue(struct WM9712L *wm, struct AudioQueue *audioQueue) {
     wm->audioQueue = audioQueue;
+}
+
+void wm9712LsetMicQueue(struct WM9712L *wm, struct AudioQueue *micQueue) {
+    wm->micQueue = micQueue;
 }
 
 template <typename T>

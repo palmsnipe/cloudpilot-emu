@@ -379,6 +379,10 @@ void deviceSetAudioQueue(struct Device *dev, struct AudioQueue *audioQueue) {
     wm9712LsetAudioQueue(dev->wm9712L, audioQueue);
 }
 
+void deviceSetMicQueue(struct Device *dev, struct AudioQueue *micQueue) {
+    wm9712LsetMicQueue(dev->wm9712L, micQueue);
+}
+
 bool deviceI2sConnected() { return false; }
 
 void deviceSetSdCardInserted(struct Device *dev, bool inserted) {

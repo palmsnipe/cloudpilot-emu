@@ -113,6 +113,7 @@ SOURCE_CXX_NATIVE =						\
 	native/SdlRenderer.cpp				\
 	native/SdlEventHandler.cpp			\
 	native/SdlAudioDriver.cpp			\
+	native/SdlMicDriver.cpp				\
 	native/HostCamera.cpp				\
 	native/Commands.cpp					\
 	native/main.cpp

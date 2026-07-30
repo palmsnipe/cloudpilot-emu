@@ -64,7 +64,9 @@ bool socSetCameraImage(struct SoC *soc, const uint8_t *pixels, uint32_t width, u
                        uint32_t pitch);
 
 void socSetAudioQueue(struct SoC *soc, struct AudioQueue *audioQueue);
+void socSetMicQueue(struct SoC *soc, struct AudioQueue *micQueue);
 void socSetPcmSuspended(struct SoC *soc, bool pcmSuspended);
+void socSetPcmInputEnabled(struct SoC *soc, bool pcmInputEnabled);
 
 void socSetPcmOutputEnabled(struct SoC *soc, bool pcmOutputEnabled);
 

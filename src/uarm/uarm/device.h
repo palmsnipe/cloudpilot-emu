@@ -97,6 +97,7 @@ void deviceGetDisplayConfiguration(enum DeviceType5 deviceType,
 bool deviceTaskRequired(struct Device *dev, uint32_t tier);
 
 void deviceSetAudioQueue(struct Device *dev, struct AudioQueue *audioQueue);
+void deviceSetMicQueue(struct Device *dev, struct AudioQueue *micQueue);
 
 bool deviceI2sConnected();
 

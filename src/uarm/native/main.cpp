@@ -21,6 +21,7 @@
 #include "Rotation.h"
 #include "SdlAudioDriver.h"
 #include "SdlEventHandler.h"
+#include "SdlMicDriver.h"
 #include "SdlRenderer.h"
 #include "SoC.h"
 #include "argparse.h"
@@ -53,6 +54,8 @@ struct Options {
     string device;
     optional<string> cameraImage;
     bool cameraLive;
+    optional<string> microphoneFile;
+    bool microphoneLive;
 };
 
 namespace {
@@ -368,6 +371,16 @@ namespace {
         }
         if (options.cameraImage && !configureCameraImage(soc, *options.cameraImage)) return false;
 
+        if ((options.microphoneFile || options.microphoneLive) &&
+            deviceType != deviceTypeZire72) {
+            cerr << "microphone input is only supported on the Zire 72" << endl;
+            return false;
+        }
+        if (options.microphoneFile && options.microphoneLive) {
+            cerr << "--microphone-file and --microphone cannot be used together" << endl;
+            return false;
+        }
+
         unique_ptr<HostCamera> hostCamera;
         if (options.cameraLive) {
             string error;
@@ -377,6 +390,27 @@ namespace {
                 return false;
             }
             cerr << "live camera input enabled" << endl;
+        }
+
+        AudioQueue* micQueue{nullptr};
+        unique_ptr<SdlMicDriver> micDriver;
+        if (options.microphoneFile || options.microphoneLive) {
+            string error;
+            micQueue = audioQueueCreate(AUDIO_QUEUE_SIZE);
+            micDriver = make_unique<SdlMicDriver>(micQueue, AUDIO_QUEUE_SIZE);
+            const bool configured = options.microphoneFile
+                                        ? micDriver->LoadWav(*options.microphoneFile, error)
+                                        : micDriver->StartLive(error);
+            if (!configured) {
+                cerr << "failed to start microphone input: " << error << endl;
+                return false;
+            }
+
+            socSetMicQueue(soc, micQueue);
+            socSetPcmInputEnabled(soc, true);
+            cerr << (options.microphoneFile ? "microphone WAV input enabled"
+                                           : "live microphone input enabled")
+                 << endl;
         }
 
         auto sdlRenderer = make_unique<SdlRenderer>(window, soc, scale, rotation);
@@ -400,6 +434,7 @@ namespace {
         while (true) {
             uint64_t now = timestampUsec();
 
+            if (micDriver) micDriver->Pump();
             if (!options.disableAudio) socSetPcmSuspended(soc, audioDriver.GetAudioBackpressure());
 
             mainLoop.Cycle(now);
@@ -468,6 +503,8 @@ namespace {
         }
 
         audioDriver.Pause();
+        socSetPcmInputEnabled(soc, false);
+        micDriver.reset();
         cli::Stop();
         netlibReset();
 
@@ -540,6 +577,15 @@ int main(int argc, const char** argv) {
         .default_value(false)
         .implicit_value(true);
 
+    program.add_argument("--microphone-file")
+        .help("use a WAV file as the Zire 72 microphone input")
+        .metavar("<WAV file>");
+
+    program.add_argument("--microphone")
+        .help("use the host microphone as the Zire 72 microphone input")
+        .default_value(false)
+        .implicit_value(true);
+
     try {
         program.parse_args(argc, argv);
     } catch (const invalid_argument& e) {
@@ -567,7 +613,9 @@ int main(int argc, const char** argv) {
                        .traceNetlib = program.get<bool>("--trace-netlib"),
                        .device = program.get<string>("--device"),
                        .cameraImage = program.present("--camera-image"),
-                       .cameraLive = program.get<bool>("--camera-live")};
+                       .cameraLive = program.get<bool>("--camera-live"),
+                       .microphoneFile = program.present("--microphone-file"),
+                       .microphoneLive = program.get<bool>("--microphone")};
 
     if (options.device != "auto" && options.device != "e2" && options.device != "zire72" &&
         options.device != "tx") {

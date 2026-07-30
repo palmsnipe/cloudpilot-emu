@@ -130,6 +130,7 @@ struct SoC {
     uint64_t eventQueueTicksAtPenUp;
 
     bool enablePcmOutput;
+    bool enablePcmInput;
     bool pcmSuspended;
     bool sleeping;
     uint64_t sleepAtTime;
@@ -263,9 +264,10 @@ static void socSetupScheduler(Scheduler<SoC> *scheduler) {
 }
 
 static void schedulePcmTask(SoC *soc) {
+    const bool pcmEnabled = soc->enablePcmOutput || soc->enablePcmInput;
     soc->scheduler->ScheduleTask(SCHEDULER_TASK_PCM,
-                                 1_sec / (soc->enablePcmOutput ? PCM_HZ_ENABLED : PCM_HZ_DISABLED),
-                                 soc->pcmSuspended ? 0 : 1);
+                                 1_sec / (pcmEnabled ? PCM_HZ_ENABLED : PCM_HZ_DISABLED),
+                                 soc->pcmSuspended && !soc->enablePcmInput ? 0 : 1);
 }
 
 static void socAllocateBuffers(SoC *soc) {
@@ -553,6 +555,7 @@ static void socEngageKey(SoC *soc, KeyId key, bool down) {
 
 void socReset(struct SoC *soc) {
     const bool pcmOutputEnabled = soc->enablePcmOutput;
+    const bool pcmInputEnabled = soc->enablePcmInput;
     const bool cardInserted = soc->cardInserted;
     const uint64_t accumulatedTime = soc->scheduler->GetTime();
 
@@ -569,6 +572,7 @@ void socReset(struct SoC *soc) {
     if (cardInserted) socSdInsert(soc);
 
     socSetPcmOutputEnabled(soc, pcmOutputEnabled);
+    socSetPcmInputEnabled(soc, pcmInputEnabled);
 
     if (soc->jammedKey != keyInvalid && soc->releaseJammedKeyAt > accumulatedTime) {
         socJamKey(soc, soc->jammedKey, (soc->releaseJammedKeyAt - accumulatedTime) / 1_msec);
@@ -771,7 +775,7 @@ uint32_t SoC::DispatchTicks(uint32_t clientType, uint32_t batchedTicks) {
 
         case SCHEDULER_TASK_PCM:
             if (!syscallDispatchInProgress(syscallDispatch)) devicePcmPeriodic(dev);
-            return (pcmSuspended && enablePcmOutput) ? 0 : 1;
+            return (pcmSuspended && enablePcmOutput && !enablePcmInput) ? 0 : 1;
 
         case SCHEDULER_TASK_AUX_1:
             socCycleBatch0(this);
@@ -909,6 +913,10 @@ void socSetAudioQueue(struct SoC *soc, struct AudioQueue *audioQueue) {
     soc->audioQueue = audioQueue;
 }
 
+void socSetMicQueue(struct SoC *soc, struct AudioQueue *micQueue) {
+    deviceSetMicQueue(soc->dev, micQueue);
+}
+
 void socSetPcmSuspended(struct SoC *soc, bool pcmSuspended) {
     if (soc->pcmSuspended == pcmSuspended) return;
 
@@ -925,6 +933,13 @@ void socSetPcmOutputEnabled(struct SoC *soc, bool pcmOutputEnabled) {
     if (pcmOutputEnabled == soc->enablePcmOutput) return;
 
     soc->enablePcmOutput = pcmOutputEnabled;
+    schedulePcmTask(soc);
+}
+
+void socSetPcmInputEnabled(struct SoC *soc, bool pcmInputEnabled) {
+    if (pcmInputEnabled == soc->enablePcmInput) return;
+
+    soc->enablePcmInput = pcmInputEnabled;
     schedulePcmTask(soc);
 }
 

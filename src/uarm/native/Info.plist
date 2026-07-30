@@ -9,5 +9,7 @@
     <string>cp-uarm</string>
     <key>NSCameraUsageDescription</key>
     <string>Use the host camera as input for the emulated Palm camera.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Use the host microphone as input for the emulated Palm microphone.</string>
 </dict>
 </plist>

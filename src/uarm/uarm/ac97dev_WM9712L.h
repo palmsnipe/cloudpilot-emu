@@ -33,6 +33,7 @@ void wm9712LsetPen(struct WM9712L *wm, int16_t x, int16_t y,
                    int16_t press);  // raw ADC values, negative for pen up
 
 void wm9712LsetAudioQueue(struct WM9712L *wm, struct AudioQueue *audioQueue);
+void wm9712LsetMicQueue(struct WM9712L *wm, struct AudioQueue *micQueue);
 
 #ifdef __cplusplus
 }
