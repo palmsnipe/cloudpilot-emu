@@ -104,6 +104,7 @@ namespace {
 
         IMG_Init(IMG_INIT_PNG);
         SDL_StartTextInput();
+        SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
 
         atexit(SDL_Quit);
 
@@ -400,6 +401,12 @@ namespace {
 
             sdlEventHandler.HandleEvents();
             if (sdlEventHandler.QuitRequested()) break;
+            if (const auto droppedFile = sdlEventHandler.TakeDroppedFile()) {
+                if (deviceType != deviceTypeZire72)
+                    cerr << "camera images are only supported on the Zire 72" << endl;
+                else
+                    configureCameraImage(soc, *droppedFile);
+            }
 
             if (now - lastSpeedDump > 1000000) {
                 const uint64_t currentIps = mainLoop.GetCurrentIps();

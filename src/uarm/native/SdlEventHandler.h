@@ -3,6 +3,8 @@
 
 #include <cstdint>
 #include <deque>
+#include <optional>
+#include <string>
 
 #include "Rotation.h"
 #include "SoC.h"
@@ -18,6 +20,7 @@ class SdlEventHandler {
     bool RedrawRequested() const;
     bool QuitRequested() const;
     void ClearRedrawRequested();
+    std::optional<std::string> TakeDroppedFile();
 
     void SetRotation(Rotation rotation);
 
@@ -41,6 +44,7 @@ class SdlEventHandler {
     int height;
     Rotation rotation;
     std::deque<uint16_t> pendingKeys;
+    std::optional<std::string> droppedFile;
 
    private:
     SdlEventHandler();

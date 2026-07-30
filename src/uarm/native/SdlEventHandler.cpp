@@ -142,6 +142,11 @@ void SdlEventHandler::HandleEvents() {
             case SDL_WINDOWEVENT_EXPOSED:
                 redrawRequested = true;
                 break;
+
+            case SDL_DROPFILE:
+                droppedFile = event.drop.file;
+                SDL_free(event.drop.file);
+                break;
         }
     }
 
@@ -185,6 +190,12 @@ bool SdlEventHandler::RedrawRequested() const { return redrawRequested; }
 bool SdlEventHandler::QuitRequested() const { return quitRequested; }
 
 void SdlEventHandler::ClearRedrawRequested() { redrawRequested = false; }
+
+std::optional<std::string> SdlEventHandler::TakeDroppedFile() {
+    std::optional<std::string> result;
+    result.swap(droppedFile);
+    return result;
+}
 
 void SdlEventHandler::SetRotation(Rotation rotation) { this->rotation = rotation; }
 
