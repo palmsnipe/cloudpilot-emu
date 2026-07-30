@@ -45,6 +45,7 @@ struct PxaCif {
     bool sensorRead;
     uint32_t fifoBytes[3];
     uint32_t frameCooldown;
+    uint32_t bootstrapCountdown;
     bool frameComplete;
     bool captureStarted;
     uint8_t* rgbImage;
@@ -222,12 +223,23 @@ static uint32_t pxaCifFrameWord(const PxaCif* cif, uint32_t channel) {
 }
 
 static void pxaCifUpdateIrq(PxaCif* cif) {
-    if (!cif->captureStarted) {
-        socIcInt(cif->ic, PXA_I_CIF, false);
-        return;
-    }
-    const uint32_t interruptMask = cif->registers[kCicr0 / 4] & 0x3ff;
-    socIcInt(cif->ic, PXA_I_CIF, !!(cif->registers[kCisr / 4] & ~interruptMask));
+    const uint32_t control = cif->registers[kCicr0 / 4];
+    const uint32_t status = cif->registers[kCisr / 4];
+    bool interrupt = false;
+
+    // CICR0 mask bits and their CISR status bits occupy different positions.
+    interrupt |= (status & (1u << 15)) && !(control & (1u << 9));
+    interrupt |= (status & (7u << 12)) && !(control & (1u << 8));
+    interrupt |= (status & (7u << 9)) && !(control & (1u << 7));
+    interrupt |= (status & (1u << 8)) && !(control & (1u << 6));
+    interrupt |= (status & (1u << 7)) && !(control & (1u << 5));
+    interrupt |= (status & kCisrQuickDisable) && !(control & (1u << 4));
+    interrupt |= (status & kCisrDisableDone) && !(control & (1u << 3));
+    interrupt |= (status & kCisrStartOfFrame) && !(control & (1u << 2));
+    interrupt |= (status & kCisrEndOfFrame) && !(control & (1u << 1));
+    interrupt |= (status & 7u) && !(control & 1u);
+
+    socIcInt(cif->ic, PXA_I_CIF, interrupt);
 }
 
 static uint_fast8_t pxaCifSensorI2c(void* userData, enum ActionI2C action,
@@ -303,6 +315,7 @@ static bool pxaCifAccess(void* userData, uint32_t pa, uint_fast8_t size, bool wr
                     cif->registers[kCisr / 4] |= kCisrQuickDisable;
                     memset(cif->fifoBytes, 0, sizeof(cif->fifoBytes));
                     cif->frameCooldown = 0;
+                    cif->bootstrapCountdown = 0;
                     cif->frameComplete = false;
                     cif->captureStarted = false;
                 }
@@ -319,14 +332,23 @@ static bool pxaCifAccess(void* userData, uint32_t pa, uint_fast8_t size, bool wr
 
             case kCisr:
                 cif->registers[offset / 4] &= ~value;
-                if ((cif->registers[kCicr0 / 4] & kCicr0Enable) && !cif->captureStarted)
-                    cif->registers[offset / 4] |= kCisrEndOfFrame;
+                if ((cif->registers[kCicr0 / 4] & kCicr0Enable) && !cif->captureStarted &&
+                    cif->bootstrapCountdown == 0)
+                    cif->bootstrapCountdown = 2;
                 pxaCifUpdateDma(cif);
                 pxaCifUpdateIrq(cif);
                 break;
 
             case kCifr:
-                cif->registers[offset / 4] = value & 0x3f;
+                // RESETF is self-clearing and discards all pending FIFO data.
+                cif->registers[offset / 4] = value & 0x37;
+                if (value & (1u << 3)) {
+                    memset(cif->fifoBytes, 0, sizeof(cif->fifoBytes));
+                    cif->frameCooldown = 0;
+                    cif->bootstrapCountdown = 0;
+                    cif->frameComplete = false;
+                    pxaCifUpdateDma(cif);
+                }
                 break;
 
             case kCibr0:
@@ -355,6 +377,7 @@ static bool pxaCifAccess(void* userData, uint32_t pa, uint_fast8_t size, bool wr
                                 ? kPurpleUyvy
                                 : values[channel];
                 cif->captureStarted = true;
+                cif->bootstrapCountdown = 0;
                 if (hasData)
                     cif->fifoBytes[channel] =
                         channelBytes - cif->fifoBytes[channel] < 4
@@ -397,6 +420,7 @@ void pxaCifReset(struct PxaCif* cif) {
     cif->sensorRead = false;
     memset(cif->fifoBytes, 0, sizeof(cif->fifoBytes));
     cif->frameCooldown = 0;
+    cif->bootstrapCountdown = 0;
     cif->frameComplete = false;
     cif->captureStarted = false;
     cif->frameDataDirty = false;
@@ -405,6 +429,14 @@ void pxaCifReset(struct PxaCif* cif) {
 }
 
 void pxaCifPeriodic(struct PxaCif* cif) {
+    // Give an already-running DMA channel a chance to consume the first real
+    // frame before using EOF to bootstrap Palm's capture driver.
+    if (cif->bootstrapCountdown > 0 && --cif->bootstrapCountdown == 0 &&
+        (cif->registers[kCicr0 / 4] & kCicr0Enable) && !cif->captureStarted) {
+        cif->registers[kCisr / 4] |= kCisrEndOfFrame;
+        pxaCifUpdateIrq(cif);
+    }
+
     if (cif->frameComplete && cif->frameCooldown > 0 && --cif->frameCooldown == 0) {
         if (cif->frameDataDirty) {
             pxaCifClearFrame(cif);
