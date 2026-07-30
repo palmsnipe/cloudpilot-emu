@@ -101,6 +101,8 @@ struct WM9712L {
 
     struct AudioQueue *audioQueue;
     struct AudioQueue *micQueue;
+    uint32_t playbackPhase;
+    uint32_t playbackSample;
     uint32_t micInputPhase;
     uint32_t micOutputPhase;
     int16_t micSample;
@@ -533,8 +535,19 @@ struct WM9712L *wm9712LInit(struct SocAC97 *ac97, struct SocGpio *gpio, int8_t p
     return wm;
 }
 
-static void wm9712LprvNewAudioPlaybackSample(struct WM9712L *wm, uint32_t samp) {
-    if (wm->audioQueue) audioQueuePush(wm->audioQueue, samp);
+static void wm9712LprvUpdateAudioPlayback(struct WM9712L *wm) {
+    const uint32_t requestedRate =
+        wm->extdCtl & 1 ? (wm->dacRate ? wm->dacRate : PCM_PERIODIC_RATE) : PCM_PERIODIC_RATE;
+    const uint32_t sampleRate =
+        requestedRate < PCM_PERIODIC_RATE ? requestedRate : PCM_PERIODIC_RATE;
+
+    wm->playbackPhase += sampleRate;
+    if (wm->playbackPhase >= PCM_PERIODIC_RATE) {
+        wm->playbackPhase -= PCM_PERIODIC_RATE;
+        socAC97clientClientWantData(wm->ac97, Ac97PrimaryAudio, &wm->playbackSample);
+    }
+
+    if (wm->audioQueue) audioQueuePush(wm->audioQueue, wm->playbackSample);
 }
 
 static bool wm9712LprvHaveAudioOutSample(struct WM9712L *wm, uint32_t *sampP) {
@@ -685,8 +698,7 @@ static bool wm9712LprvHaveModemOutSample(struct WM9712L *wm, uint32_t *sampP) {
 void wm9712Lperiodic(struct WM9712L *wm) {
     uint32_t val;
 
-    if (socAC97clientClientWantData(wm->ac97, Ac97PrimaryAudio, &val))
-        wm9712LprvNewAudioPlaybackSample(wm, val);
+    wm9712LprvUpdateAudioPlayback(wm);
 
     if (wm9712LprvHaveAudioOutSample(wm, &val))
         socAC97clientClientHaveData(wm->ac97, Ac97PrimaryAudio, val);

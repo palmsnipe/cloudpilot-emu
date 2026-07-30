@@ -465,10 +465,15 @@ void socAC97clientSetFifoCallbacks(struct SocAC97 *ac97, enum Ac97Codec which,
 bool socAC97clientClientWantData(struct SocAC97 *ac97, enum Ac97Codec which, uint32_t *dataPtr) {
     struct Ac97CodecStruct *cd = socAC97prvCodecPtrGet(ac97, which);
 
-    (void)socAC97PrvFifoGet(ac97, &cd->txFifo, dataPtr);
+    // An invalid AC-link output slot does not send a new sample to the codec.
+    // Leave dataPtr untouched so the codec continues its last valid sample,
+    // while still reporting the FIFO underrun and updating DMA/IRQ state.
+    if (!cd->txFifo.numItems) {
+        (void)socAC97PrvFifoGet(ac97, &cd->txFifo, nullptr);
+        return false;
+    }
 
-    // they still get data, just last valid data. not fresh new data
-    return true;
+    return socAC97PrvFifoGet(ac97, &cd->txFifo, dataPtr);
 }
 
 void socAC97clientClientHaveData(struct SocAC97 *ac97, enum Ac97Codec which, uint32_t data) {
