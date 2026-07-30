@@ -47,6 +47,13 @@ struct PxaCif {
     uint32_t frameCooldown;
     bool frameComplete;
     bool captureStarted;
+    uint8_t* rgbImage;
+    uint32_t imageWidth;
+    uint32_t imageHeight;
+    uint8_t* frameData;
+    uint32_t frameWidth;
+    uint32_t frameHeight;
+    bool framePlanar;
     struct SocDma* dma;
     struct SocIc* ic;
 };
@@ -60,6 +67,154 @@ static uint32_t pxaCifChannelBytes(const PxaCif* cif, uint32_t channel) {
         return channel == 0 ? pixelsPerFrame * 2 : 0;
 
     return channel == 0 ? pixelsPerFrame : pixelsPerFrame / 2;
+}
+
+static void pxaCifClearFrame(PxaCif* cif) {
+    free(cif->frameData);
+    cif->frameData = nullptr;
+    cif->frameWidth = 0;
+    cif->frameHeight = 0;
+    cif->framePlanar = false;
+}
+
+static uint8_t pxaCifClamp(int value) {
+    if (value < 0) return 0;
+    if (value > 255) return 255;
+    return value;
+}
+
+struct PxaCifYuv {
+    uint8_t y;
+    uint8_t cb;
+    uint8_t cr;
+};
+
+static PxaCifYuv pxaCifRgbToYuv(uint32_t red, uint32_t green, uint32_t blue) {
+    return {
+        .y = pxaCifClamp(((66 * red + 129 * green + 25 * blue + 128) >> 8) + 16),
+        .cb = pxaCifClamp(((-38 * static_cast<int>(red) - 74 * static_cast<int>(green) +
+                            112 * static_cast<int>(blue) + 128) >>
+                           8) +
+                          128),
+        .cr = pxaCifClamp(((112 * static_cast<int>(red) - 94 * static_cast<int>(green) -
+                            18 * static_cast<int>(blue) + 128) >>
+                           8) +
+                          128),
+    };
+}
+
+struct PxaCifCrop {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+};
+
+static PxaCifCrop pxaCifCrop(const PxaCif* cif, uint32_t width, uint32_t height) {
+    PxaCifCrop crop{0, 0, cif->imageWidth, cif->imageHeight};
+
+    if (static_cast<uint64_t>(cif->imageWidth) * height >
+        static_cast<uint64_t>(cif->imageHeight) * width) {
+        crop.width = static_cast<uint64_t>(cif->imageHeight) * width / height;
+        crop.x = (cif->imageWidth - crop.width) / 2;
+    } else {
+        crop.height = static_cast<uint64_t>(cif->imageWidth) * height / width;
+        crop.y = (cif->imageHeight - crop.height) / 2;
+    }
+
+    return crop;
+}
+
+static const uint8_t* pxaCifSampleRgb(const PxaCif* cif, const PxaCifCrop& crop, uint32_t x,
+                                      uint32_t y, uint32_t width, uint32_t height) {
+    const uint32_t sourceX =
+        crop.x + static_cast<uint64_t>(2 * x + 1) * crop.width / (2 * width);
+    const uint32_t sourceY =
+        crop.y + static_cast<uint64_t>(2 * y + 1) * crop.height / (2 * height);
+
+    return cif->rgbImage + (static_cast<size_t>(sourceY) * cif->imageWidth + sourceX) * 3;
+}
+
+static bool pxaCifPrepareFrame(PxaCif* cif) {
+    if (!cif->rgbImage) return false;
+
+    const uint32_t width = ((cif->registers[0x04 / 4] >> 15) & 0x7ff) + 1;
+    const uint32_t height = (cif->registers[0x0c / 4] & 0x7ff) + 1;
+    const bool planar = cif->registers[0x04 / 4] & kCicr1PlanarYcbcr;
+    if (cif->frameData && cif->frameWidth == width && cif->frameHeight == height &&
+        cif->framePlanar == planar)
+        return true;
+
+    pxaCifClearFrame(cif);
+
+    const size_t pixels = static_cast<size_t>(width) * height;
+    const size_t frameBytes = pixels * 2;
+    cif->frameData = static_cast<uint8_t*>(calloc(frameBytes + 4, 1));
+    if (!cif->frameData) return false;
+
+    cif->frameWidth = width;
+    cif->frameHeight = height;
+    cif->framePlanar = planar;
+
+    const PxaCifCrop crop = pxaCifCrop(cif, width, height);
+    if (planar) {
+        for (uint32_t y = 0; y < height; y++) {
+            for (uint32_t x = 0; x < width; x++) {
+                const uint8_t* rgb = pxaCifSampleRgb(cif, crop, x, y, width, height);
+                cif->frameData[static_cast<size_t>(y) * width + x] =
+                    pxaCifRgbToYuv(rgb[0], rgb[1], rgb[2]).y;
+            }
+        }
+
+        const size_t chromaOffset = pixels;
+        for (size_t pair = 0; pair < pixels / 2; pair++) {
+            const size_t pixel = pair * 2;
+            const uint32_t y = pixel / width;
+            const uint32_t x = pixel % width;
+            const uint8_t* rgb0 = pxaCifSampleRgb(cif, crop, x, y, width, height);
+            const uint8_t* rgb1 =
+                pxaCifSampleRgb(cif, crop, x + 1, y, width, height);
+            const PxaCifYuv yuv =
+                pxaCifRgbToYuv((rgb0[0] + rgb1[0]) / 2, (rgb0[1] + rgb1[1]) / 2,
+                               (rgb0[2] + rgb1[2]) / 2);
+            cif->frameData[chromaOffset + pair] = yuv.cb;
+            cif->frameData[chromaOffset + pixels / 2 + pair] = yuv.cr;
+        }
+    } else {
+        for (size_t pair = 0; pair < pixels / 2; pair++) {
+            const size_t pixel = pair * 2;
+            const uint32_t y = pixel / width;
+            const uint32_t x = pixel % width;
+            const uint8_t* rgb0 = pxaCifSampleRgb(cif, crop, x, y, width, height);
+            const uint8_t* rgb1 =
+                pxaCifSampleRgb(cif, crop, x + 1, y, width, height);
+            const PxaCifYuv yuv0 = pxaCifRgbToYuv(rgb0[0], rgb0[1], rgb0[2]);
+            const PxaCifYuv yuv1 = pxaCifRgbToYuv(rgb1[0], rgb1[1], rgb1[2]);
+            const size_t offset = pair * 4;
+            cif->frameData[offset] = (yuv0.cb + yuv1.cb) / 2;
+            cif->frameData[offset + 1] = yuv0.y;
+            cif->frameData[offset + 2] = (yuv0.cr + yuv1.cr) / 2;
+            cif->frameData[offset + 3] = yuv1.y;
+        }
+    }
+
+    return true;
+}
+
+static uint32_t pxaCifFrameWord(const PxaCif* cif, uint32_t channel) {
+    const size_t pixels = static_cast<size_t>(cif->frameWidth) * cif->frameHeight;
+    size_t offset = cif->fifoBytes[channel];
+    if (cif->framePlanar) {
+        if (channel == 1)
+            offset += pixels;
+        else if (channel == 2)
+            offset += pixels + pixels / 2;
+    }
+
+    return static_cast<uint32_t>(cif->frameData[offset]) |
+           (static_cast<uint32_t>(cif->frameData[offset + 1]) << 8) |
+           (static_cast<uint32_t>(cif->frameData[offset + 2]) << 16) |
+           (static_cast<uint32_t>(cif->frameData[offset + 3]) << 24);
 }
 
 static void pxaCifUpdateIrq(PxaCif* cif) {
@@ -186,10 +341,13 @@ static bool pxaCifAccess(void* userData, uint32_t pa, uint_fast8_t size, bool wr
             case kCibr2: {
                 const uint32_t channel = (offset - kCibr0) / 8;
                 static constexpr uint32_t values[] = {kPurpleY, kPurpleCb, kPurpleCr};
-                value = channel == 0 &&
-                                !(cif->registers[0x04 / 4] & kCicr1PlanarYcbcr)
-                            ? kPurpleUyvy
-                            : values[channel];
+                if (pxaCifPrepareFrame(cif))
+                    value = pxaCifFrameWord(cif, channel);
+                else
+                    value = channel == 0 &&
+                                    !(cif->registers[0x04 / 4] & kCicr1PlanarYcbcr)
+                                ? kPurpleUyvy
+                                : values[channel];
                 cif->captureStarted = true;
                 cif->fifoBytes[channel] += 4;
 
@@ -216,6 +374,7 @@ static bool pxaCifAccess(void* userData, uint32_t pa, uint_fast8_t size, bool wr
 }
 
 void pxaCifReset(struct PxaCif* cif) {
+    pxaCifClearFrame(cif);
     memset(cif->registers, 0, sizeof(cif->registers));
     cif->registers[kCicr0 / 4] = 0x3ff;
     memset(cif->sensorRegisters, 0, sizeof(cif->sensorRegisters));
@@ -241,6 +400,29 @@ void pxaCifPeriodic(struct PxaCif* cif) {
         pxaCifUpdateIrq(cif);
     }
     pxaCifUpdateDma(cif);
+}
+
+bool pxaCifSetRgbImage(struct PxaCif* cif, const uint8_t* pixels, uint32_t width,
+                       uint32_t height, uint32_t pitch) {
+    if (!cif || !pixels || width == 0 || height == 0 || width > UINT32_MAX / 3 ||
+        pitch < width * 3 || height > SIZE_MAX / (static_cast<size_t>(width) * 3))
+        return false;
+
+    const size_t imageBytes = static_cast<size_t>(width) * height * 3;
+    auto* image = static_cast<uint8_t*>(malloc(imageBytes));
+    if (!image) return false;
+
+    for (uint32_t y = 0; y < height; y++)
+        memcpy(image + static_cast<size_t>(y) * width * 3,
+               pixels + static_cast<size_t>(y) * pitch, width * 3);
+
+    free(cif->rgbImage);
+    cif->rgbImage = image;
+    cif->imageWidth = width;
+    cif->imageHeight = height;
+    pxaCifClearFrame(cif);
+
+    return true;
 }
 
 struct PxaCif* pxaCifInit(struct ArmMem* physMem, struct SocDma* dma, struct SocIc* ic,

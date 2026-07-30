@@ -50,6 +50,7 @@ struct Options {
     bool netNative;
     bool traceNetlib;
     string device;
+    optional<string> cameraImage;
 };
 
 namespace {
@@ -118,6 +119,39 @@ namespace {
                          int scale, Rotation rotation) {
         SDL_SetWindowSize(window, scale * windowWidth(displayConfiguration, rotation),
                           scale * windowHeight(displayConfiguration, rotation));
+    }
+
+    bool configureCameraImage(SoC* soc, const string& path) {
+        SDL_Surface* loaded = IMG_Load(path.c_str());
+        if (!loaded) {
+            cerr << "failed to load camera image: " << IMG_GetError() << endl;
+            return false;
+        }
+
+        SDL_Surface* rgb = SDL_ConvertSurfaceFormat(loaded, SDL_PIXELFORMAT_RGB24, 0);
+        SDL_FreeSurface(loaded);
+        if (!rgb) {
+            cerr << "failed to convert camera image: " << SDL_GetError() << endl;
+            return false;
+        }
+
+        if (SDL_MUSTLOCK(rgb) && SDL_LockSurface(rgb) != 0) {
+            cerr << "failed to access camera image: " << SDL_GetError() << endl;
+            SDL_FreeSurface(rgb);
+            return false;
+        }
+
+        const bool configured =
+            socSetCameraImage(soc, static_cast<const uint8_t*>(rgb->pixels), rgb->w, rgb->h,
+                              rgb->pitch);
+        if (SDL_MUSTLOCK(rgb)) SDL_UnlockSurface(rgb);
+        if (configured)
+            cerr << "camera image loaded: " << rgb->w << "x" << rgb->h << endl;
+        else
+            cerr << "camera image is only supported by camera-equipped devices" << endl;
+
+        SDL_FreeSurface(rgb);
+        return configured;
     }
 
     void copy(Buffer& buffer, size_t size, const void* data) {
@@ -321,6 +355,11 @@ namespace {
             cerr << "failed to init SDL" << endl;
             return false;
         }
+        if (options.cameraImage && deviceType != deviceTypeZire72) {
+            cerr << "camera images are only supported on the Zire 72" << endl;
+            return false;
+        }
+        if (options.cameraImage && !configureCameraImage(soc, *options.cameraImage)) return false;
 
         auto sdlRenderer = make_unique<SdlRenderer>(window, soc, scale, rotation);
         SdlEventHandler sdlEventHandler(soc, scale, displayConfiguration, rotation);
@@ -463,6 +502,10 @@ int main(int argc, const char** argv) {
 
     program.add_argument("--script").help("execute script on startup").metavar("<script file>");
 
+    program.add_argument("--camera-image")
+        .help("use a PNG or JPEG as the Zire 72 camera image")
+        .metavar("<image file>");
+
     try {
         program.parse_args(argc, argv);
     } catch (const invalid_argument& e) {
@@ -488,7 +531,8 @@ int main(int argc, const char** argv) {
                        .smallWindow = program.get<bool>("--small-window"),
                        .netNative = program.get<bool>("--net-native"),
                        .traceNetlib = program.get<bool>("--trace-netlib"),
-                       .device = program.get<string>("--device")};
+                       .device = program.get<string>("--device"),
+                       .cameraImage = program.present("--camera-image")};
 
     if (options.device != "auto" && options.device != "e2" && options.device != "zire72" &&
         options.device != "tx") {

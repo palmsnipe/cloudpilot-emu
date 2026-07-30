@@ -60,6 +60,9 @@ void socWakeup(struct SoC *soc, uint8_t wakeupSource);
 void socSetFramebufferDirty(struct SoC *soc);
 bool socSetFramebuffer(struct SoC *soc, uint32_t start, uint32_t size);
 
+bool socSetCameraImage(struct SoC *soc, const uint8_t *pixels, uint32_t width, uint32_t height,
+                       uint32_t pitch);
+
 void socSetAudioQueue(struct SoC *soc, struct AudioQueue *audioQueue);
 void socSetPcmSuspended(struct SoC *soc, bool pcmSuspended);
 

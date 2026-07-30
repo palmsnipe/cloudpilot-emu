@@ -181,6 +181,12 @@ Similar to `cloudpilot-emu`, `cp-uarm` provides a CLI and a set of
 command line options, and help is accessible with `--help` on the commandline
 and `help` in the CLI.
 
+The native Zire 72 emulator can use a PNG or JPEG as its camera input:
+
+```
+cp-uarm --camera-image photo.jpg zire72.session
+```
+
 # Reporting issues
 
 Please report issues on the [Github tracker](https://github.com/cloudpilot-emu/cloudpilot-emu/issues).
