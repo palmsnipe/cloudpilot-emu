@@ -1519,7 +1519,7 @@ static void pxa270wmmxPrvSetCoreReg(struct ArmCpu *cpu, uint_fast8_t reg, uint32
 
 static bool pxa270wmmxPrvRegXferTmcrTmrc(struct Pxa270wmmx *wmmx, struct ArmCpu *cpu, bool read,
                                          uint_fast8_t op1, uint_fast8_t Rx, uint_fast8_t CRn) {
-    uint32_t val = 0;
+    uint32_t val = read ? 0 : cpuGetRegExternal(cpu, Rx);
 
     switch (CRn) {
         case 0b0000:  // wCID
