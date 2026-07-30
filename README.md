@@ -190,6 +190,15 @@ cp-uarm --camera-image photo.jpg zire72.session
 Drop another PNG or JPEG onto the emulator window to replace the camera image
 while it is running.
 
+On macOS, the Zire 72 can instead receive live video from the host camera:
+
+```bash
+cp-uarm --camera-live zire72.session
+```
+
+macOS asks for camera permission the first time. Dropping an image onto the
+emulator replaces the live feed.
+
 # Reporting issues
 
 Please report issues on the [Github tracker](https://github.com/cloudpilot-emu/cloudpilot-emu/issues).

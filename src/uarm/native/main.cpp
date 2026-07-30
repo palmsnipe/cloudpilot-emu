@@ -15,6 +15,7 @@
 #include "Cli.h"
 #include "Commands.h"
 #include "FileUtil.h"
+#include "HostCamera.h"
 #include "Logging.h"
 #include "MainLoop.h"
 #include "Rotation.h"
@@ -51,6 +52,7 @@ struct Options {
     bool traceNetlib;
     string device;
     optional<string> cameraImage;
+    bool cameraLive;
 };
 
 namespace {
@@ -356,11 +358,26 @@ namespace {
             cerr << "failed to init SDL" << endl;
             return false;
         }
-        if (options.cameraImage && deviceType != deviceTypeZire72) {
-            cerr << "camera images are only supported on the Zire 72" << endl;
+        if ((options.cameraImage || options.cameraLive) && deviceType != deviceTypeZire72) {
+            cerr << "camera input is only supported on the Zire 72" << endl;
+            return false;
+        }
+        if (options.cameraImage && options.cameraLive) {
+            cerr << "--camera-image and --camera-live cannot be used together" << endl;
             return false;
         }
         if (options.cameraImage && !configureCameraImage(soc, *options.cameraImage)) return false;
+
+        unique_ptr<HostCamera> hostCamera;
+        if (options.cameraLive) {
+            string error;
+            hostCamera = make_unique<HostCamera>();
+            if (!hostCamera->Start(error)) {
+                cerr << "failed to start live camera: " << error << endl;
+                return false;
+            }
+            cerr << "live camera input enabled" << endl;
+        }
 
         auto sdlRenderer = make_unique<SdlRenderer>(window, soc, scale, rotation);
         SdlEventHandler sdlEventHandler(soc, scale, displayConfiguration, rotation);
@@ -378,6 +395,7 @@ namespace {
             .rotation = rotation};
 
         uint64_t lastSpeedDump = timestampUsec();
+        HostCameraFrame hostCameraFrame;
 
         while (true) {
             uint64_t now = timestampUsec();
@@ -404,9 +422,13 @@ namespace {
             if (const auto droppedFile = sdlEventHandler.TakeDroppedFile()) {
                 if (deviceType != deviceTypeZire72)
                     cerr << "camera images are only supported on the Zire 72" << endl;
-                else
-                    configureCameraImage(soc, *droppedFile);
+                else if (configureCameraImage(soc, *droppedFile))
+                    hostCamera.reset();
             }
+
+            if (hostCamera && hostCamera->TakeFrame(hostCameraFrame))
+                socSetCameraImage(soc, hostCameraFrame.pixels.data(), hostCameraFrame.width,
+                                  hostCameraFrame.height, hostCameraFrame.pitch);
 
             if (now - lastSpeedDump > 1000000) {
                 const uint64_t currentIps = mainLoop.GetCurrentIps();
@@ -513,6 +535,11 @@ int main(int argc, const char** argv) {
         .help("use a PNG or JPEG as the Zire 72 camera image")
         .metavar("<image file>");
 
+    program.add_argument("--camera-live")
+        .help("use the host camera as the Zire 72 camera input")
+        .default_value(false)
+        .implicit_value(true);
+
     try {
         program.parse_args(argc, argv);
     } catch (const invalid_argument& e) {
@@ -539,7 +566,8 @@ int main(int argc, const char** argv) {
                        .netNative = program.get<bool>("--net-native"),
                        .traceNetlib = program.get<bool>("--trace-netlib"),
                        .device = program.get<string>("--device"),
-                       .cameraImage = program.present("--camera-image")};
+                       .cameraImage = program.present("--camera-image"),
+                       .cameraLive = program.get<bool>("--camera-live")};
 
     if (options.device != "auto" && options.device != "e2" && options.device != "zire72" &&
         options.device != "tx") {

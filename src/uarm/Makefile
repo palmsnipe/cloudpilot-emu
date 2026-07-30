@@ -113,6 +113,7 @@ SOURCE_CXX_NATIVE =						\
 	native/SdlRenderer.cpp				\
 	native/SdlEventHandler.cpp			\
 	native/SdlAudioDriver.cpp			\
+	native/HostCamera.cpp				\
 	native/Commands.cpp					\
 	native/main.cpp
 
@@ -148,6 +149,17 @@ GARBAGE_EXTRA = 						\
 	$(OPTIMIZED_BINARY_WASM)
 
 include ../Makefile.common
+
+ifeq ($(shell uname -s),Darwin)
+LDFLAGS_NATIVE_EXTRA += -framework AVFoundation -framework CoreMedia -framework CoreVideo \
+	-framework Foundation -Wl,-sectcreate,__TEXT,__info_plist,native/Info.plist
+
+$(BUILDDIR_NATIVE)/native/HostCamera.o: native/HostCamera.cpp
+	$(MKDIR_NATIVE) && $(CXX_NATIVE) -MT $@ -MMD -MP \
+		-MF $(DEPDIR_NATIVE)/native/HostCamera.d $(STD_CXX) $(CXXFLAGS_COMMON) \
+		$(CXXFLAGS_NATIVE) $(CXXFLAGS_NATIVE_EXTRA) $(INCLUDE) $(INCLUDE_EXTRA) \
+		-fobjc-arc -x objective-c++ -c -o $@ $<
+endif
 
 bin: $(BINARY_NATIVE)
 

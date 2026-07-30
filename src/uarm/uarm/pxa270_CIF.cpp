@@ -409,14 +409,13 @@ bool pxaCifSetRgbImage(struct PxaCif* cif, const uint8_t* pixels, uint32_t width
         return false;
 
     const size_t imageBytes = static_cast<size_t>(width) * height * 3;
-    auto* image = static_cast<uint8_t*>(malloc(imageBytes));
+    auto* image = static_cast<uint8_t*>(realloc(cif->rgbImage, imageBytes));
     if (!image) return false;
 
     for (uint32_t y = 0; y < height; y++)
         memcpy(image + static_cast<size_t>(y) * width * 3,
                pixels + static_cast<size_t>(y) * pitch, width * 3);
 
-    free(cif->rgbImage);
     cif->rgbImage = image;
     cif->imageWidth = width;
     cif->imageHeight = height;

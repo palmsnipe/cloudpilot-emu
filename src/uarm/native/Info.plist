@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.cloudpilot-emu.cp-uarm</string>
+    <key>CFBundleName</key>
+    <string>cp-uarm</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Use the host camera as input for the emulated Palm camera.</string>
+</dict>
+</plist>
