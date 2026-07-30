@@ -1790,15 +1790,17 @@ static bool pxa270wmmxPrvRegXfer(struct Pxa270wmmx *wmmx, bool cp1, struct ArmCp
 
     switch (op1) {
         case 0b000:  // TMCR / TMRC
-            if (op2 || !cp1 || CRm || (CRn & 4)) return false;
-            return pxa270wmmxPrvRegXferTmcrTmrc(wmmx, cpu, read, op1, Rx, CRn);
+            if (!op2 && cp1 && !CRm && !(CRn & 4))
+                return pxa270wmmxPrvRegXferTmcrTmrc(wmmx, cpu, read, op1, Rx, CRn);
+            break;
 
         case 0b001:  // TMIA...
-            if (read) return false;
-            return pxa270wmmxPrvRegXferTmia(wmmx, cpu, CRn, op2 + (cp1 ? 8 : 0), Rx, CRm);
+            if (!read)
+                return pxa270wmmxPrvRegXferTmia(wmmx, cpu, CRn, op2 + (cp1 ? 8 : 0), Rx, CRm);
+            break;
 
         default:
-            return false;
+            break;
     }
     if (read) switch (op2) {  // dispatch MRC
 
@@ -1829,11 +1831,11 @@ static bool pxa270wmmxPrvRegXfer(struct Pxa270wmmx *wmmx, bool cp1, struct ArmCp
 
             case 0b010:
                 if (CRm) return false;
-                return pxa270wmmxPrvRegXferTbcst(wmmx, cpu, op1, CRn, Rx);
+                return pxa270wmmxPrvRegXferTbcst(wmmx, cpu, op2, CRn, Rx);
 
             case 0b011:
                 if (CRm & 8) return false;
-                return pxa270wmmxPrvRegXferTinsr(wmmx, cpu, op1, CRn, Rx, CRm);
+                return pxa270wmmxPrvRegXferTinsr(wmmx, cpu, op2, CRn, Rx, CRm);
 
             default:
                 return false;
