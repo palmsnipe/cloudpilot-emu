@@ -55,7 +55,7 @@ static void pxa270wmmxPrvAlign(struct Pxa270wmmx *wmmx, uint_fast8_t CRd, uint_f
     uint_fast8_t i;
 
     for (i = 0; i < 8 - by; i++) ret.v8[ACCESS_REG_8(i)] = wmmx->wR[CRn].v8[ACCESS_REG_8(i + by)];
-    for (; i < 8; i++) ret.v8[ACCESS_REG_8(i)] = wmmx->wR[CRn].v8[ACCESS_REG_8(i - 8 + by)];
+    for (; i < 8; i++) ret.v8[ACCESS_REG_8(i)] = wmmx->wR[CRm].v8[ACCESS_REG_8(i - 8 + by)];
     wmmx->wR[CRd].v64 = ret.v64;
     pxa270wmmxPrvDataRegsChanged(wmmx);
 }
@@ -753,7 +753,7 @@ static bool pxa270wmmxPrvDataProcessingUnpack(struct Pxa270wmmx *wmmx, bool hi, 
 static bool pxa270wmmxPrvDataProcessingMultiply(struct Pxa270wmmx *wmmx, uint_fast8_t op1,
                                                 uint_fast8_t CRd, uint_fast8_t CRn,
                                                 uint_fast8_t CRm) {
-    uint64_t sum = wmmx->wR[CRd].v64;
+    uint64_t sum;
     uint_fast8_t i;
 
     switch (op1) {
@@ -785,26 +785,32 @@ static bool pxa270wmmxPrvDataProcessingMultiply(struct Pxa270wmmx *wmmx, uint_fa
             break;
 
         case 0b0101:  // WMACUZ
-            sum = 0;
-            // fallthrough
         case 0b0100:  // WMACU
+            sum = 0;
             for (i = 0; i < 4; i++) {
                 sum += (uint_fast32_t)wmmx->wR[CRn].v16[ACCESS_REG_16(i)] *
                        (uint_fast32_t)wmmx->wR[CRm].v16[ACCESS_REG_16(i)];
             }
-            wmmx->wR[CRd].v64 = sum;
+            sum = (uint32_t)sum;
+            if (op1 & 1)
+                wmmx->wR[CRd].v64 = sum;
+            else
+                wmmx->wR[CRd].v64 += sum;
             pxa270wmmxPrvDataRegsChanged(wmmx);
             break;
 
         case 0b0111:  // WMACSZ
-            sum = 0;
-            // fallthrough
         case 0b0110:  // WMACS
+            sum = 0;
             for (i = 0; i < 4; i++) {
                 sum += (int64_t)((int_fast32_t)wmmx->wR[CRn].s16[ACCESS_REG_16(i)] *
                                  (int_fast32_t)wmmx->wR[CRm].s16[ACCESS_REG_16(i)]);
             }
-            wmmx->wR[CRd].v64 = sum;
+            sum = (uint64_t)(int64_t)(int32_t)sum;
+            if (op1 & 1)
+                wmmx->wR[CRd].v64 = sum;
+            else
+                wmmx->wR[CRd].v64 += sum;
             pxa270wmmxPrvDataRegsChanged(wmmx);
             break;
 
@@ -840,7 +846,8 @@ static bool pxa270wmmxPrvDataProcessingDifference(struct Pxa270wmmx *wmmx, uint_
                                                   uint_fast8_t CRd, uint_fast8_t CRn,
                                                   uint_fast8_t CRm) {
     uint_fast32_t sum = wmmx->wR[CRd].v32[ACCESS_REG_32(0)];
-    uint_fast8_t i, t;
+    uint_fast8_t i;
+    int_fast32_t difference;
 
     switch (op1) {
         case 0b0001:  // WSADBZ
@@ -848,9 +855,9 @@ static bool pxa270wmmxPrvDataProcessingDifference(struct Pxa270wmmx *wmmx, uint_
             // fallthrough
         case 0b0000:  // WSADB
             for (i = 0; i < 8; i++) {
-                t = wmmx->wR[CRn].v8[ACCESS_REG_8(i)] - wmmx->wR[CRm].v8[ACCESS_REG_8(i)];
-                if (t & 0x80) t = -t;
-                sum += (uint8_t)t;
+                difference = (int_fast32_t)wmmx->wR[CRn].v8[ACCESS_REG_8(i)] -
+                             (int_fast32_t)wmmx->wR[CRm].v8[ACCESS_REG_8(i)];
+                sum += difference < 0 ? -difference : difference;
             }
             wmmx->wR[CRd].v32[ACCESS_REG_32(1)] = 0;
             wmmx->wR[CRd].v32[ACCESS_REG_32(0)] = sum;
@@ -862,9 +869,9 @@ static bool pxa270wmmxPrvDataProcessingDifference(struct Pxa270wmmx *wmmx, uint_
             // fallthrough
         case 0b0100:  // WSADH
             for (i = 0; i < 4; i++) {
-                t = wmmx->wR[CRn].v16[ACCESS_REG_16(i)] - wmmx->wR[CRm].v16[ACCESS_REG_16(i)];
-                if (t & 0x8000) t = -t;
-                sum += (uint16_t)t;
+                difference = (int_fast32_t)wmmx->wR[CRn].v16[ACCESS_REG_16(i)] -
+                             (int_fast32_t)wmmx->wR[CRm].v16[ACCESS_REG_16(i)];
+                sum += difference < 0 ? -difference : difference;
             }
             wmmx->wR[CRd].v32[ACCESS_REG_32(1)] = 0;
             wmmx->wR[CRd].v32[ACCESS_REG_32(0)] = sum;

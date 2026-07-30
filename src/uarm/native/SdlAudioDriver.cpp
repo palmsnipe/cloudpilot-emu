@@ -47,7 +47,7 @@ void SdlAudioDriver::Start() {
     SDL_PauseAudioDevice(audioDevice, 0);
 
     bufferThresholdStart = audioSpecActual.samples;
-    bufferThresholdStop = 44100 / MAIN_LOOP_FPS * 4;
+    bufferThresholdStop = 44100 / MAIN_LOOP_FPS * 6;
     backpressureThresholdStart = 44100 / MAIN_LOOP_FPS * 8;
     backpressureThresholdStop = 44100 / MAIN_LOOP_FPS * 7;
 
