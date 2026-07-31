@@ -103,6 +103,7 @@ struct WM9712L {
     struct AudioQueue *micQueue;
     uint32_t playbackPhase;
     uint32_t playbackSample;
+    uint16_t playbackGain;
     uint32_t micInputPhase;
     uint32_t micOutputPhase;
     int16_t micSample;
@@ -536,6 +537,9 @@ struct WM9712L *wm9712LInit(struct SocAC97 *ac97, struct SocGpio *gpio, int8_t p
 }
 
 static void wm9712LprvUpdateAudioPlayback(struct WM9712L *wm) {
+    constexpr uint16_t kFullPlaybackGain = 256;
+    constexpr uint16_t kPlaybackGainStep = 4;
+
     const uint32_t requestedRate =
         wm->extdCtl & 1 ? (wm->dacRate ? wm->dacRate : PCM_PERIODIC_RATE) : PCM_PERIODIC_RATE;
     const uint32_t sampleRate =
@@ -547,7 +551,25 @@ static void wm9712LprvUpdateAudioPlayback(struct WM9712L *wm) {
         socAC97clientClientWantData(wm->ac97, Ac97PrimaryAudio, &wm->playbackSample);
     }
 
-    if (wm->audioQueue) audioQueuePush(wm->audioQueue, wm->playbackSample);
+    const bool muted = (wm->dacVol & 0x8000) || (wm->volOut2 & 0x8000);
+    if (muted) {
+        wm->playbackGain =
+            wm->playbackGain > kPlaybackGainStep ? wm->playbackGain - kPlaybackGainStep : 0;
+    } else {
+        wm->playbackGain =
+            wm->playbackGain + kPlaybackGainStep < kFullPlaybackGain
+                ? wm->playbackGain + kPlaybackGainStep
+                : kFullPlaybackGain;
+    }
+
+    const int32_t left = static_cast<int16_t>(wm->playbackSample) * wm->playbackGain /
+                         kFullPlaybackGain;
+    const int32_t right = static_cast<int16_t>(wm->playbackSample >> 16) * wm->playbackGain /
+                          kFullPlaybackGain;
+    const uint32_t outputSample = static_cast<uint16_t>(left) |
+                                  (static_cast<uint32_t>(static_cast<uint16_t>(right)) << 16);
+
+    if (wm->audioQueue) audioQueuePush(wm->audioQueue, outputSample);
 }
 
 static bool wm9712LprvHaveAudioOutSample(struct WM9712L *wm, uint32_t *sampP) {
