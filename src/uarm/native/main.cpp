@@ -59,9 +59,7 @@ struct Options {
 };
 
 namespace {
-    // Video encoding can briefly monopolize the emulation thread. Keep enough
-    // PCM queued for those bursts so camera shutter sounds are not cut apart.
-    constexpr size_t AUDIO_QUEUE_SIZE = 44100 / MAIN_LOOP_FPS * 30;
+    constexpr size_t AUDIO_QUEUE_SIZE = 44100 / MAIN_LOOP_FPS * 10;
     constexpr size_t NAND_SIZE = 34603008;
 
     Rotation systemOrientationToWindowRotation(uint16_t orientation) {
