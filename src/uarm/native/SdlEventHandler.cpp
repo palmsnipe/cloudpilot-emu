@@ -61,8 +61,8 @@ namespace {
     }
 }  // namespace
 
-SdlEventHandler::SdlEventHandler(struct SoC* soc, int scale,
-                                 DeviceDisplayConfiguration& deviceDisplayConfiguration,
+SdlEventHandler::SdlEventHandler(SoC* soc, int scale,
+                                 DisplayConfiguration& deviceDisplayConfiguration,
                                  Rotation rotation)
     : soc(soc), scale(scale), rotation(rotation) {
     width = deviceDisplayConfiguration.width;
@@ -81,23 +81,23 @@ void SdlEventHandler::HandleEvents() {
             case SDL_MOUSEBUTTONDOWN:
                 if (event.button.button != SDL_BUTTON_LEFT) break;
                 penDown = true;
-                socPenDown(soc, RotateX(event.button.x, event.button.y) / scale,
-                           RotateY(event.button.x, event.button.y) / scale);
+                soc->PenDown(RotateX(event.button.x, event.button.y) / scale,
+                             RotateY(event.button.x, event.button.y) / scale);
 
                 break;
 
             case SDL_MOUSEBUTTONUP:
                 if (event.button.button != SDL_BUTTON_LEFT) break;
                 penDown = false;
-                socPenUp(soc);
+                soc->PenUp();
 
                 break;
 
             case SDL_MOUSEMOTION:
                 if (!penDown) break;
 
-                socPenDown(soc, RotateX(event.motion.x, event.motion.y) / scale,
-                           RotateY(event.motion.x, event.motion.y) / scale);
+                soc->PenDown(RotateX(event.motion.x, event.motion.y) / scale,
+                             RotateY(event.motion.x, event.motion.y) / scale);
 
                 break;
 
@@ -114,8 +114,8 @@ void SdlEventHandler::HandleEvents() {
                     QueueKey(0x09);
                     break;
                 }
-                if (socGetDeviceType(soc) == deviceTypeZire72 ||
-                    socGetDeviceType(soc) == deviceTypeTX) {
+                if (soc->GetDeviceType() == deviceTypeZire72 ||
+                    soc->GetDeviceType() == deviceTypeTX) {
                     const uint16_t navigationKey =
                         mapKeyboardNavigationKey(event.key.keysym.sym);
                     if (navigationKey) {
@@ -125,17 +125,17 @@ void SdlEventHandler::HandleEvents() {
                 }
 
                 enum KeyId key = mapKey(event.key.keysym.sym);
-                if (key) socKeyDown(soc, key);
+                if (key) soc->KeyDown(key);
                 break;
             }
 
             case SDL_KEYUP: {
-                if ((socGetDeviceType(soc) == deviceTypeZire72 ||
-                     socGetDeviceType(soc) == deviceTypeTX) &&
+                if ((soc->GetDeviceType() == deviceTypeZire72 ||
+                     soc->GetDeviceType() == deviceTypeTX) &&
                     mapKeyboardNavigationKey(event.key.keysym.sym))
                     break;
                 enum KeyId key = mapKey(event.key.keysym.sym);
-                if (key) socKeyUp(soc, key);
+                if (key) soc->KeyUp(key);
                 break;
             }
 
@@ -179,9 +179,9 @@ void SdlEventHandler::HandleTextInput(const char* text) {
 void SdlEventHandler::QueueKey(uint16_t key) { pendingKeys.push_back(key); }
 
 void SdlEventHandler::ProcessPendingKey() {
-    if (pendingKeys.empty() || socPenInputPending(soc)) return;
+    if (pendingKeys.empty() || soc->PenInputPending()) return;
 
-    SyscallDispatch* sd = socGetSyscallDispatch(soc);
+    SyscallDispatch* sd = soc->GetSyscallDispatch();
     if (syscallDispatchEnqueueKey(sd, pendingKeys.front())) pendingKeys.pop_front();
 }
 

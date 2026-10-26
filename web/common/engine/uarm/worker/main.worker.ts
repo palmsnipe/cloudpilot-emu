@@ -48,8 +48,8 @@ rpcClient
             dispatchMessage({ type: ClientMessageType.systemStateChanged, ...systemState }),
         );
     })
-    .register('openSession', ({ rom, memory, nand, state, card }) =>
-        unwrapEmulator().openSession(rom, nand, memory, state, card),
+    .register('openSession', ({ rom, screenSize, ramSize, memory, nand, state, card }) =>
+        unwrapEmulator().openSession(rom, screenSize, ramSize, nand, memory, state, card),
     )
     .register('start', () => unwrapEmulator().start())
     .register('stop', () => unwrapEmulator().stop())
@@ -99,7 +99,11 @@ rpcClient
     .register('getFullState', (args, addTransferables) => {
         const state = unwrapEmulator().getFullState();
 
-        addTransferables([state.rom.buffer, state.memory.buffer, state.nand.buffer, state.savestate.buffer]);
+        addTransferables(
+            [state.rom.buffer, state.memory.buffer, state.nand?.buffer, state.savestate.buffer].filter(
+                (x) => x !== undefined,
+            ),
+        );
         return state;
     })
     .register('reset', (resetType) => unwrapEmulator().reset(resetType))

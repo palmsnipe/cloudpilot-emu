@@ -6,6 +6,7 @@ enum DeviceType5 {
     deviceTypeFrankenE2 = 1,
     deviceTypeZire72 = 2,
     deviceTypeTX = 3,
+    deviceTypePV = 4,
     deviceTypeInvalid = -1
 };
 

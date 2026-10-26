@@ -1,8 +1,9 @@
 #include "rom_info5.h"
 
-#include <iomanip>
 #include <iostream>
 #include <string>
+
+#include "device_type5.h"
 
 #pragma GCC diagnostic ignored "-Wmultichar"
 
@@ -12,6 +13,7 @@ namespace {
     constexpr uint32_t HAL_ID_DMITRY_TUNGSTEN_E3 = 'DmGR';
     constexpr uint32_t HAL_ID_TUNGSTEN_E2 = 'hspr';
     constexpr uint32_t HAL_ID_ZIRE72 = 'aZ72';
+    constexpr uint32_t HAL_ID_PV = 'PvPv';
     constexpr uint32_t COMPANY_ID_PALM = 'Palm';
 
     constexpr uint32_t SIGNATURE = 0xfeedbeef;
@@ -31,14 +33,20 @@ namespace {
 
     const char* describeDeviceType(DeviceType5 deviceType) {
         switch (deviceType) {
-            case deviceTypeE2:
+            case DeviceType5::deviceTypePV:
+                return "rePalm paravirtualized";
+
+            case DeviceType5::deviceTypeE2:
                 return "Tungsten E2";
 
-            case deviceTypeFrankenE2:
+            case DeviceType5::deviceTypeFrankenE2:
                 return "Tungsten E3 / Dmitry's Frankenpilot";
 
             case deviceTypeZire72:
                 return "Zire 72";
+
+            case deviceTypeTX:
+                return "Palm TX";
 
             default:
                 return "unknown";
@@ -60,12 +68,15 @@ const char* RomInfo5::GetManufacturer() const { return manufacturer.c_str(); }
 const char* RomInfo5::GetRomName() const { return romName.c_str(); }
 
 bool RomInfo5::IsDmitryPatched() const {
-    return (GetCardName() != string("PalmCard") || GetHalId() != HAL_ID_TUNGSTEN_E2);
+    return (GetCardName() != string("PalmCard") || GetHalId() != HAL_ID_TUNGSTEN_E2 ||
+            GetHalId() == HAL_ID_PV);
 }
 
 bool RomInfo5::NeedsNand() const { return !IsDmitryPatched(); }
 
 bool RomInfo5::NeedsNandPatch() const { return IsDmitryPatched(); }
+
+bool RomInfo5::SupportsNand() const { return GetHalId() == HAL_ID_PV; }
 
 uint32_t RomInfo5::GetCompanyId() const { return companyId; }
 
@@ -78,19 +89,23 @@ uint32_t RomInfo5::GetRecommendedRamSize() const {
 }
 
 DeviceType5 RomInfo5::GetDeviceType() const {
-    if (!isValid) return deviceTypeInvalid;
+    if (!isValid) return DeviceType5::deviceTypeInvalid;
+
+    if (halId == HAL_ID_PV) {
+        return DeviceType5::deviceTypePV;
+    }
 
     if (companyId == COMPANY_ID_PALM && halId == HAL_ID_TUNGSTEN_E2) {
-        return deviceTypeE2;
+        return DeviceType5::deviceTypeE2;
     }
 
     if (companyId == COMPANY_ID_PALM && halId == HAL_ID_DMITRY_TUNGSTEN_E3) {
-        return deviceTypeFrankenE2;
+        return DeviceType5::deviceTypeFrankenE2;
     }
 
     if (companyId == COMPANY_ID_PALM && halId == HAL_ID_ZIRE72) return deviceTypeZire72;
 
-    return deviceTypeInvalid;
+    return DeviceType5::deviceTypeInvalid;
 }
 
 bool RomInfo5::Parse() {

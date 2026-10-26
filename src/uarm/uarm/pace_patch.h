@@ -1,13 +1,8 @@
 #ifndef _PACE_PATCH_H_
 #define _PACE_PATCH_H_
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
+#include <cstddef>
+#include <cstdint>
 
 #define INSTR_PACE_ENTER 0xfff9ace0
 #define INSTR_PACE_RESUME 0xfff9ace1
@@ -36,9 +31,5 @@ bool pacePatchTryInit(struct PacePatch* patch, uint32_t bufferBase, void* buffer
                       size_t bufferSize);
 bool pacePatchRemove(struct PacePatch* patch, uint32_t bufferBase, void* buffer,
                      size_t bufferSize);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif  // _PACE_PATCH_H_

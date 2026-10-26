@@ -337,7 +337,18 @@ Sorry for the inconvenience.`,
                   }
                 : undefined;
 
-        if (!(await this.openSession(rom, session.device, nand, memory, savestate, storageCardProvider))) {
+        if (
+            !(await this.openSession(
+                rom,
+                session.device,
+                session.screenSize,
+                session.ram << 20,
+                nand,
+                memory,
+                savestate,
+                storageCardProvider,
+            ))
+        ) {
             return false;
         }
 

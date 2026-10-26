@@ -3,14 +3,9 @@
 #ifndef _KEYS_H_
 #define _KEYS_H_
 
-#include <stdbool.h>
-#include <stdint.h>
+#include <cstdint>
 
-#include "soc_GPIO.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
+#include "pxa_GPIO.h"
 
 struct Keypad;
 
@@ -28,7 +23,7 @@ enum KeyId {
     keyIdPower = 10
 };
 
-struct Keypad *keypadInit(struct SocGpio *gpio, bool matrixHasPullUps);
+struct Keypad *keypadInit(struct PxaGpio *gpio, bool matrixHasPullUps);
 bool keypadDefineRow(struct Keypad *kp, unsigned rowIdx, int8_t gpio);
 bool keypadDefineCol(struct Keypad *kp, unsigned colIdx, int8_t gpio);
 bool keypadAddGpioKey(struct Keypad *kp, enum KeyId key, int8_t gpioNum, bool activeHigh);
@@ -37,9 +32,5 @@ bool keypadAddMatrixKey(struct Keypad *kp, enum KeyId key, unsigned row, unsigne
 void keypadKeyEvt(struct Keypad *kp, enum KeyId key, bool wentDown);
 
 void keypadReset(struct Keypad *kp);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

@@ -6,9 +6,9 @@
 #include "cputil.h"
 #include "pxa_DMA.h"
 #include "pxa_IC.h"
-#include "soc_DMA.h"
-#include "soc_IC.h"
-#include "soc_I2C.h"
+#include "pxa_DMA.h"
+#include "pxa_IC.h"
+#include "pxa_I2C.h"
 
 namespace {
 constexpr uint32_t kBase = 0x50000000;
@@ -55,8 +55,8 @@ struct PxaCif {
     uint32_t frameHeight;
     bool framePlanar;
     bool frameDataDirty;
-    struct SocDma* dma;
-    struct SocIc* ic;
+    struct PxaDma* dma;
+    struct PxaIc* ic;
 };
 
 static uint32_t pxaCifChannelBytes(const PxaCif* cif, uint32_t channel) {
@@ -223,11 +223,11 @@ static uint32_t pxaCifFrameWord(const PxaCif* cif, uint32_t channel) {
 
 static void pxaCifUpdateIrq(PxaCif* cif) {
     if (!cif->captureStarted) {
-        socIcInt(cif->ic, PXA_I_CIF, false);
+        pxaIcInt(cif->ic, PXA_I_CIF, false);
         return;
     }
     const uint32_t interruptMask = cif->registers[kCicr0 / 4] & 0x3ff;
-    socIcInt(cif->ic, PXA_I_CIF, !!(cif->registers[kCisr / 4] & ~interruptMask));
+    pxaIcInt(cif->ic, PXA_I_CIF, !!(cif->registers[kCisr / 4] & ~interruptMask));
 }
 
 static uint_fast8_t pxaCifSensorI2c(void* userData, enum ActionI2C action,
@@ -278,11 +278,11 @@ static void pxaCifUpdateDma(PxaCif* cif) {
                              (kCicr0DmaEnable | kCicr0Enable) &&
                          !cif->frameComplete;
 
-    socDmaExternalReq(cif->dma, DMA_CMR_QCIF_RX_0,
+    pxaDmaExternalReq(cif->dma, DMA_CMR_QCIF_RX_0,
                       enabled && cif->fifoBytes[0] < pxaCifChannelBytes(cif, 0));
-    socDmaExternalReq(cif->dma, DMA_CMR_QCIF_RX_1,
+    pxaDmaExternalReq(cif->dma, DMA_CMR_QCIF_RX_1,
                       enabled && cif->fifoBytes[1] < pxaCifChannelBytes(cif, 1));
-    socDmaExternalReq(cif->dma, DMA_CMR_QCIF_RX_2,
+    pxaDmaExternalReq(cif->dma, DMA_CMR_QCIF_RX_2,
                       enabled && cif->fifoBytes[2] < pxaCifChannelBytes(cif, 2));
 }
 
@@ -445,8 +445,8 @@ bool pxaCifSetRgbImage(struct PxaCif* cif, const uint8_t* pixels, uint32_t width
     return true;
 }
 
-struct PxaCif* pxaCifInit(struct ArmMem* physMem, struct SocDma* dma, struct SocIc* ic,
-                          struct SocI2c* i2c, bool attachSensor) {
+struct PxaCif* pxaCifInit(struct ArmMem* physMem, struct PxaDma* dma, struct PxaIc* ic,
+                          struct PxaI2c* i2c, bool attachSensor) {
     auto* cif = static_cast<PxaCif*>(calloc(1, sizeof(PxaCif)));
     if (!cif) ERR("cannot allocate PXA270 CIF");
 
@@ -456,7 +456,7 @@ struct PxaCif* pxaCifInit(struct ArmMem* physMem, struct SocDma* dma, struct Soc
 
     if (!memRegionAdd(physMem, kBase, kSize, pxaCifAccess, cif))
         ERR("cannot add PXA270 CIF to memory map");
-    if (attachSensor && !socI2cDeviceAdd(i2c, pxaCifSensorI2c, cif))
+    if (attachSensor && !pxaI2cDeviceAdd(i2c, pxaCifSensorI2c, cif))
         ERR("cannot attach OV9640 camera sensor to I2C");
 
     return cif;

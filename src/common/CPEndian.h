@@ -32,8 +32,44 @@
         #define __BYTE_ORDER __ORDER_LITTLE_ENDIAN__
     #endif
 
+#elif defined(_WIN32)
+
+    #define htobe16(x) __builtin_bswap16(x)
+    #define htole16(x) (x)
+    #define be16toh(x) __builtin_bswap16(x)
+    #define le16toh(x) (x)
+
+    #define htobe32(x) __builtin_bswap32(x)
+    #define htole32(x) (x)
+    #define be32toh(x) __builtin_bswap32(x)
+    #define le32toh(x) (x)
+
+    #define htobe64(x) __builtin_bswap64(x)
+    #define htole64(x) (x)
+    #define be64toh(x) __builtin_bswap64(x)
+    #define le64toh(x) (x)
+
+    #define __LITTLE_ENDIAN __ORDER_LITTLE_ENDIAN__
+    #define __BIG_ENDIAN __ORDER_BIG_ENDIAN__
+    #define __BYTE_ORDER __ORDER_LITTLE_ENDIAN__
+
 #else
     #include <endian.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+    #define bswap32(x) __builtin_bswap32(x)
+    #define bswap16(x) __builtin_bswap16(x)
+#elif defined(_MSC_VER)
+    #include <stdlib.h>
+    #define bswap32(x) _byteswap_ulong(x)
+    #define bswap16(x) _byteswap_ushort(x)
+#else
+static inline uint32_t bswap32(uint32_t x) {
+    return (((x & 0xff) << 24) | ((x & 0xff00) << 8) | (((x & 0xff0000) >> 8)) | ((x >> 24)));
+}
+
+static inline uint16_t bswap16(uint16_t x) { return (x >> 8) | ((x & 0xff) << 8); }
 #endif
 
 #endif  // _CPENDTIAN_H_

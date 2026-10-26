@@ -5,12 +5,13 @@
 
 #include <atomic>
 
-struct SoC;
+class SoC;
 struct AudioQueue;
 
 class SdlAudioDriver {
    public:
     SdlAudioDriver(SoC* soc, AudioQueue* audioQueue);
+    ~SdlAudioDriver();
 
     void Start();
     void Pause();

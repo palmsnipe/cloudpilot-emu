@@ -2,13 +2,13 @@
 
 #include <cstdio>
 #include <functional>
-#include <iostream>
 
 #include "CPU.h"
 #include "Defer.h"
 #include "cputil.h"
 #include "pace.h"
 #include "palmos_errors.h"
+#include "patch_dispatch.h"
 #include "syscall_dispatch.h"
 
 using namespace std;

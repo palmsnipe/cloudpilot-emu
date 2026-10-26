@@ -2,9 +2,9 @@
 
 #include "nand.h"
 
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include "CPU.h"
 #include "cputil.h"

@@ -4,7 +4,7 @@
 #include <cstdint>
 
 enum class ChunkType : uint32_t {
-    pxaSoc = 0x0010,
+    socGeneric = 0x0010,
     pxaUart = 0x0030,
     pxaSsp = 0x0040,
     pxaGpio = 0x0050,
@@ -25,15 +25,25 @@ enum class ChunkType : uint32_t {
     wm9712L = 0x0140,
     bcm2035 = 0x0150,
 
+    pvIc = 0x1000,
+    pvTimer = 0x1010,
+    pvDisplay = 0x1020,
+    pvKeys = 0x1030,
+    pvAudio = 0x1040,
+    pvTouch = 0x1050,
+    pvStorage = 0x1060,
+
     scheduler = 0x10000,
     cpu = 0x10010,
     pace = 0x10020,
     mmu = 0x10030,
-    cp15 = 0x10040,
+    cp15mmu = 0x10040,
     patchDispatch = 0x10050,
     nand = 0x10060,
     vsd = 0x10070,
-    systemState = 0x10080
+    systemState = 0x10080,
+    mpu = 0x10090,
+    cp15mpu = 0x100a0,
 };
 
 inline ChunkType operator+(ChunkType chunkType, uint32_t index) {

@@ -1,3 +1,4 @@
+#include <stdexcept>
 #pragma GCC diagnostic ignored "-Wmultichar"
 
 #include <SDL.h>
@@ -23,17 +24,20 @@
 #include "SdlEventHandler.h"
 #include "SdlMicDriver.h"
 #include "SdlRenderer.h"
-#include "SoC.h"
 #include "argparse.h"
 #include "audio_queue.h"
 #include "buffer.h"
 #include "cputil.h"
 #include "device.h"
+#include "device_configuration.h"
+#include "device_type5.h"
 #include "md5.h"
 #include "netlib.h"
 #include "rom_info5.h"
 #include "sdcard.h"
 #include "session/session_file5.h"
+#include "soc_PXA.h"
+#include "soc_pv.h"
 #include "syscall_dispatch.h"
 #include "system_state.h"
 
@@ -49,6 +53,7 @@ struct Options {
     optional<string> script;
     optional<unsigned int> ramSize;
     bool smallWindow;
+    optional<DisplayMode> displayMode;
     bool netNative;
     bool traceNetlib;
     string device;
@@ -60,7 +65,6 @@ struct Options {
 
 namespace {
     constexpr size_t AUDIO_QUEUE_SIZE = 44100 / MAIN_LOOP_FPS * 10;
-    constexpr size_t NAND_SIZE = 34603008;
 
     Rotation systemOrientationToWindowRotation(uint16_t orientation) {
         switch (orientation) {
@@ -78,7 +82,11 @@ namespace {
         }
     }
 
-    int windowWidth(DeviceDisplayConfiguration& displayConfiguration, Rotation rotation) {
+    uint32_t ramSizeFromMemorySize(uint32_t memorySize) {
+        return 1 << (31 - __builtin_clz(memorySize));
+    }
+
+    int windowWidth(DisplayConfiguration& displayConfiguration, Rotation rotation) {
         switch (rotation) {
             case Rotation::landscape_90:
             case Rotation::landscape_270:
@@ -89,7 +97,7 @@ namespace {
         }
     }
 
-    int windowHeight(DeviceDisplayConfiguration& displayConfiguration, Rotation rotation) {
+    int windowHeight(DisplayConfiguration& displayConfiguration, Rotation rotation) {
         switch (rotation) {
             case Rotation::landscape_90:
             case Rotation::landscape_270:
@@ -100,8 +108,7 @@ namespace {
         }
     }
 
-    SDL_Window* initSdl(DeviceDisplayConfiguration& displayConfiguration, int scale,
-                        Rotation rotation) {
+    SDL_Window* initSdl(DisplayConfiguration& displayConfiguration, int scale, Rotation rotation) {
         if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_AUDIO) < 0) {
             cerr << "could not initialize SDL: " << SDL_GetError() << endl;
             return nullptr;
@@ -121,8 +128,8 @@ namespace {
         return window;
     }
 
-    void sdlResizeWindow(SDL_Window* window, DeviceDisplayConfiguration& displayConfiguration,
-                         int scale, Rotation rotation) {
+    void sdlResizeWindow(SDL_Window* window, DisplayConfiguration& displayConfiguration, int scale,
+                         Rotation rotation) {
         SDL_SetWindowSize(window, scale * windowWidth(displayConfiguration, rotation),
                           scale * windowHeight(displayConfiguration, rotation));
     }
@@ -147,9 +154,8 @@ namespace {
             return false;
         }
 
-        const bool configured =
-            socSetCameraImage(soc, static_cast<const uint8_t*>(rgb->pixels), rgb->w, rgb->h,
-                              rgb->pitch);
+        const bool configured = soc->SetCameraImage(
+            static_cast<const uint8_t*>(rgb->pixels), rgb->w, rgb->h, rgb->pitch);
         if (SDL_MUSTLOCK(rgb)) SDL_UnlockSurface(rgb);
         if (configured)
             cerr << "camera image loaded: " << rgb->w << "x" << rgb->h << endl;
@@ -174,8 +180,16 @@ namespace {
         memcpy(buffer.data, data, size);
     }
 
+    DeviceType5 requestedDeviceType(const Options& options) {
+        if (options.device == "zire72") return deviceTypeZire72;
+        if (options.device == "tx") return deviceTypeTX;
+
+        return deviceTypeInvalid;
+    }
+
     bool readSession(const Options& options, Buffer& nor, Buffer& nand, Buffer& ram,
-                     Buffer& savestate, uint32_t& ramSize, DeviceType5& sessionDeviceType) {
+                     Buffer& savestate, uint32_t& ramSize, RomInfo5& romInfo,
+                     optional<DisplayMode>& displayMode, DeviceType5& sessionDeviceType) {
         SessionFile5 sessionFile;
         sessionDeviceType = deviceTypeInvalid;
 
@@ -191,21 +205,35 @@ namespace {
             }
 
             ramSize = sessionFile.GetRamSize();
-            sessionDeviceType = static_cast<DeviceType5>(sessionFile.GetDeviceId());
+            if (ramSize == 0) ramSize = ramSizeFromMemorySize(sessionFile.GetMemorySize());
+
+            displayMode = static_cast<DisplayMode>(sessionFile.GetDisplayMode());
+            sessionDeviceType = static_cast<DeviceType5>(sessionFile.GetDeviceType());
             copy(nor, sessionFile.GetNorSize(), sessionFile.GetNor());
             copy(nand, sessionFile.GetNandSize(), sessionFile.GetNand());
             copy(ram, sessionFile.GetMemorySize(), sessionFile.GetMemory());
             copy(savestate, sessionFile.GetSavestateSize(), sessionFile.GetSavestate());
+
+            romInfo = RomInfo5(nor.data, nor.size);
         } else {
+            romInfo = RomInfo5(norOrSessionData.get(), norOrSessionLen);
+            if (!romInfo.IsValid()) {
+                cerr << "provided file is neither a support ROM nor a session image" << endl;
+                return false;
+            }
+
             size_t nandLen{0};
             unique_ptr<uint8_t[]> nandData;
 
             if (options.nand) {
                 if (!util::ReadFile(options.nand, nandData, nandLen)) return false;
             } else {
-                nandLen = options.device == "tx" ? deviceGetNandSize(deviceTypeTX) : NAND_SIZE;
-                nandData = make_unique<uint8_t[]>(nandLen);
-                memset(nandData.get(), 0xff, nandLen);
+                const DeviceType5 deviceType = requestedDeviceType(options) == deviceTypeInvalid
+                                                   ? romInfo.GetDeviceType()
+                                                   : requestedDeviceType(options);
+                nandLen = deviceConfigurationGetNandSize(deviceType);
+                nandData = nandLen > 0 ? make_unique<uint8_t[]>(nandLen) : nullptr;
+                if (nandData) memset(nandData.get(), 0xff, nandLen);
             }
 
             ramSize = 0;
@@ -230,13 +258,14 @@ namespace {
         }
 
         Buffer nor, nand, memory, savestate;
+        RomInfo5 romInfo;
+        optional<DisplayMode> displayMode = nullopt;
         uint32_t ramSize{0};
         DeviceType5 sessionDeviceType{deviceTypeInvalid};
 
-        if (!readSession(options, nor, nand, memory, savestate, ramSize, sessionDeviceType))
+        if (!readSession(options, nor, nand, memory, savestate, ramSize, romInfo, displayMode,
+                         sessionDeviceType))
             return false;
-
-        RomInfo5 romInfo(reinterpret_cast<uint8_t*>(nor.data), nor.size);
         cerr << romInfo;
 
         DeviceType5 deviceType = sessionDeviceType == deviceTypeInvalid
@@ -245,10 +274,7 @@ namespace {
         if (options.device == "zire72") deviceType = deviceTypeZire72;
         if (options.device == "tx") deviceType = deviceTypeTX;
 
-        if ((options.device == "auto" && sessionDeviceType == deviceTypeInvalid &&
-             !romInfo.IsValid()) ||
-            deviceType == DeviceType5::deviceTypeInvalid)
-            return false;
+        if (deviceType == DeviceType5::deviceTypeInvalid) return false;
 
         if (options.ramSize) {
             if (ramSize == 0) {
@@ -259,21 +285,32 @@ namespace {
             }
         }
 
-        if (ramSize == 0)
-            ramSize = deviceType == deviceTypeZire72 || deviceType == deviceTypeTX
-                          ? deviceGetDefaultRamSize(deviceType)
-                          : romInfo.GetRecommendedRamSize();
+        if (ramSize == 0) {
+            if (deviceType == deviceTypeZire72 || deviceType == deviceTypeTX)
+                ramSize = deviceGetDefaultRamSize(deviceType);
+            else
+                ramSize = romInfo.GetRecommendedRamSize();
+        }
 
-        if (!deviceSupportsRamSize(ramSize)) {
+        if (!deviceConfigurationSupportsRamSize(deviceType, ramSize)) {
             cerr << "unsupported RAM size: " << ramSize << " bytes" << endl;
             return false;
         }
 
         cerr << "using RAM size: " << ramSize << " bytes" << endl << endl;
 
-        if (deviceNeedsNand(deviceType) && nand.size != deviceGetNandSize(deviceType)) {
-            cerr << "invalid NAND size; expected " << deviceGetNandSize(deviceType) << " bytes"
-                 << endl;
+        if (!displayMode.has_value())
+            displayMode = options.displayMode.value_or(
+                deviceConfigurationDefaultDisplayMode(deviceType));
+
+        if (!deviceConfigurationDeviceSupportsDisplayMode(deviceType, *displayMode)) {
+            cerr << "unsupported display mode for device" << endl;
+            return false;
+        }
+
+        const uint32_t nandSize = deviceConfigurationGetNandSize(deviceType);
+        if (nand.size != nandSize) {
+            cerr << "invalid NAND size; expected " << nandSize << " bytes" << endl;
             return false;
         }
 
@@ -291,49 +328,56 @@ namespace {
             sdCardInitializeWithData(sdLen / SD_SECTOR_SIZE, sdData.release(), key.c_str());
         }
 
-        SoC* soc = socInit(deviceType, ramSize, nor.data, nor.size,
-                           reinterpret_cast<uint8_t*>(nand.data), nand.size,
-                           options.gdbPort.value_or(0), deviceGetSocRev(deviceType));
+        const int gdbPort = options.gdbPort.value_or(-1);
 
-        if (memory.data && memory.size > socGetMemoryData(soc).size) {
+        DisplayConfiguration displayConfiguration =
+            deviceConfigurationDisplayConfigForMode(*displayMode);
+
+        SoC* soc =
+            (deviceType == DeviceType5::deviceTypePV)
+                ? static_cast<SoC*>(new SocPV(ramSize, nor.data, nor.size, *displayMode, gdbPort))
+                : static_cast<SoC*>(new SocPXA(deviceType, ramSize, nor.data, nor.size,
+                                               reinterpret_cast<uint8_t*>(nand.data), nand.size,
+                                               gdbPort, deviceGetSocRev(deviceType)));
+
+        if (memory.data && memory.size > soc->GetMemoryData().size) {
             cerr << "RAM size mismatch" << endl;
             return false;
         }
 
         if (memory.data) {
-            memcpy(socGetMemoryData(soc).data, memory.data, memory.size);
+            memcpy(soc->GetMemoryData().data, memory.data, memory.size);
             free(memory.data);
-            socPatchPaceFromRam(soc);
+            soc->PatchPaceFromRam();
         }
 
-        if (!socLoad(soc, savestate.size, savestate.data)) {
+        if (!soc->Load(savestate.size, savestate.data)) {
             cerr << "failed to restore savestate" << endl;
         }
 
         if (savestate.data) free(savestate.data);
 
-        if (socSdInserted(soc)) {
-            if (!socSdRemount(soc)) {
+        if (soc->SdInserted()) {
+            if (!soc->SdRemount()) {
                 cerr << "failed to remount SD card" << endl;
                 sdCardReset();
             }
         } else if (sdCardInitialized()) {
-            socSdInsert(soc);
+            soc->SdInsert();
         }
 
         uint16_t netRefNum = 0xffff;
         if (options.netNative &&
-            !syscall68k_SysLibFindByName(socGetSyscallDispatch(soc), "Net.lib", &netRefNum)) {
+            !syscall68k_SysLibFindByName(soc->GetSyscallDispatch(), "Net.lib", &netRefNum)) {
             cerr << "could not locate Net.lib in the restored Palm OS session" << endl;
             return false;
         }
         const uint32_t nativeNetlibCode =
-            options.netNative
-                ? syscall68k_GetResourcePointer(socGetSyscallDispatch(soc), 0x6c696272,
-                                                0x6e65746c, 0x616d6463, 0)
-                : 0;
+            options.netNative ? syscall68k_GetResourcePointer(soc->GetSyscallDispatch(), 0x6c696272,
+                                                              0x6e65746c, 0x616d6463, 0)
+                              : 0;
         const bool nativeNetlibConfigured =
-            netlibConfigure(options.netNative, options.traceNetlib, netRefNum, socGetCpu(soc),
+            netlibConfigure(options.netNative, options.traceNetlib, netRefNum, soc->GetCpu(),
                             nativeNetlibCode);
         if (options.netNative)
             cerr << "native NetLib redirection enabled for refnum " << netRefNum << endl;
@@ -341,26 +385,31 @@ namespace {
             cerr << "native ARM NetLib entry points were not discovered" << endl;
 
         AudioQueue* audioQueue = audioQueueCreate(AUDIO_QUEUE_SIZE);
-        socSetAudioQueue(soc, audioQueue);
+        soc->SetAudioQueue(audioQueue);
 
         MainLoop mainLoop(soc);
         mainLoop.SetCyclesPerSecondLimit(options.mips * 1000000);
 
-        DeviceDisplayConfiguration displayConfiguration;
-        deviceGetDisplayConfiguration(deviceType, &displayConfiguration);
-
-        uint16_t systemOrientation =
-            systemStateGetOrientation(socGetSystemState(soc));
-        Rotation rotation = socGetDeviceType(soc) == deviceTypeTX
+        uint16_t systemOrientation = systemStateGetOrientation(soc->GetSystemState());
+        Rotation rotation = soc->GetDeviceType() == deviceTypeTX
                                 ? systemOrientationToWindowRotation(systemOrientation)
                                 : Rotation::portrait_0;
-        const int scale = options.smallWindow ? 1 : 2;
+
+        int scale;
+        if (displayConfiguration.density > 200) {
+            scale = 1;
+        } else if (displayConfiguration.density > 100) {
+            scale = options.smallWindow ? 1 : 2;
+        } else {
+            scale = options.smallWindow ? 2 : 3;
+        }
 
         SDL_Window* window = initSdl(displayConfiguration, scale, rotation);
         if (!window) {
             cerr << "failed to init SDL" << endl;
             return false;
         }
+
         if ((options.cameraImage || options.cameraLive) && deviceType != deviceTypeZire72) {
             cerr << "camera input is only supported on the Zire 72" << endl;
             return false;
@@ -406,14 +455,15 @@ namespace {
                 return false;
             }
 
-            socSetMicQueue(soc, micQueue);
-            socSetPcmInputEnabled(soc, true);
+            soc->SetMicQueue(micQueue);
+            soc->SetPcmInputEnabled(true);
             cerr << (options.microphoneFile ? "microphone WAV input enabled"
-                                           : "live microphone input enabled")
+                                            : "live microphone input enabled")
                  << endl;
         }
 
-        auto sdlRenderer = make_unique<SdlRenderer>(window, soc, scale, rotation);
+        auto sdlRenderer =
+            make_unique<SdlRenderer>(window, soc, scale, displayConfiguration, rotation);
         SdlEventHandler sdlEventHandler(soc, scale, displayConfiguration, rotation);
 
         SdlAudioDriver audioDriver(soc, audioQueue);
@@ -435,17 +485,16 @@ namespace {
             uint64_t now = timestampUsec();
 
             if (micDriver) micDriver->Pump();
-            if (!options.disableAudio) socSetPcmSuspended(soc, audioDriver.GetAudioBackpressure());
+            if (!options.disableAudio) soc->SetPcmSuspended(audioDriver.GetAudioBackpressure());
 
             mainLoop.Cycle(now);
-            socSyncOrientation(soc);
-            if (socGetDeviceType(soc) == deviceTypeTX) {
+            soc->SyncOrientation();
+            if (soc->GetDeviceType() == deviceTypeTX) {
                 const uint16_t newSystemOrientation =
-                    systemStateGetOrientation(socGetSystemState(soc));
+                    systemStateGetOrientation(soc->GetSystemState());
                 if (newSystemOrientation != systemOrientation) {
                     systemOrientation = newSystemOrientation;
-                    commandContext.rotation =
-                        systemOrientationToWindowRotation(systemOrientation);
+                    commandContext.rotation = systemOrientationToWindowRotation(systemOrientation);
                 }
             }
 
@@ -462,8 +511,8 @@ namespace {
             }
 
             if (hostCamera && hostCamera->TakeFrame(hostCameraFrame))
-                socSetCameraImage(soc, hostCameraFrame.pixels.data(), hostCameraFrame.width,
-                                  hostCameraFrame.height, hostCameraFrame.pitch);
+                soc->SetCameraImage(hostCameraFrame.pixels.data(), hostCameraFrame.width,
+                                    hostCameraFrame.height, hostCameraFrame.pitch);
 
             if (now - lastSpeedDump > 1000000) {
                 const uint64_t currentIps = mainLoop.GetCurrentIps();
@@ -492,18 +541,19 @@ namespace {
                 sdlRenderer.reset();
                 sdlResizeWindow(window, displayConfiguration, scale, rotation);
 
-                sdlRenderer = make_unique<SdlRenderer>(window, soc, scale, rotation);
+                sdlRenderer =
+                    make_unique<SdlRenderer>(window, soc, scale, displayConfiguration, rotation);
                 commandContext.renderer = sdlRenderer.get();
                 sdlEventHandler.SetRotation(rotation);
 
-                socSetFramebufferDirty(soc);
+                soc->SetFramebufferDirty();
             }
 
             if (timesliceRemaining > 10) usleep(timesliceRemaining);
         }
 
         audioDriver.Pause();
-        socSetPcmInputEnabled(soc, false);
+        soc->SetPcmInputEnabled(false);
         micDriver.reset();
         cli::Stop();
         netlibReset();
@@ -513,7 +563,7 @@ namespace {
 
 }  // namespace
 
-int main(int argc, const char** argv) {
+int main(int argc, char** argv) {
     argparse::ArgumentParser program("cp-uarm");
 
     program.add_description("cp-uarm emulates ARM Palm OS handhelds");
@@ -522,31 +572,15 @@ int main(int argc, const char** argv) {
 
     program.add_argument("--nand", "-n").help("NAND rom file").metavar("<nand file>");
 
-    program.add_argument("--device")
-        .help("force device profile (auto, e2, zire72, or tx)")
-        .metavar("<device>")
-        .default_value(string("auto"));
-
     program.add_argument("--sd", "-s").help("SD card file").metavar("<SD card file>");
 
     program.add_argument("--ram-size")
         .help("RAM size in MB (16 or 32)")
         .metavar("<size>")
         .scan<'u', unsigned int>();
-    ;
 
     program.add_argument("--no-sound", "-q")
         .help("start with audio off")
-        .default_value(false)
-        .implicit_value(true);
-
-    program.add_argument("--net-native")
-        .help("redirect Palm NetLib TCP sockets to native host sockets")
-        .default_value(false)
-        .implicit_value(true);
-
-    program.add_argument("--trace-netlib")
-        .help("trace redirected NetLib calls")
         .default_value(false)
         .implicit_value(true);
 
@@ -566,11 +600,42 @@ int main(int argc, const char** argv) {
         .default_value(false)
         .implicit_value(true);
 
-    program.add_argument("--script").help("execute script on startup").metavar("<script file>");
+    program.add_argument("--display")
+        .help(
+            "display mode (if supported); valid are 160x160, 160x220, 240x240, 240x320, "
+            "320x320, 320x480, 480x480, 480x720")
+        .metavar("<resolution>")
+        .action([](const string& value) {
+            if (value == "160x160") return DisplayMode::mode_160x160;
+            if (value == "160x220") return DisplayMode::mode_160x220;
+            if (value == "240x240") return DisplayMode::mode_240x240;
+            if (value == "240x320") return DisplayMode::mode_240x320;
+            if (value == "320x320") return DisplayMode::mode_320x320;
+            if (value == "320x480") return DisplayMode::mode_320x480;
+            if (value == "480x480") return DisplayMode::mode_480x480;
+            if (value == "480x720") return DisplayMode::mode_480x720;
+
+            throw runtime_error("invalid display mode");
+        });
+
+    program.add_argument("--device")
+        .help("device profile (auto, e2, zire72, tx)")
+        .metavar("<profile>")
+        .default_value(string("auto"));
+
+    program.add_argument("--net-native")
+        .help("enable native NetLib redirection")
+        .default_value(false)
+        .implicit_value(true);
+
+    program.add_argument("--trace-netlib")
+        .help("trace native NetLib calls")
+        .default_value(false)
+        .implicit_value(true);
 
     program.add_argument("--camera-image")
-        .help("use a PNG or JPEG as the Zire 72 camera image")
-        .metavar("<image file>");
+        .help("use a PNG image as the Zire 72 camera input")
+        .metavar("<png file>");
 
     program.add_argument("--camera-live")
         .help("use the host camera as the Zire 72 camera input")
@@ -579,12 +644,14 @@ int main(int argc, const char** argv) {
 
     program.add_argument("--microphone-file")
         .help("use a WAV file as the Zire 72 microphone input")
-        .metavar("<WAV file>");
+        .metavar("<wav file>");
 
     program.add_argument("--microphone")
         .help("use the host microphone as the Zire 72 microphone input")
         .default_value(false)
         .implicit_value(true);
+
+    program.add_argument("--script").help("execute script on startup").metavar("<script file>");
 
     try {
         program.parse_args(argc, argv);
@@ -609,6 +676,7 @@ int main(int argc, const char** argv) {
                        .script = program.present("--script"),
                        .ramSize = program.present<unsigned int>("--ram-size"),
                        .smallWindow = program.get<bool>("--small-window"),
+                       .displayMode = program.present<DisplayMode>("--display"),
                        .netNative = program.get<bool>("--net-native"),
                        .traceNetlib = program.get<bool>("--trace-netlib"),
                        .device = program.get<string>("--device"),
@@ -626,4 +694,6 @@ int main(int argc, const char** argv) {
     logEnable();
 
     if (!run(options)) exit(1);
+
+    return 0;
 }

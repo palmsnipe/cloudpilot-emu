@@ -1,3 +1,6 @@
+export { DisplayMode } from '../../uarm/web/binding/binding';
+import { DisplayMode } from '../../uarm/web/binding/binding';
+
 export const enum GunzipState {
     more = 0,
     done = 1,
@@ -22,6 +25,7 @@ export const enum DeviceType5 {
     deviceTypeFrankenE2 = 1,
     deviceTypeZire72 = 2,
     deviceTypeTX = 3,
+    deviceTypePV = 4,
     deviceTypeInvalid = -1,
 }
 
@@ -76,8 +80,10 @@ export interface ZipfileWalker<VoidPtr> {
 export interface SessionFile5<VoidPtr> {
     IsSessionFile(size: number, data: VoidPtr): boolean;
 
-    GetDeviceId(): DeviceType5;
-    SetDeviceId(deviceId: DeviceType5): SessionFile5<VoidPtr>;
+    GetDeviceType(): DeviceType5;
+    GetDisplayMode(): number;
+    SetDeviceType(deviceTyoe: DeviceType5): SessionFile5<VoidPtr>;
+    SetDisplayMode(displayMode: DisplayMode): SessionFile5<VoidPtr>;
 
     GetMetadata(): VoidPtr;
     GetMetadataSize(): number;

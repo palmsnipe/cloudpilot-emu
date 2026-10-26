@@ -5,12 +5,15 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "MainLoop.h"
 #include "device.h"
+#include "device_configuration.h"
+#include "device_type5.h"
 
-struct SoC;
+class SoC;
 struct AudioQueue;
 class DbBackup;
 
@@ -19,6 +22,7 @@ class Uarm {
     explicit Uarm() = default;
 
     Uarm& SetRamSize(unsigned int size);
+    Uarm& SetDisplayMode(unsigned int displayMode);
     Uarm& SetNand(unsigned int size, void* data);
     Uarm& SetMemory(unsigned int size, void* data);
     Uarm& SetSavestate(unsigned int size, void* data);
@@ -30,6 +34,9 @@ class Uarm {
     double Cycle(uint64_t now);
 
     void* GetFrame();
+    uint32_t GetFirstDirtyLine();
+    uint32_t GetLastDirtyLine();
+    uint32_t GetFrameSize();
     void ResetFrame();
 
     uint32_t GetTimesliceSizeUsec();
@@ -106,6 +113,8 @@ class Uarm {
    private:
     size_t ramSize{0};
 
+    std::optional<DisplayMode> displayMode;
+
     size_t nandSize{0};
     uint8_t* nandData{nullptr};
 
@@ -119,8 +128,11 @@ class Uarm {
     uint8_t* sdData{nullptr};
     std::string sdId;
 
+    uint32_t firstDirtyLine{0};
+    uint32_t lastDirtyLine{0};
+
     uint32_t defaultMips{0};
-    DeviceType5 deviceType{deviceTypeInvalid};
+    DeviceType5 deviceType{DeviceType5::deviceTypeInvalid};
 
     SoC* soc{nullptr};
     AudioQueue* audioQueue{nullptr};

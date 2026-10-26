@@ -1,16 +1,12 @@
 #ifndef _SYSTEM_STATE_H_
 #define _SYSTEM_STATE_H_
 
-#include <stdint.h>
+#include <cstdint>
 
 #define SYSTEM_STATE_OS_VERSION_UNDEFINED 0xffffffff
 #define SYSTEM_STATE_ORIENTATION_PORTRAIT 1
 
 struct SystemState;
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 struct SystemState* createSystemState();
 
@@ -23,14 +19,11 @@ void systemStateSetOsVersion(struct SystemState* state, uint32_t osVersion);
 uint16_t systemStateGetOrientation(struct SystemState* state);
 void systemStateSetOrientation(struct SystemState* state, uint16_t orientation);
 
-#ifdef __cplusplus
-}
 
 template <typename T>
 void systemStateSave(struct SystemState* state, T& savestate);
 
 template <typename T>
 void systemStateLoad(struct SystemState* state, T& loader);
-#endif
 
 #endif  // _SYSTEM_STATE_H_

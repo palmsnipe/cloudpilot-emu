@@ -1,11 +1,7 @@
 #ifndef _SYSCALLS_H_
 #define _SYSCALLS_H_
 
-#include <stdint.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
+#include <cstdint>
 
 #define SYSCALL_UI_INITIALIZE 0xc55c
 #define SYSCALL_SYS_SLEEP 0x88d8
@@ -16,6 +12,7 @@ extern "C" {
 #define SYSCALL_MEM_CHUNK_FREE 0x84b8
 #define SYSCALL_FTR_GET 0x8424
 #define SYSCALL_EVT_GET_SYS_EVENT 0x82b8
+#define SYSCALL_FTR_SET 0x843c
 #define SYSCALL_HAL_PEN_RAW_TO_SCREEN 0x415c
 #define SYSCALL_HAL_PEN_SCREEN_TO_RAW 0x4168
 #define SYSCALL_SND_PLAY_SYSTEM_SOUND 0x8700
@@ -23,9 +20,5 @@ extern "C" {
 #define packSyscall(table, offset) ((table << 12) | offset)
 
 const char* getSyscallName(uint32_t syscall);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif  // _SYSCALLS_H_

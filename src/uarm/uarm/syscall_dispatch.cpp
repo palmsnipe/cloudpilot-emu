@@ -1,11 +1,12 @@
 #include "syscall_dispatch.h"
 
-#include <stdlib.h>
-#include <string.h>
-
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 
 #include "CPU.h"
+#include "SoC.h"
 #include "cputil.h"
 #include "memcpy.h"
 #include "nand.h"
@@ -88,7 +89,7 @@ struct ScratchState {
 };
 
 struct SyscallDispatch {
-    struct SoC* soc;
+    class SoC* soc;
 
     ScratchState scratchStates[MAX_NEST_LEVEL];
     size_t nestLevel{0};
@@ -97,25 +98,25 @@ struct SyscallDispatch {
     uint16_t nativeKey{0};
 };
 
-struct SyscallDispatch* initSyscallDispatch(struct SoC* soc) {
+struct SyscallDispatch* initSyscallDispatch(SoC* soc) {
     struct SyscallDispatch* sd = new SyscallDispatch();
 
     sd->soc = soc;
-    for (auto& scratchState : sd->scratchStates) scratchState.cpu = socGetCpu(soc);
+    for (auto& scratchState : sd->scratchStates) scratchState.cpu = soc->GetCpu();
 
     return sd;
 }
 
 bool syscallDispatchInProgress(struct SyscallDispatch* sd) { return sd->nestLevel > 0; }
 
-bool syscallDispatchM68kSupport(struct SyscallDispatch* sd) { return socIsPacePatched(sd->soc); }
+bool syscallDispatchM68kSupport(struct SyscallDispatch* sd) { return sd->soc->IsPacePatched(); }
 
 bool syscallDispatchTryPrepare(struct SyscallDispatch* sd, uint64_t maxCycles) {
     if (!syscallDispatchM68kSupport(sd)) return false;
     if (sd->nestLevel > 0) ERR("syscallDispatchPrepare is only allowed on top level\n");
 
-    return socRunToPaceSyscall(sd->soc, SYSCALL_68K_EVT_GET_EVENT, maxCycles,
-                               PREPARE_INJECTED_CALL_IPS);
+    return sd->soc->RunToPaceSyscall(SYSCALL_68K_EVT_GET_EVENT, maxCycles,
+                                     PREPARE_INJECTED_CALL_IPS);
 }
 
 bool syscallDispatchPrepare(struct SyscallDispatch* sd) {
@@ -125,7 +126,7 @@ bool syscallDispatchPrepare(struct SyscallDispatch* sd) {
 
 bool syscallDispatch_strncpy_toHost(struct SyscallDispatch* sd, void* dest, uint32_t src,
                                     size_t maxLen) {
-    struct ArmCpu* cpu = socGetCpu(sd->soc);
+    struct ArmCpu* cpu = sd->soc->GetCpu();
     memset(dest, 0, maxLen);
 
     for (size_t i = 0; i < maxLen; i++) {
@@ -141,20 +142,18 @@ bool syscallDispatch_strncpy_toHost(struct SyscallDispatch* sd, void* dest, uint
 
 bool syscallDispatch_memcpy_fromHost(struct SyscallDispatch* sd, uint32_t dest, const void* src,
                                      size_t size) {
-    struct ArmCpu* cpu = socGetCpu(sd->soc);
+    struct ArmCpu* cpu = sd->soc->GetCpu();
     MemcpyResult memcpyResult;
-    memcpy_hostToArm(dest, reinterpret_cast<const uint8_t*>(src), size, true, cpuGetMem(cpu),
-                     cpuGetMMU(cpu), &memcpyResult);
+    memcpy_hostToArm(dest, reinterpret_cast<const uint8_t*>(src), size, true, cpu, &memcpyResult);
 
     return memcpyResult.ok;
 }
 
 bool syscallDispatch_memcpy_toHost(struct SyscallDispatch* sd, void* dest, uint32_t src,
                                    size_t size) {
-    struct ArmCpu* cpu = socGetCpu(sd->soc);
+    struct ArmCpu* cpu = sd->soc->GetCpu();
     MemcpyResult memcpyResult;
-    memcpy_armToHost(reinterpret_cast<uint8_t*>(dest), src, size, true, cpuGetMem(cpu),
-                     cpuGetMMU(cpu), &memcpyResult);
+    memcpy_armToHost(reinterpret_cast<uint8_t*>(dest), src, size, true, cpu, &memcpyResult);
 
     return memcpyResult.ok;
 }
@@ -191,19 +190,19 @@ void syscallDispatchRegisterM68kStub(struct SyscallDispatch* sd, uint32_t trampo
     };
 
     paceSet16(trampoline, INSTRUCTION_M68K_TRAP0);
-    cpuAddM68kTrap0Handler(socGetCpu(sd->soc), trampoline, trapHandler);
+    cpuAddM68kTrap0Handler(sd->soc->GetCpu(), trampoline, trapHandler);
 }
 
 void syscallDispatchUnregisterM68kStub(struct SyscallDispatch* sd, uint32_t trampoline) {
-    cpuRemoveM68kTrap0Handler(socGetCpu(sd->soc), trampoline);
+    cpuRemoveM68kTrap0Handler(sd->soc->GetCpu(), trampoline);
 }
 
-static bool executeInjectedCall(struct SoC* soc, uint32_t flags) {
-    struct ArmCpu* cpu = socGetCpu(soc);
+static bool executeInjectedCall(class SoC* soc, uint32_t flags) {
+    struct ArmCpu* cpu = soc->GetCpu();
 
     if (flags & SC_EXECUTE_FULL) {
-        if (socExecuteInjected(soc, cpu, INJECTED_CALL_TIMEOUT_SEC * INJECTED_CALL_IPS,
-                               INJECTED_CALL_IPS)) {
+        if (soc->ExecuteInjected(INJECTED_CALL_TIMEOUT_SEC * INJECTED_CALL_IPS,
+                                 INJECTED_CALL_IPS)) {
             return true;
         }
     } else {
@@ -219,7 +218,7 @@ static bool executeInjectedCall(struct SoC* soc, uint32_t flags) {
 }
 
 static void executeInjectedSyscall(struct SyscallDispatch* sd, uint32_t flags, uint16_t syscall) {
-    cpuStartInjectedSyscall(socGetCpu(sd->soc), syscall);
+    cpuStartInjectedSyscall(sd->soc->GetCpu(), syscall);
 
     if (!executeInjectedCall(sd->soc, flags)) {
         ERR("failed to execute injected call within time limit\n");
@@ -228,8 +227,8 @@ static void executeInjectedSyscall(struct SyscallDispatch* sd, uint32_t flags, u
 
 static void executeInjectedSyscall68k(struct SyscallDispatch* sd, uint32_t flags,
                                       uint16_t syscall) {
-    struct ArmCpu* cpu = socGetCpu(sd->soc);
-    struct NAND* nand = socGetNand(sd->soc);
+    struct ArmCpu* cpu = sd->soc->GetCpu();
+    struct NAND* nand = sd->soc->GetNand();
     bool deadMansSwitchSaved = sd->deadMansSwitch;
 
     cpuStartInjectedSyscall68k(cpu, syscall);
@@ -255,13 +254,12 @@ static ScratchState::Type nativeCallPushType(uint32_t flags) {
 
 uint16_t syscall_SysSetAutoOffTime(struct SyscallDispatch* sd, uint32_t flags, uint32_t timeout) {
     const size_t nestLevel = pushState(sd, nativeCallPushType(flags));
-    uint32_t* registers = cpuGetRegisters(socGetCpu(sd->soc));
+    uint32_t* registers = cpuGetRegisters(sd->soc->GetCpu());
 
     registers[0] = timeout;
     executeInjectedSyscall(sd, flags, SYSCALL_SYS_SET_AUTO_OFF_TIME);
 
-    uint16_t err = registers[0];
-
+    const uint16_t err = registers[0];
     popState(sd, nestLevel);
 
     return err;
@@ -269,13 +267,12 @@ uint16_t syscall_SysSetAutoOffTime(struct SyscallDispatch* sd, uint32_t flags, u
 
 uint16_t syscall_MemPtrNew(struct SyscallDispatch* sd, uint32_t flags, uint32_t size) {
     const size_t nestLevel = pushState(sd, nativeCallPushType(flags));
-    uint32_t* registers = cpuGetRegisters(socGetCpu(sd->soc));
+    uint32_t* registers = cpuGetRegisters(sd->soc->GetCpu());
 
     registers[0] = size;
     executeInjectedSyscall(sd, flags, SYSCALL_MEM_PTR_NEW);
 
-    uint16_t err = registers[0];
-
+    const uint16_t err = registers[0];
     popState(sd, nestLevel);
 
     return err;
@@ -283,13 +280,12 @@ uint16_t syscall_MemPtrNew(struct SyscallDispatch* sd, uint32_t flags, uint32_t 
 
 uint16_t syscall_MemPtrFree(struct SyscallDispatch* sd, uint32_t flags, uint32_t ptr) {
     const size_t nestLevel = pushState(sd, nativeCallPushType(flags));
-    uint32_t* registers = cpuGetRegisters(socGetCpu(sd->soc));
+    uint32_t* registers = cpuGetRegisters(sd->soc->GetCpu());
 
     registers[0] = ptr;
     executeInjectedSyscall(sd, flags, SYSCALL_MEM_CHUNK_FREE);
 
-    uint16_t err = registers[0];
-
+    const uint16_t err = registers[0];
     popState(sd, nestLevel);
 
     return err;
@@ -298,15 +294,30 @@ uint16_t syscall_MemPtrFree(struct SyscallDispatch* sd, uint32_t flags, uint32_t
 uint16_t syscall_FtrGet(struct SyscallDispatch* sd, uint32_t flags, uint32_t creator,
                         uint16_t ftrNum, uint32_t valueP) {
     const size_t nestLevel = pushState(sd, nativeCallPushType(flags));
-    uint32_t* registers = cpuGetRegisters(socGetCpu(sd->soc));
+    uint32_t* registers = cpuGetRegisters(sd->soc->GetCpu());
 
     registers[0] = creator;
     registers[1] = ftrNum;
     registers[2] = valueP;
     executeInjectedSyscall(sd, flags, SYSCALL_FTR_GET);
 
-    uint16_t err = registers[0];
+    const uint16_t err = registers[0];
+    popState(sd, nestLevel);
 
+    return err;
+}
+
+uint16_t syscall_FtrSet(struct SyscallDispatch* sd, uint32_t flags, uint32_t creator,
+                        uint16_t ftrNum, uint32_t value) {
+    const size_t nestLevel = pushState(sd, nativeCallPushType(flags));
+    uint32_t* registers = cpuGetRegisters(sd->soc->GetCpu());
+
+    registers[0] = creator;
+    registers[1] = ftrNum;
+    registers[2] = value;
+    executeInjectedSyscall(sd, flags, SYSCALL_FTR_SET);
+
+    const uint16_t err = registers[0];
     popState(sd, nestLevel);
 
     return err;
@@ -317,13 +328,13 @@ static uint32_t syscall68k(struct SyscallDispatch* sd, uint32_t flags, uint16_t 
     const size_t nestLevel = pushState(
         sd, (flags & SC_EXECUTE_FULL) ? ScratchState::Type::pace : ScratchState::Type::full);
 
-    if (flags & SC_EXECUTE_FULL) socSuspendTimerInterrupts(sd->soc, true);
+    if (flags & SC_EXECUTE_FULL) sd->soc->SuspendTimerInterrupts(true);
 
     setupStack();
     executeInjectedSyscall68k(sd, flags, syscall);
     const uint32_t result = returnPtr ? paceGetAreg(0) : paceGetDreg(0);
 
-    if (flags & SC_EXECUTE_FULL) socSuspendTimerInterrupts(sd->soc, false);
+    if (flags & SC_EXECUTE_FULL) sd->soc->SuspendTimerInterrupts(false);
 
     popState(sd, nestLevel);
 
@@ -452,10 +463,10 @@ uint16_t syscall68k_EvtEnqueueKey(struct SyscallDispatch* sd, uint32_t flags, ui
 
 bool syscallDispatchEnqueueKey(struct SyscallDispatch* sd, uint16_t key) {
     if (sd->nestLevel > 0 ||
-        !systemStateIsUiInitialized(socGetSystemState(sd->soc)))
+        !systemStateIsUiInitialized(sd->soc->GetSystemState()))
         return false;
 
-    if (!cpuIsModePace(socGetCpu(sd->soc))) {
+    if (!cpuIsModePace(sd->soc->GetCpu())) {
         if (sd->nativeKeyPending) return false;
         sd->nativeKey = key;
         sd->nativeKeyPending = true;

@@ -1,5 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
+import { deviceDimensions } from '@common/helper/deviceProperties';
 import { DeviceId } from '@common/model/DeviceId';
+import { Dimensions, ScreenSize } from '@common/model/Dimensions';
 import { EmulationStatisticsUarm } from '@common/model/EmulationStatistics';
 import { SnapshotStatistics } from '@common/model/SnapshotStatistics';
 import { Executor } from '@common/service/AbstractEmulationService';
@@ -199,6 +201,8 @@ export class EngineUarmImpl implements EngineUarm {
     async openSession(
         rom: Uint8Array,
         device: DeviceId,
+        screenSize: ScreenSize | undefined,
+        ramSize: number,
         nand?: Uint8Array,
         memory?: Uint8Array,
         state?: Uint8Array,
@@ -214,10 +218,12 @@ export class EngineUarmImpl implements EngineUarm {
                 ? [new Uint8Array(this.card.data.buffer), this.card.key]
                 : undefined;
 
+        this.dimensions = deviceDimensions(device, screenSize);
+
         if (
             !(await this.rpcHost.call(
                 'openSession',
-                { rom, nand, memory, state, card },
+                { rom, screenSize: this.dimensions.screenSize, ramSize, nand, memory, state, card },
                 [
                     rom.buffer,
                     nand?.buffer,
@@ -277,11 +283,21 @@ export class EngineUarmImpl implements EngineUarm {
     }
 
     blitFrame(canvas: HTMLCanvasElement): void {
-        if (!this.pendingFrame) return;
+        if (!this.pendingFrame || !this.dimensions) return;
 
-        const imageData = new ImageData(new Uint8ClampedArray(this.pendingFrame), 320);
+        const imageData = new ImageData(new Uint8ClampedArray(this.pendingFrame), this.dimensions.width);
 
-        canvas.getContext('2d')?.putImageData(imageData, 0, 0);
+        canvas
+            .getContext('2d')
+            ?.putImageData(
+                imageData,
+                0,
+                this.firstDirtyLine,
+                0,
+                0,
+                this.dimensions.width,
+                this.lastDirtyLine - this.firstDirtyLine + 1,
+            );
 
         this.returnPendingFrame();
     }
@@ -420,6 +436,8 @@ export class EngineUarmImpl implements EngineUarm {
                 if (message.frame && message.lcdEnabled) {
                     this.returnPendingFrame();
                     this.pendingFrame = message.frame;
+                    this.firstDirtyLine = message.firstDirtyLine;
+                    this.lastDirtyLine = message.lastDirtyLine;
 
                     this.newFrameEvent.dispatch();
                 } else if (!message.lcdEnabled && (lcdWasEnabled ?? true)) {
@@ -468,12 +486,15 @@ export class EngineUarmImpl implements EngineUarm {
     snapshotDoneEvent = new Event<SnapshotStatistics>();
 
     private deviceId: DeviceId | undefined;
+    private dimensions: Dimensions | undefined;
     private running = false;
 
     private currentIps = 0;
     private currentIpsMax = 0;
 
     private pendingFrame: ArrayBuffer | undefined;
+    private firstDirtyLine = 0;
+    private lastDirtyLine = 0;
 
     private card: Card = { state: CardState.none };
 

@@ -1,9 +1,15 @@
 #include "SdlRenderer.h"
 
+#include <cstdint>
+#include <cstdio>
+
 #include "SDL_image.h"
+#include "SDL_render.h"
 #include "Silkscreen.h"
 
 namespace {
+    constexpr uint32_t FLUSH_PIPELNE_FRAMES = 3;
+
     SDL_Texture* loadSilkscreen(SDL_Renderer* renderer) {
         SDL_RWops* rwops = SDL_RWFromConstMem((const void*)silkscreenPng_data, silkscreenPng_len);
         SDL_Surface* surface = IMG_LoadPNG_RW(rwops);
@@ -17,10 +23,13 @@ namespace {
     }
 }  // namespace
 
-SdlRenderer::SdlRenderer(SDL_Window* window, SoC* soc, int scale, Rotation rotation)
-    : window(window), soc(soc), scale(scale), rotation(rotation) {
-    deviceGetDisplayConfiguration(socGetDeviceType(soc), &displayConfiguration);
-
+SdlRenderer::SdlRenderer(SDL_Window* window, SoC* soc, int scale,
+                         DisplayConfiguration& displayConfiguration, Rotation rotation)
+    : window(window),
+      soc(soc),
+      scale(scale),
+      rotation(rotation),
+      displayConfiguration(displayConfiguration) {
     int windowHeight, windowWidth;
     SDL_GetWindowSize(window, &windowWidth, &windowHeight);
 
@@ -37,7 +46,10 @@ SdlRenderer::SdlRenderer(SDL_Window* window, SoC* soc, int scale, Rotation rotat
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0xff);
     SDL_RenderClear(renderer);
 
-    frameTexture =
+    frameTexture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_TARGET,
+                                     displayConfiguration.width, displayConfiguration.height);
+
+    intermediateTexture =
         SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING,
                           displayConfiguration.width, displayConfiguration.height);
 
@@ -59,27 +71,52 @@ SdlRenderer::~SdlRenderer() {
 
 void SdlRenderer::Draw(bool forceRedraw) {
     const bool wasLcdEnabled = lcdEnabled;
-    lcdEnabled = socLcdEnabled(soc);
+    lcdEnabled = soc->LcdEnabled();
 
-    const uint32_t* frame = socGetPendingFrame(soc);
-    if (!frame && !forceRedraw && lcdEnabled == wasLcdEnabled) return;
+    uint32_t firstDirtyLine, lastDirtyLine;
+    uint32_t* frame = soc->GetPendingFrame(firstDirtyLine, lastDirtyLine);
+
+    if (!frame && !forceRedraw && lcdEnabled == wasLcdEnabled &&
+        flushPipelineCounter++ >= FLUSH_PIPELNE_FRAMES)
+        return;
+    if (frame || forceRedraw || lcdEnabled != wasLcdEnabled) flushPipelineCounter = 0;
+
+    frame += firstDirtyLine * displayConfiguration.width;
 
     if (frame) {
         uint8_t* pixels;
         int pitch;
-        SDL_LockTexture(frameTexture, NULL, (void**)&pixels, &pitch);
+        SDL_LockTexture(intermediateTexture, NULL, (void**)&pixels, &pitch);
+
+        pixels += firstDirtyLine * pitch;
 
         if (pitch == 4 * displayConfiguration.width) {
-            memcpy(pixels, frame, 4 * displayConfiguration.width * displayConfiguration.height);
+            memcpy(pixels, frame,
+                   4 * displayConfiguration.width * (lastDirtyLine - firstDirtyLine + 1));
         } else {
-            for (int y = 0; y < displayConfiguration.height; y++) {
+            for (uint32_t y = firstDirtyLine; y < lastDirtyLine; y++) {
                 memcpy(pixels, frame, 4 * displayConfiguration.width);
                 frame += displayConfiguration.width;
                 pixels += pitch;
             }
         }
 
-        SDL_UnlockTexture(frameTexture);
+        SDL_UnlockTexture(intermediateTexture);
+
+        SDL_Rect rect = {.x = 0,
+                         .y = static_cast<int>(firstDirtyLine),
+                         .w = displayConfiguration.width,
+                         .h = static_cast<int>(lastDirtyLine - firstDirtyLine + 1)};
+
+        if (!frameTextureValid) {
+            SDL_SetRenderDrawColor(renderer, 0xff, 0xff, 0xff, 0xff);
+            SDL_RenderClear(renderer);
+        }
+
+        SDL_SetRenderTarget(renderer, frameTexture);
+        SDL_RenderCopyEx(renderer, intermediateTexture, &rect, &rect, 0, nullptr, SDL_FLIP_NONE);
+        SDL_SetRenderTarget(renderer, nullptr);
+
         frameTextureValid = true;
     }
 
@@ -134,12 +171,12 @@ void SdlRenderer::Draw(bool forceRedraw) {
 
     SDL_RenderPresent(renderer);
 
-    socResetPendingFrame(soc);
+    soc->ResetPendingFrame();
 }
 
 bool SdlRenderer::SaveScreenshot(const char* path) {
     Draw(true);
-    uint32_t* frame = socGetCurrentFrame(soc);
+    uint32_t* frame = soc->GetCurrentFrame();
 
     SDL_Surface* surface = SDL_CreateRGBSurfaceWithFormatFrom(
         frame, displayConfiguration.width, displayConfiguration.height, 32,

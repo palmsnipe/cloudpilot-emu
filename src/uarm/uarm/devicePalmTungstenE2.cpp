@@ -6,6 +6,7 @@
 #include "ac97dev_WM9712L.h"
 #include "cputil.h"
 #include "device.h"
+#include "device_type5.h"
 #include "memory_buffer.h"
 #include "mmiodev_DirectNAND.h"
 #include "pxa270_KPC.h"
@@ -109,7 +110,7 @@ struct Device {
     struct WM9712L *wm9712L;
     struct DirectNAND *nand;
     struct Bcm2035 *bcm2035;
-    struct SocGpio *gpio;
+    struct PxaGpio *gpio;
     struct ArmRam *weirdBusAccess;
     struct MemoryBuffer weirdBusBuffer;
     struct PxaKpc *kpc;
@@ -142,9 +143,13 @@ uint32_t deviceGetDefaultRamSize(enum DeviceType5 type) {
 
 bool deviceSupportsRamSize(uint32_t size) { return size == (16ul << 20) || size == (32ul << 20); }
 
+enum RamTermination deviceGetRamTerminationStyle(void) { return RamTerminationMirror; }
+
 enum RamTermination deviceGetRamTerminationStyle(enum DeviceType5 type) {
     return RamTerminationMirror;
 }
+
+uint_fast8_t deviceGetSocRev(void) { return 0; }
 
 uint_fast8_t deviceGetSocRev(enum DeviceType5 type) {
     return type == deviceTypeZire72 || type == deviceTypeTX ? 2 : 0;
@@ -238,9 +243,9 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
     if (type == deviceTypeZire72) {
         if (!keypadAddGpioKey(kp, keyIdPower, 0, false)) ERR("Cannot init power key\n");
 
-        socGpioSetState(sp->gpio, 1, true);   // reset button
-        socGpioSetState(sp->gpio, 14, true);  // no SD card
-        socGpioSetState(sp->gpio, 37, true);  // no manufacturing test rig
+        pxaGpioSetState(sp->gpio, 1, true);   // reset button
+        pxaGpioSetState(sp->gpio, 14, true);  // no SD card
+        pxaGpioSetState(sp->gpio, 37, true);  // no manufacturing test rig
 
         wm9712LsetAuxVoltage(dev->wm9712L, WM9712LauxPinBmon, 4200 / 3);
         sp->nand = nullptr;
@@ -250,13 +255,13 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
     if (type == deviceTypeTX) {
         if (!keypadAddGpioKey(kp, keyIdPower, 0, false)) ERR("Cannot init power key\n");
 
-        socGpioSetState(sp->gpio, 0, true);   // battery high
-        socGpioSetState(sp->gpio, 1, true);   // reset button
-        socGpioSetState(sp->gpio, 10, true);  // no HotSync button
-        socGpioSetState(sp->gpio, 12, true);  // external power connected
-        socGpioSetState(sp->gpio, 14, true);  // no SD card
-        socGpioSetState(sp->gpio, 37, true);  // no manufacturing test rig
-        socGpioSetState(sp->gpio, 90, true);  // no USB cable
+        pxaGpioSetState(sp->gpio, 0, true);   // battery high
+        pxaGpioSetState(sp->gpio, 1, true);   // reset button
+        pxaGpioSetState(sp->gpio, 10, true);  // no HotSync button
+        pxaGpioSetState(sp->gpio, 12, true);  // external power connected
+        pxaGpioSetState(sp->gpio, 14, true);  // no SD card
+        pxaGpioSetState(sp->gpio, 37, true);  // no manufacturing test rig
+        pxaGpioSetState(sp->gpio, 90, true);  // no USB cable
 
         wm9712LsetAuxVoltage(dev->wm9712L, WM9712LauxPinBmon, 4200 / 3);
         sp->nand = directNandGetNand(dev->nand);
@@ -287,16 +292,16 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
 
     sp->gpio = sp->gpio;
 
-    socGpioSetState(sp->gpio, 1, true);  // reset button
+    pxaGpioSetState(sp->gpio, 1, true);  // reset button
 
-    socGpioSetState(sp->gpio, 4,
+    pxaGpioSetState(sp->gpio, 4,
                     true);  // not in cradle (also prevents FIQ wtchdog from firing after 5 sec)
 
-    socGpioSetState(sp->gpio, 40, true);  // no hotsync button pressed [??]
+    pxaGpioSetState(sp->gpio, 40, true);  // no hotsync button pressed [??]
 
-    socGpioSetState(sp->gpio, 12, false);  // no headphones [??]
+    pxaGpioSetState(sp->gpio, 12, false);  // no headphones [??]
 
-    socGpioSetState(sp->gpio, 52, true);  // no manufacturing test mode please
+    pxaGpioSetState(sp->gpio, 52, true);  // no manufacturing test mode please
 
     wm9712LsetAuxVoltage(dev->wm9712L, WM9712LauxPinBmon, 4200 / 3);  // main battery is 4.2V
 
@@ -312,9 +317,6 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
     }
 
     sp->nand = directNandGetNand(dev->nand);
-
-    struct DeviceDisplayConfiguration displayConfiguration;
-    deviceGetDisplayConfiguration(type, &displayConfiguration);
 
     return dev;
 }
@@ -354,18 +356,6 @@ void deviceKey(struct Device *dev, uint32_t key, bool down) {
     }
 }
 
-void deviceGetDisplayConfiguration(enum DeviceType5 deviceType,
-                                   struct DeviceDisplayConfiguration *displayConfiguration) {
-    displayConfiguration->width = 320;
-
-    if (deviceType == deviceTypeFrankenE2 || deviceType == deviceTypeTX) {
-        displayConfiguration->height = 480;
-        displayConfiguration->graffitiHeight = 0;
-    } else {
-        displayConfiguration->height = 320;
-        displayConfiguration->graffitiHeight = 120;
-    }
-}
 
 bool deviceTaskRequired(struct Device *dev, uint32_t tier) {
     if (tier == DEVICE_PERIODIC_TIER0) {
@@ -386,7 +376,7 @@ void deviceSetMicQueue(struct Device *dev, struct AudioQueue *micQueue) {
 bool deviceI2sConnected() { return false; }
 
 void deviceSetSdCardInserted(struct Device *dev, bool inserted) {
-    socGpioSetState(dev->gpio,
+    pxaGpioSetState(dev->gpio,
                     dev->type == deviceTypeZire72 || dev->type == deviceTypeTX ? 14 : 10,
                     !inserted);
 }

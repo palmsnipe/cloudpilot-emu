@@ -1,8 +1,10 @@
 import { Cloudpilot, SessionImage } from '@common/bridge/Cloudpilot';
 import { Engine } from '@common/engine/Engine';
 import { SnapshotContainer } from '@common/engine/Snapshot';
+import { engineType } from '@common/helper/deviceProperties';
 import { SchedulerKind } from '@common/helper/scheduler';
 import { DeviceId } from '@common/model/DeviceId';
+import { ScreenSize } from '@common/model/Dimensions';
 import { AbstractEmulationService, Executor } from '@common/service/AbstractEmulationService';
 import { Session } from '@embedded/model/Session';
 import { Mutex } from 'async-mutex';
@@ -28,6 +30,8 @@ export class EmbeddedEmulationService extends AbstractEmulationService {
         nand: Uint8Array | undefined,
         device: DeviceId,
         session: Session,
+        ramSize?: number,
+        screenSize?: ScreenSize,
     ): Promise<boolean> =>
         this.mutex.runExclusive(async () => {
             if (this.isRunning()) {
@@ -35,7 +39,15 @@ export class EmbeddedEmulationService extends AbstractEmulationService {
                 this.session = undefined;
             }
 
-            if (await this.openSession(rom, device, nand)) {
+            if (
+                await this.openSession(
+                    rom,
+                    device,
+                    screenSize,
+                    ramSize ?? (await this.ramSizeForRom(device, rom)),
+                    nand,
+                )
+            ) {
                 this.setSession(session);
                 return true;
             }
@@ -54,6 +66,8 @@ export class EmbeddedEmulationService extends AbstractEmulationService {
                 await this.openSession(
                     sessionImage.rom,
                     sessionImage.deviceId,
+                    sessionImage.screenSize,
+                    sessionImage.ramSize,
                     sessionImage.nand,
                     sessionImage.memory,
                     sessionImage.savestate,
@@ -123,6 +137,21 @@ export class EmbeddedEmulationService extends AbstractEmulationService {
     private setSession(session: Session) {
         this.session = session;
         this.syncSettings();
+    }
+
+    private async ramSizeForRom(device: DeviceId, rom: Uint8Array): Promise<number> {
+        const cloudpilot = await this.cloudpilotPromise;
+
+        if (engineType(device) === 'cloudpilot') {
+            return cloudpilot.minRamForDevice(device);
+        } else {
+            const romInfo = cloudpilot.getRomInfo(rom);
+            if (romInfo?.engine !== 'uarm') {
+                throw new Error(`invalid ROM for device ${this.deviceId}`);
+            }
+
+            return romInfo.recommendedRamSize;
+        }
     }
 
     private session: Session | undefined;

@@ -5,6 +5,9 @@
 .deps-emcc
 .deps-test
 
+.cache
+compile_commands.json*
+
 src/**/*.js
 src/**/*.wasm
 
@@ -42,3 +45,5 @@ Makefile.local
 __pycache__
 .vscode/.ropeproject
 .mypy_cache
+
+out

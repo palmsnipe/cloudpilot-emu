@@ -11,8 +11,9 @@ import {
 import { Router } from '@angular/router';
 import helpUrl from '@assets/doc/sessions.md';
 import { isIOS, isIOSNative } from '@common/helper/browser';
-import { nandSize } from '@common/helper/deviceProperties';
+import { deviceDimensions, nandSize, selectableRamSizes, selectableScreenSizes } from '@common/helper/deviceProperties';
 import { DeviceId } from '@common/model/DeviceId';
+import { ScreenSize } from '@common/model/Dimensions';
 import { SessionMetadata } from '@common/model/SessionMetadata';
 import { ModalController, PopoverController } from '@ionic/angular';
 
@@ -112,14 +113,31 @@ export class SessionsPage implements DragDropClient, OnInit {
 
         if (abort) return;
 
-        await this.loaderService.showWhile(() => this.sessionService.deleteSession(session), 'Deleting...');
+        await this.loaderService.showWhile(async () => {
+            if (this.emulationContext.session()?.id === session.id) {
+                await this.emulationService.stop();
+            }
+
+            await this.sessionService.deleteSession(session);
+        }, 'Deleting...');
     }
 
     @debounce()
     async editSession(session: Session): Promise<void> {
         const settings = settingsFromSession(session);
+        const screenSize = session.screenSize ?? deviceDimensions(session.device).screenSize;
 
-        if ((await this.editSettings(settings, session.device)) !== undefined) {
+        if (
+            (await this.editSettings(
+                settings,
+                session.device,
+                screenSize,
+                session.ram,
+                undefined,
+                selectableScreenSizes(session.device) !== undefined ? [screenSize] : undefined,
+                selectableRamSizes(session.device) !== undefined ? [session.ram] : undefined,
+            )) !== undefined
+        ) {
             await this.sessionService.updateSession(mergeSettings(session, settings));
         }
     }
@@ -358,7 +376,19 @@ export class SessionsPage implements DragDropClient, OnInit {
                 name: this.disambiguateSessionName(sessionImage.metadata?.name ?? file.name),
             };
 
-            if ((await this.editSettings(settings, sessionImage.deviceId)) !== undefined) {
+            const screenSize = sessionImage.screenSize ?? deviceDimensions(sessionImage.deviceId).screenSize;
+
+            if (
+                (await this.editSettings(
+                    settings,
+                    sessionImage.deviceId,
+                    screenSize,
+                    sessionImage.ramSize >>> 20,
+                    undefined,
+                    selectableScreenSizes(sessionImage.deviceId) !== undefined ? [screenSize] : undefined,
+                    selectableRamSizes(sessionImage.deviceId) !== undefined ? [sessionImage.ramSize >>> 20] : undefined,
+                )) !== undefined
+            ) {
                 const session = await this.sessionService.addSessionFromImage(sessionImage, settings);
 
                 this.lastSessionTouched = session.id;
@@ -381,17 +411,34 @@ export class SessionsPage implements DragDropClient, OnInit {
                 name: this.disambiguateSessionName(file.name),
             };
 
-            const [device, nand] =
-                (await this.editSettings(
-                    settings,
-                    romInfo.supportedDevices[0],
-                    romInfo.supportedDevices,
-                    nandSize(romInfo.supportedDevices[0]),
-                    romInfo.engine === 'uarm' ? romInfo.needsNand : false,
-                )) ?? [];
+            const screenSizes = selectableScreenSizes(romInfo.supportedDevices[0]);
+            const ramSizes = selectableRamSizes(romInfo.supportedDevices[0]);
+            const ramSize = await this.nativeSupportService.ramSizeForDevice(romInfo.supportedDevices[0], content);
+            const defaultDevice = romInfo.supportedDevices[0];
 
-            if (device !== undefined) {
-                const session = await this.sessionService.addSessionFromRom(content, device, settings, nand);
+            const editSettingsResult = await this.editSettings(
+                settings,
+                defaultDevice,
+                screenSizes !== undefined ? deviceDimensions(defaultDevice).screenSize : undefined,
+                ramSize >>> 20,
+                romInfo.supportedDevices,
+                screenSizes,
+                ramSizes,
+                nandSize(defaultDevice),
+                romInfo.engine === 'uarm' ? romInfo.needsNand : false,
+            );
+
+            if (editSettingsResult !== undefined) {
+                const [device, screenSize, ramSizeMB, nand] = editSettingsResult;
+
+                const session = await this.sessionService.addSessionFromRom(
+                    content,
+                    device,
+                    screenSize,
+                    ramSizeMB,
+                    settings,
+                    nand,
+                );
 
                 this.lastSessionTouched = session.id;
             }
@@ -401,10 +448,14 @@ export class SessionsPage implements DragDropClient, OnInit {
     private editSettings(
         settings: SessionSettings,
         device: DeviceId,
+        screenSize?: ScreenSize,
+        ramSize?: number,
         availableDevices = [device],
+        availableScreenSizes?: Array<ScreenSize>,
+        availableRamSizes?: Array<number>,
         selectNandSize?: number,
         needsNand = false,
-    ): Promise<[DeviceId, Uint8Array | undefined] | undefined> {
+    ): Promise<[DeviceId, ScreenSize | undefined, number, Uint8Array | undefined] | undefined> {
         return new Promise((resolve) => {
             let modal: HTMLIonModalElement;
 
@@ -417,7 +468,16 @@ export class SessionsPage implements DragDropClient, OnInit {
                         availableDevices,
                         device,
                         selectNandSize,
-                        onSave: async (device: DeviceId, nand: Uint8Array | undefined) => {
+                        availableScreenSizes,
+                        screenSize,
+                        availableRamSizes,
+                        ramSize,
+                        onSave: async (
+                            device: DeviceId,
+                            screenSize: ScreenSize | undefined,
+                            ramSizeMB: number,
+                            nand: Uint8Array | undefined,
+                        ) => {
                             if (
                                 needsNand &&
                                 selectNandSize !== undefined &&
@@ -428,7 +488,7 @@ export class SessionsPage implements DragDropClient, OnInit {
                             }
 
                             void modal.dismiss();
-                            resolve([device, nand]);
+                            resolve([device, screenSize, ramSizeMB, nand]);
                         },
                         onCancel: () => {
                             void modal.dismiss();

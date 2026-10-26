@@ -2,10 +2,9 @@
 
 #include "vSD.h"
 
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include "cputil.h"
 #include "memory_buffer.h"

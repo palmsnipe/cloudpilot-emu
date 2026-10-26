@@ -9,27 +9,18 @@
 #include "pxa_IC.h"
 #include "vSD.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 struct PxaMmc;
 
-struct PxaMmc* pxaMmcInit(struct ArmMem* physMem, struct SocIc* ic, struct SocDma* dma,
+struct PxaMmc* pxaMmcInit(struct ArmMem* physMem, struct PxaIc* ic, struct PxaDma* dma,
                           bool pxa270);
 
 void pxaMmcInsert(struct PxaMmc* mmc, struct VSD* vsd);  // NULL also acceptable
 bool pxaMmcTakeActivity(struct PxaMmc* mmc);
-
-#ifdef __cplusplus
-}
 
 template <typename T>
 void pxaMmcSave(struct PxaMmc* mmc, T& savestate);
 
 template <typename T>
 void pxaMmcLoad(struct PxaMmc* mmc, T& loader);
-
-#endif
 
 #endif

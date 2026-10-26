@@ -3,12 +3,7 @@
 #ifndef _MEM_H_
 #define _MEM_H_
 
-#include <stdbool.h>
-#include <stdint.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
+#include <cstdint>
 
 struct ArmMem;
 
@@ -22,12 +17,12 @@ bool memRegionAdd(struct ArmMem* mem, uint32_t pa, uint32_t sz, ArmMemAccessF af
 bool memRegionAddRam(struct ArmMem* mem, uint32_t pa, uint32_t sz, ArmMemAccessF af, void* uD);
 bool memRegionAddRom(struct ArmMem* mem, uint32_t pa, uint32_t sz, ArmMemAccessF af, void* uD);
 
+template <int size, bool write>
+bool memAccess(struct ArmMem* mem, uint32_t addr, void* buf);
+
 bool memAccess(struct ArmMem* mem, uint32_t addr, uint_fast8_t size, bool write, void* buf);
 
-bool memInstructionFetch(struct ArmMem* mem, uint32_t addr, uint_fast8_t size, void* buf);
-
-#ifdef __cplusplus
-}
-#endif
+template <int size>
+bool memInstructionFetch(struct ArmMem* mem, uint32_t addr, void* buf);
 
 #endif

@@ -2,7 +2,9 @@ import { DbInstallResult, PalmButton } from '@common/bridge/Cloudpilot';
 import { BackupState, Uarm } from '@common/bridge/Uarm';
 import { BackupResult, FullState } from '@common/engine/Engine';
 import { EngineSettings } from '@common/engine/EngineSettings';
+import { deviceDimensions } from '@common/helper/deviceProperties';
 import { DeviceId } from '@common/model/DeviceId';
+import { Dimensions, ScreenSize } from '@common/model/Dimensions';
 import {
     StreamMessageClient,
     StreamMessageClientType,
@@ -20,6 +22,8 @@ interface TimesliceProperties {
     sizeSeconds: number;
     lcdEnabled: boolean;
     frame: ArrayBuffer | undefined;
+    firstDirtyLine: number;
+    lastDirtyLine: number;
 
     currentIps: number;
     currentIpsMax: number;
@@ -31,8 +35,8 @@ export interface SystemState {
 }
 
 const MAX_PCM_SUSPEND_MSEC = 500;
-
-type All<T> = { [P in keyof T]-?: T[P] };
+const MAX_PCM_BUFFERS_IN_FLIGHT = 5;
+const MAX_PCM_WAIT_FOR_BUFFER_MSEC = 5000;
 
 export class Emulator {
     constructor(
@@ -49,17 +53,14 @@ export class Emulator {
 
     openSession(
         rom: Uint8Array,
+        screenSize: ScreenSize,
+        ramSize: number,
         nand?: Uint8Array,
         memory?: Uint8Array,
         state?: Uint8Array,
         card?: [Uint8Array, string],
     ): boolean {
-        // This is a slight hack, but I see no cleaner way to do this. If the session is new, then
-        // memory will be undefined, and the logic in the app will default to
-        // RomInfo5::GetRecommendedRamSize . The default in Uarm::launch is the same, which is
-        // why this works.
-        const ramSize = memory ? (memory.length >= 32 << 20 ? 32 << 20 : 16 << 20) : undefined;
-
+        this.uarm.setScreenSize(screenSize);
         if (ramSize !== undefined) this.uarm.setRamSize(ramSize);
         if (nand) this.uarm.setNand(nand);
         if (memory) this.uarm.setMemory(memory);
@@ -72,7 +73,7 @@ export class Emulator {
 
         if (!this.uarm.launch(rom)) return false;
 
-        this.deviceId = this.uarm.getDevice();
+        this.dimensions = deviceDimensions(this.uarm.getDevice(), screenSize);
 
         this.pageTrackerMemory = new DirtyPageTracker(
             1024,
@@ -87,12 +88,15 @@ export class Emulator {
             },
         );
 
-        this.pageTrackerNand = new DirtyPageTracker(4224, (this.uarm.getNandSize() / 4224) | 0, 'nand', false, {
-            getData: () => this.uarm.getNandData(),
-            getDirtyPages: () => this.uarm.getNandDirtyPages(),
-            isDirty: () => this.uarm.isNandDirty(),
-            setDirty: (dirty) => this.uarm.setNandDirty(dirty),
-        });
+        const nandSize = this.uarm.getNandSize();
+        if (nandSize > 0) {
+            this.pageTrackerNand = new DirtyPageTracker(4224, (this.uarm.getNandSize() / 4224) | 0, 'nand', false, {
+                getData: () => this.uarm.getNandData(),
+                getDirtyPages: () => this.uarm.getNandDirtyPages(),
+                isDirty: () => this.uarm.isNandDirty(),
+                setDirty: (dirty) => this.uarm.setNandDirty(dirty),
+            });
+        }
 
         this.updatePageTrackerSd();
 
@@ -266,14 +270,14 @@ export class Emulator {
     getSdCardData(): Uint32Array | undefined {
         const data = this.uarm.getSdCardData();
 
-        return data ? new Uint32Array(data.buffer, data.byteOffset, data.byteLength).slice() : undefined;
+        return data ? new Uint32Array(data.buffer, data.byteOffset, data.byteLength >>> 2).slice() : undefined;
     }
 
-    getFullState(): All<FullState> {
+    getFullState(): FullState {
         return {
             rom: this.uarm.getRomData().slice(),
             memory: this.uarm.getMemoryData().slice(),
-            nand: this.uarm.getNandData().slice(),
+            nand: this.uarm.getNandSize() > 0 ? this.uarm.getNandData().slice() : undefined,
             savestate: this.uarm.saveState().slice(),
         };
     }
@@ -308,10 +312,10 @@ export class Emulator {
         if (!this.savestate) this.savestate = savestate.slice();
         else this.savestate.set(savestate);
 
-        if (!this.pageTrackerMemory || !this.pageTrackerNand) throw new Error('unreachable');
+        if (!this.pageTrackerMemory) throw new Error('unreachable');
 
         const snapshotMemory = this.pageTrackerMemory.takeSnapshot();
-        const snapshotNand = this.pageTrackerNand.takeSnapshot();
+        const snapshotNand = this.pageTrackerNand?.takeSnapshot();
         const snapshotSd = this.pageTrackerSd?.takeSnapshot();
 
         const now = Date.now();
@@ -331,7 +335,7 @@ export class Emulator {
 
         const transferrables = [
             ...this.pageTrackerMemory.getTransferables(),
-            ...this.pageTrackerNand.getTransferables(),
+            ...(this.pageTrackerNand?.getTransferables() ?? []),
             ...(this.pageTrackerSd?.getTransferables() ?? []),
             this.savestate.buffer,
         ];
@@ -341,7 +345,7 @@ export class Emulator {
 
     private returnSnapshotUnguarded(snapshot: UarmSnapshot, success: boolean): void {
         this.pageTrackerMemory?.returnSnapshot(success, snapshot.memory);
-        this.pageTrackerNand?.returnSnapshot(success, snapshot.nand);
+        if (this.pageTrackerNand && snapshot.nand) this.pageTrackerNand.returnSnapshot(success, snapshot.nand);
         if (this.pageTrackerSd && snapshot.sd) this.pageTrackerSd.returnSnapshot(success, snapshot.sd.snapshot);
 
         this.savestate = new Uint8Array(snapshot.savestate);
@@ -357,6 +361,10 @@ export class Emulator {
 
             this.dispatchPcmPortMessage({ type: StreamMessageHostType.flush });
             this.suspendPcm(false);
+
+            if (this.pcmWaitingForBuffersDrain) {
+                this.pcmLastBufferSentAt = performance.now();
+            }
         }
 
         if (!shoulBeRunning) {
@@ -407,17 +415,36 @@ export class Emulator {
         this.processSamples(sizeSeconds);
         this.updateSystemState();
 
+        const frame = this.getFrame();
+
         this.timesliceEvent.dispatch({
             sizeSeconds,
             lcdEnabled: this.uarm.isLcdEnabled(),
-            frame: this.backgrounded ? undefined : this.getFrame(),
+            frame,
+            firstDirtyLine: this.uarm.getFirstDirtyLine(),
+            lastDirtyLine: this.uarm.getLastDirtyLine(),
             currentIps: this.uarm.getCurrentIps(),
             currentIpsMax: this.uarm.getCurrentIpsMax(),
         });
     };
 
     private processSamples(timesliceSizeSeconds: number): void {
-        if (!this.pcmStreaming || this.settings.disableAudio) {
+        const now = performance.now();
+
+        if (this.pcmWaitingForBuffersDrain && now - this.pcmLastBufferSentAt >= MAX_PCM_WAIT_FOR_BUFFER_MSEC) {
+            this.pcmBuffersInFlight = 0;
+            this.pcmWaitingForBuffersDrain = false;
+        }
+
+        if (this.pcmBuffersInFlight >= MAX_PCM_BUFFERS_IN_FLIGHT) {
+            this.pcmWaitingForBuffersDrain = true;
+        }
+
+        if (this.pcmWaitingForBuffersDrain && this.pcmBuffersInFlight === 0) {
+            this.pcmWaitingForBuffersDrain = false;
+        }
+
+        if (!this.pcmStreaming || this.settings.disableAudio || this.pcmWaitingForBuffersDrain) {
             this.uarm.clearSampleQueue();
             return;
         }
@@ -441,6 +468,9 @@ export class Emulator {
             },
             [sampleBuffer.buffer],
         );
+
+        this.pcmLastBufferSentAt = now;
+        this.pcmBuffersInFlight++;
     }
 
     private updateSystemState(): void {
@@ -464,19 +494,25 @@ export class Emulator {
     }
 
     private getFrame(): ArrayBuffer | undefined {
-        const frame = this.uarm.getFrame(this.deviceId === DeviceId.frankene2 ? 480 : 320);
+        const frame = this.uarm.getFrame();
+
         if (!frame) return undefined;
 
+        const firstDirtyLine = this.uarm.getFirstDirtyLine();
+        const lastDirtyLine = this.uarm.getLastDirtyLine();
+
         let buffer: ArrayBuffer;
+        let array: Uint32Array;
 
         if (this.framePool.length === 0) {
-            buffer = frame.slice().buffer;
+            array = new Uint32Array(this.dimensions.width * this.dimensions.height);
+            buffer = array.buffer;
         } else {
-            const frameCopy = new Uint32Array(this.framePool.pop()!);
-            frameCopy.set(frame);
-
-            buffer = frameCopy.buffer;
+            buffer = this.framePool.pop()!;
+            array = new Uint32Array(buffer);
         }
+
+        array.set(frame.subarray(firstDirtyLine * this.dimensions.width, (lastDirtyLine + 1) * this.dimensions.width));
 
         this.uarm.resetFrame();
         return buffer;
@@ -494,22 +530,22 @@ export class Emulator {
     }
 
     private onPcmPortMessage = (e: MessageEvent): void => {
-        if (!this.pcmStreaming || this.settings.disableAudio) return;
-
         const message: StreamMessageClient = e.data;
         switch (message.type) {
             case StreamMessageClientType.resumePcm:
-                this.suspendPcm(false);
+                if (this.pcmStreaming && !this.settings.disableAudio) this.suspendPcm(false);
 
                 break;
 
             case StreamMessageClientType.suspendPcm:
-                this.uarm.suspendPcm(true);
+                if (this.pcmStreaming && !this.settings.disableAudio) this.uarm.suspendPcm(true);
 
                 break;
 
             case StreamMessageClientType.returnBuffer:
                 this.sampleBufferPool.push(message.buffer);
+                if (this.pcmBuffersInFlight > 0) this.pcmBuffersInFlight--;
+
                 break;
 
             default:
@@ -529,7 +565,7 @@ export class Emulator {
     private immediateHandle: number | undefined;
 
     private framePool: Array<ArrayBuffer> = [];
-    private deviceId = DeviceId.te2;
+    private dimensions: Dimensions = deviceDimensions(DeviceId.te2);
 
     private pageTrackerMemory: DirtyPageTracker | undefined;
     private pageTrackerNand: DirtyPageTracker | undefined;
@@ -544,6 +580,9 @@ export class Emulator {
     private pcmSuspended = false;
     private pcmSuspendedForMsec = 0;
     private sampleBufferPool: Array<ArrayBufferLike> = [];
+    private pcmBuffersInFlight = 0;
+    private pcmLastBufferSentAt = 0;
+    private pcmWaitingForBuffersDrain = false;
 
     private returnSnapshotCallbacks: Array<() => void> = [];
 

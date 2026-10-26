@@ -2,6 +2,7 @@ import { engineType } from '@common/helper/deviceProperties';
 import { loadImage, prerender } from '@common/helper/image';
 import { DeviceId } from '@common/model/DeviceId';
 import { DeviceOrientation } from '@common/model/DeviceOrientation';
+import { ScreenSize } from '@common/model/Dimensions';
 import { AbstractCanvasDisplayService } from '@common/service/AbstractCanvasDisplayService';
 import { PalmButton } from '@native/cloudpilot_web';
 import { Mutex } from 'async-mutex';
@@ -18,8 +19,12 @@ export class EmbeddedCanvasDisplayService extends AbstractCanvasDisplayService {
         this.dpadEnabled = dpad;
     }
 
-    initialize = (canvas?: HTMLCanvasElement, deviceId?: DeviceId, orientation?: DeviceOrientation) =>
-        this.mutex.runExclusive(() => this.initializeUnguarded(canvas, deviceId, orientation));
+    initialize = (
+        canvas?: HTMLCanvasElement,
+        deviceId?: DeviceId,
+        orientation?: DeviceOrientation,
+        screenSize?: ScreenSize,
+    ) => this.mutex.runExclusive(() => this.initializeUnguarded(canvas, deviceId, orientation, screenSize));
 
     updateOrientation(orientation: DeviceOrientation) {
         this.orientation = orientation;
@@ -58,6 +63,10 @@ export class EmbeddedCanvasDisplayService extends AbstractCanvasDisplayService {
 
     protected getDeviceId(): DeviceId {
         return this.deviceId;
+    }
+
+    protected getScreenSize(): ScreenSize | undefined {
+        return this.screenSize;
     }
 
     protected getOrientation(): DeviceOrientation {
@@ -101,9 +110,11 @@ export class EmbeddedCanvasDisplayService extends AbstractCanvasDisplayService {
         canvas?: HTMLCanvasElement,
         deviceId = this.deviceId,
         orientation = this.orientation,
+        screenSize = this.screenSize,
     ) {
         this.deviceId = deviceId;
         this.orientation = orientation;
+        this.screenSize = screenSize;
 
         const theCanvas = canvas || this.ctx?.canvas;
         if (theCanvas) {
@@ -123,6 +134,8 @@ export class EmbeddedCanvasDisplayService extends AbstractCanvasDisplayService {
     private gameModeIndicatorEnabled = true;
     private gameModeActive = false;
     private lastActiveButtons: Array<PalmButton> | undefined = undefined;
+
+    private screenSize: ScreenSize | undefined;
 
     private mutex = new Mutex();
 }

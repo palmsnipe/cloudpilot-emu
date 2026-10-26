@@ -1,24 +1,17 @@
 #ifndef _SYSCALL_DISPATCH_H_
 #define _SYSCALL_DISPATCH_H_
 
-#include <stdint.h>
-
-#include "SoC.h"
-
-#ifdef __cplusplus
-
-    #include <functional>
-
-extern "C" {
-#endif
+#include <cstdint>
+#include <functional>
 
 #define SC_EXECUTE_PURE 0
 #define SC_EXECUTE_FULL 1
 
 struct SyscallDispatch;
 struct ArmCpu;
+class SoC;
 
-struct SyscallDispatch* initSyscallDispatch(struct SoC* cpu);
+struct SyscallDispatch* initSyscallDispatch(class SoC* cpu);
 
 bool syscallDispatchInProgress(struct SyscallDispatch* sd);
 
@@ -44,6 +37,8 @@ uint16_t syscall_FtrGet(struct SyscallDispatch* sd, uint32_t flags, uint32_t cre
                         uint16_t ftrNum, uint32_t valueP);
 
 bool syscallDispatchEnqueueKey(struct SyscallDispatch* sd, uint16_t key);
+uint16_t syscall_FtrSet(struct SyscallDispatch* sd, uint32_t flags, uint32_t creator,
+                        uint16_t ftrNum, uint32_t value);
 
 uint32_t syscall68k_SysGetOsVersionString(struct SyscallDispatch* sd, uint32_t flags);
 uint32_t syscall68k_MemPtrNew(struct SyscallDispatch* sd, uint32_t flags, uint32_t size);
@@ -78,15 +73,10 @@ uint32_t syscall68k_GetResourcePointer(struct SyscallDispatch* sd, uint32_t data
                                        uint32_t databaseCreator, uint32_t resourceType,
                                        uint16_t resourceId);
 
-#ifdef __cplusplus
-}
-
 using M68kStub = std::function<void(struct ArmCpu*, uint32_t parameterBase,
                                     std::function<void()> deadMansSwitch)>;
 void syscallDispatchRegisterM68kStub(struct SyscallDispatch* sd, uint32_t trampoline,
                                      M68kStub stub);
 void syscallDispatchUnregisterM68kStub(struct SyscallDispatch* sd, uint32_t trampoline);
-
-#endif
 
 #endif  // _SYSCALL_DISPATCH_H_

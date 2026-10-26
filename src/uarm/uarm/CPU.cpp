@@ -2,15 +2,17 @@
 
 #include "CPU.h"
 
-#include <stdlib.h>
-#include <string.h>
-
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <unordered_map>
 
 #include "CPEndian.h"
 #include "MMU.h"
-#include "cp15.h"
+#include "MPU.h"
+#include "cp15mmu.h"
+#include "cp15mpu.h"
 #include "cputil.h"
 #include "gdbstub.h"
 #include "icache.h"
@@ -136,10 +138,19 @@ struct ArmCpu {
 
     uint32_t pid;  // for fcse
 
+    uint8_t memorySystemKind;
+    union {
+        struct ArmMmu *mmu;
+        struct ArmMpu *mpu;
+    } memorySystem;
+
     struct icache *ic;
-    struct ArmMmu *mmu;
     struct ArmMem *mem;
-    struct ArmCP15 *cp15;
+
+    union {
+        struct ArmCP15MMU *cp15mmu;
+        struct ArmCP15MPU *cp15mpu;
+    } cp15;
 
     struct PacePatch *pacePatch;
     uint32_t paceOffset;
@@ -413,7 +424,9 @@ static void cpuPrvHandleMemErr(struct ArmCpu *cpu, uint32_t addr, bool write, bo
         addr |= cpu->pid;
 #endif
 
-    cp15SetFaultStatus(cpu->cp15, addr, fsr);
+    if (cpu->memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
+        cp15MMUSetFaultStatus(cpu->cp15.cp15mmu, addr, fsr);
+    }
 
     if (instrFetch) {
         // handle prefetch abort (LR is addr of aborted instr + 4)
@@ -686,8 +699,8 @@ static FORCE_INLINE int32_t cpuPrvMedia_signedSaturate32(int32_t sign) {
     return (sign < 0) ? -0x80000000L : 0x7fffffffl;
 }
 
-template <int size>
-static FORCE_INLINE bool cpuPrvMemOpEx(struct ArmCpu *cpu, void *buf, uint32_t vaddr, bool write,
+template <int memorySystemKind, int size, bool write>
+static FORCE_INLINE bool cpuPrvMemOpEx(struct ArmCpu *cpu, void *buf, uint32_t vaddr,
                                        bool priviledged, uint_fast8_t *fsrP) {
     gdbStubReportMemAccess(cpu->debugStub, vaddr, size, write);
 
@@ -703,16 +716,27 @@ static FORCE_INLINE bool cpuPrvMemOpEx(struct ArmCpu *cpu, void *buf, uint32_t v
     if (vaddr < 0x02000000UL) vaddr |= cpu->pid;
 #endif
 
-    MMUTranslateResult translateResult = mmuTranslate(cpu->mmu, vaddr, priviledged, write);
+    uint32_t pa;
+    if constexpr (memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
+        MMUTranslateResult translateResult =
+            mmuTranslate(cpu->memorySystem.mmu, vaddr, priviledged, write);
 
-    if (!MMU_TRANSLATE_RESULT_OK(translateResult)) {
-        *fsrP = MMU_TRANSLATE_RESULT_FSR(translateResult);
-        return false;
+        if (!MMU_TRANSLATE_RESULT_OK(translateResult)) {
+            *fsrP = MMU_TRANSLATE_RESULT_FSR(translateResult);
+            return false;
+        }
+
+        pa = MMU_TRANSLATE_RESULT_PA(translateResult);
+    } else {
+        if (!MPU_TEST_RESULT_OK(mpuTestAddress(cpu->memorySystem.mpu, vaddr, priviledged, write))) {
+            *fsrP = 1;
+            return false;
+        }
+
+        pa = vaddr;
     }
 
-    uint32_t pa = MMU_TRANSLATE_RESULT_PA(translateResult);
-
-    bool ok = memAccess(cpu->mem, pa, size, write, buf);
+    bool ok = memAccess<size, write>(cpu->mem, pa, buf);
 
     if (!ok) {
         if (fsrP) *fsrP = 10;  // external abort on non-linefetch
@@ -723,14 +747,27 @@ static FORCE_INLINE bool cpuPrvMemOpEx(struct ArmCpu *cpu, void *buf, uint32_t v
     return true;
 }
 
+template <int size, bool write>
+static FORCE_INLINE bool cpuPrvMemOpExGeneric(struct ArmCpu *cpu, void *buf, uint32_t vaddr,
+                                              bool priviledged, uint_fast8_t *fsrP) {
+    if (cpu->memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
+        return cpuPrvMemOpEx<ARM_MEMORY_SYSTEM_MMU, size, write>(cpu, buf, vaddr, priviledged,
+                                                                 fsrP);
+    } else {
+        return cpuPrvMemOpEx<ARM_MEMORY_SYSTEM_MPU, size, write>(cpu, buf, vaddr, priviledged,
+                                                                 fsrP);
+    }
+}
+
 // for internal use
-template <int size>
-static FORCE_INLINE bool cpuPrvMemOp(struct ArmCpu *cpu, void *buf, uint32_t vaddr, bool write,
+template <int memorySystemKind, int size, bool write>
+static FORCE_INLINE bool cpuPrvMemOp(struct ArmCpu *cpu, void *buf, uint32_t vaddr,
                                      bool priviledged, uint_fast8_t *fsrP) {
 #ifdef __EMSCRIPTEN__
-    return cpuPrvMemOpEx<size>(cpu, buf, vaddr, write, priviledged, fsrP);
+    return cpuPrvMemOpEx<memorySystemKind, size, write>(cpu, buf, vaddr, priviledged, fsrP);
 #else
-    if (cpuPrvMemOpEx<size>(cpu, buf, vaddr, write, priviledged, fsrP)) return true;
+    if (cpuPrvMemOpEx<memorySystemKind, size, write>(cpu, buf, vaddr, priviledged, fsrP))
+        return true;
 
     fprintf(stderr, "%c of %u bytes to 0x%08lx failed!\n", (int)(write ? 'W' : 'R'), (unsigned)size,
             (unsigned long)vaddr);
@@ -741,112 +778,68 @@ static FORCE_INLINE bool cpuPrvMemOp(struct ArmCpu *cpu, void *buf, uint32_t vad
 #endif
 }
 
-static FORCE_INLINE bool cpuPrvMemOpWord(struct ArmCpu *cpu, uint32_t *value, uint32_t vaddr,
-                                         bool write, bool priviledged, uint_fast8_t *fsrP) {
-    const uint_fast8_t rotation = (vaddr & 3) * 8;
-    if (!rotation || cp15AlignmentFaultsEnabled(cpu->cp15))
-        return cpuPrvMemOp<4>(cpu, value, vaddr, write, priviledged, fsrP);
+// for internal use
+template <int size, bool write>
+static FORCE_INLINE bool cpuPrvMemOpGeneric(struct ArmCpu *cpu, void *buf, uint32_t vaddr,
+                                            bool priviledged, uint_fast8_t *fsrP) {
+#ifdef __EMSCRIPTEN__
+    return cpuPrvMemOpExGeneric<size, write>(cpu, buf, vaddr, priviledged, fsrP);
+#else
+    if (cpuPrvMemOpExGeneric<size, write>(cpu, buf, vaddr, priviledged, fsrP)) return true;
 
-    if (!cpuPrvMemOp<4>(cpu, value, vaddr & ~3UL, write, priviledged, fsrP)) return false;
+    fprintf(stderr, "%c of %u bytes to 0x%08lx failed!\n", (int)(write ? 'W' : 'R'), (unsigned)size,
+            (unsigned long)vaddr);
 
-    if (!write) *value = cpuPrvROR(*value, rotation);
-    return true;
+    gdbStubDebugBreakRequested(cpu->debugStub);
+
+    return false;
+#endif
 }
 
 // for external use
 bool cpuMemOpExternal(struct ArmCpu *cpu, void *buf, uint32_t vaddr, uint_fast8_t size,
                       bool write)  // for external use
 {
-    switch (size) {
-        case 1:
-            return cpuPrvMemOpEx<1>(cpu, buf, vaddr, write, true, NULL);
+    if (write) {
+        switch (size) {
+            case 1:
+                return cpuPrvMemOpExGeneric<1, true>(cpu, buf, vaddr, true, NULL);
 
-        case 2:
-            return cpuPrvMemOpEx<2>(cpu, buf, vaddr, write, true, NULL);
+            case 2:
+                return cpuPrvMemOpExGeneric<2, true>(cpu, buf, vaddr, true, NULL);
 
-        case 4:
-            return cpuPrvMemOpEx<4>(cpu, buf, vaddr, write, true, NULL);
+            case 4:
+                return cpuPrvMemOpExGeneric<4, true>(cpu, buf, vaddr, true, NULL);
 
-        case 8:
-            return cpuPrvMemOpEx<8>(cpu, buf, vaddr, write, true, NULL);
+            case 8:
+                return cpuPrvMemOpExGeneric<8, true>(cpu, buf, vaddr, true, NULL);
 
-        default:
-            ERR("invalid size %i\n", size);
+            default:
+                ERR("invalid size %i\n", size);
+        }
+    } else {
+        switch (size) {
+            case 1:
+                return cpuPrvMemOpExGeneric<1, false>(cpu, buf, vaddr, true, NULL);
+
+            case 2:
+                return cpuPrvMemOpExGeneric<2, false>(cpu, buf, vaddr, true, NULL);
+
+            case 4:
+                return cpuPrvMemOpExGeneric<4, false>(cpu, buf, vaddr, true, NULL);
+
+            case 8:
+                return cpuPrvMemOpExGeneric<8, false>(cpu, buf, vaddr, true, NULL);
+
+            default:
+                ERR("invalid size %i\n", size);
+        }
     }
 }
 
 void cpuInvalidateICacheRange(struct ArmCpu *cpu, uint32_t addr, uint32_t size) {
     icacheInvalRange(cpu->ic, addr, size);
 }
-
-#ifdef SUPPORT_AXIM_PRINTF
-static uint32_t cpuPrvAximSysPrintfGetParam(struct ArmCpu *cpu, uint32_t *atP) {
-    uint32_t at = *atP;
-
-    *atP += 4;
-
-    return cpuPrvMemOp(cpu, &at, at, 4, false, true, NULL) ? at : 0;
-}
-
-static void cpuPrvAximSysPrintf(struct ArmCpu *cpu) {
-    if (cpu->curInstrPC == 0x8006EE64UL) {
-        uint32_t a = cpu->regs[0] / 2, params = cpu->regs[1], ptr;
-        bool infmt = false;
-        uint16_t v;
-
-        while (cpuPrvMemOp(cpu, &v, a++ * 2, 2, false, true, NULL) && v) {
-            if (infmt) switch (v) {
-                    case '%':
-                        fprintf(stderr, "%%");
-                        infmt = false;
-                        break;
-
-                    case 'a':
-                        fprintf(stderr, "0x%08x", cpuPrvAximSysPrintfGetParam(cpu, &params));
-                        infmt = false;
-                        break;
-
-                    case '0' ... '9':
-                    case 'l':
-                    case '.':
-                        break;
-
-                    case 'd':
-                        fprintf(stderr, "%d", cpuPrvAximSysPrintfGetParam(cpu, &params));
-                        infmt = false;
-                        break;
-
-                    case 'u':
-                        fprintf(stderr, "%u", cpuPrvAximSysPrintfGetParam(cpu, &params));
-                        infmt = false;
-                        break;
-
-                    case 'x':
-                    case 'X':
-                        fprintf(stderr, "%x", cpuPrvAximSysPrintfGetParam(cpu, &params));
-                        infmt = false;
-                        break;
-
-                    case 's':
-                        ptr = cpuPrvAximSysPrintfGetParam(cpu, &params) / 2;
-                        while (cpuPrvMemOp(cpu, &v, ptr++ * 2, 2, false, true, NULL) && v)
-                            fprintf(stderr, "%c", v);
-                        infmt = false;
-                        break;
-
-                    default:
-                        fprintf(stderr, "unknown format modifier %%%c", v);
-                        infmt = false;
-                        break;
-                }
-            else if (v == '%')
-                infmt = true;
-            else
-                fprintf(stderr, "%c", v);
-        }
-    }
-}
-#endif
 
 static FORCE_INLINE uint64_t cpuPrv64FromHalves(uint64_t hi, uint32_t lo) {
     // better than shifting in almost all compilers
@@ -890,92 +883,25 @@ static void cpuPrvHandlePaceMemoryFault(struct ArmCpu *cpu) {
 
     paceGetMemeryFault(&addr, &wasWrite, &fsr);
     cpuPrvHandleMemErr(cpu, addr, wasWrite, false, fsr);
-}
 
-#ifdef SUPPORT_Z72_PRINTF
-static uint32_t cpuPrvZ72sysPrintfGetParam(struct ArmCpu *cpu, uint32_t *paramIdxP) {
-    uint32_t idx = (*paramIdxP)++, val;
-
-    if (idx < 4) return cpu->regs[idx];
-
-    idx -= 4;
-    cpuPrvMemOp(cpu, &val, cpu->regs[REG_NO_SP] + idx * 4, 4, false, true, NULL);
-
-    return val;
-}
-
-static void cpuPrvZ72sysPrintf(struct ArmCpu *cpu) {
-    if (cpu->curInstrPC == 0x200959BCUL) {
-        uint32_t a = cpu->regs[0], paramIdx = 1, ptr;
-        bool infmt = false;
-        char v;
-
-        while (cpuPrvMemOp(cpu, &v, a++, 1, false, true, NULL) && v) {
-            if (infmt) switch (v) {
-                    case '%':
-                        fprintf(stderr, "%%");
-                        infmt = false;
-                        break;
-
-                    case 'a':
-                        fprintf(stderr, "0x%08x", cpuPrvZ72sysPrintfGetParam(cpu, &paramIdx));
-                        infmt = false;
-                        break;
-
-                    case '0' ... '9':
-                    case 'l':
-                    case '.':
-                        break;
-
-                    case 'd':
-                        fprintf(stderr, "%d", cpuPrvZ72sysPrintfGetParam(cpu, &paramIdx));
-                        infmt = false;
-                        break;
-
-                    case 'u':
-                        fprintf(stderr, "%u", cpuPrvZ72sysPrintfGetParam(cpu, &paramIdx));
-                        infmt = false;
-                        break;
-
-                    case 'x':
-                    case 'X':
-                        fprintf(stderr, "%x", cpuPrvZ72sysPrintfGetParam(cpu, &paramIdx));
-                        infmt = false;
-                        break;
-
-                    case 's':
-                        ptr = cpuPrvZ72sysPrintfGetParam(cpu, &paramIdx);
-                        while (cpuPrvMemOp(cpu, &v, ptr++, 1, false, true, NULL) && v)
-                            fprintf(stderr, "%c", v);
-                        infmt = false;
-                        break;
-
-                    default:
-                        fprintf(stderr, "unknown format modifier %%%c", v);
-                        infmt = false;
-                        break;
-                }
-            else if (v == '%')
-                infmt = true;
-            else
-                fprintf(stderr, "%c", v);
-        }
-    }
-}
+#ifndef __EMSCRIPTEN__
+    fprintf(stderr, "memory fault in PACE %s at 0x%08x\n", wasWrite ? "writing" : "reading", addr);
 #endif
+}
 
-template <bool wasT>
+template <int memorySystemKind, bool wasT>
 static void execFn_noop(struct ArmCpu *cpu, uint32_t instr) {}
 
 // PACE entrypoint was called from ARM: regular invocation
+template <int memorySystemKind>
 static void execFn_paceEnter(struct ArmCpu *cpu, uint32_t instr) {
     uint_fast8_t fsr = 0;
 
     for (uint8_t reg : {REG_NO_LR, 11, 10, 9, 8, 7, 6, 5, 4, 0}) {
         cpu->regs[REG_NO_SP] -= 4;
 
-        if (!cpuPrvMemOp<4>(cpu, &cpu->regs[reg], cpu->regs[REG_NO_SP], true, cpu->privileged,
-                            &fsr))
+        if (!cpuPrvMemOp<memorySystemKind, 4, true>(cpu, &cpu->regs[reg], cpu->regs[REG_NO_SP],
+                                                    cpu->privileged, &fsr))
             return cpuPrvHandleMemErr(cpu, cpu->regs[REG_NO_SP], true, false, fsr);
     }
 
@@ -1015,16 +941,18 @@ static void execFn_paceResume(struct ArmCpu *cpu, uint32_t instr) {
 }
 
 // PACE was reentered after a callout
+template <int memorySystemKind>
 static void execFn_paceReturnFromCallout(struct ArmCpu *cpu, uint32_t instr) {
     uint_fast8_t fsr = 0;
 
     // restore r0 / state pointer from stack
-    if (!cpuPrvMemOp<4>(cpu, &cpu->regs[0], cpu->regs[REG_NO_SP], false, cpu->privileged, &fsr))
+    if (!cpuPrvMemOp<memorySystemKind, 4, false>(cpu, &cpu->regs[0], cpu->regs[REG_NO_SP],
+                                                 cpu->privileged, &fsr))
         return cpuPrvHandleMemErr(cpu, cpu->regs[REG_NO_SP], false, false, fsr);
 
     // restore r9 / dispatch table pointer from stack
-    if (!cpuPrvMemOp<4>(cpu, &cpu->regs[9], cpu->regs[REG_NO_SP] + 24, false, cpu->privileged,
-                        &fsr))
+    if (!cpuPrvMemOp<memorySystemKind, 4, false>(cpu, &cpu->regs[9], cpu->regs[REG_NO_SP] + 24,
+                                                 cpu->privileged, &fsr))
         return cpuPrvHandleMemErr(cpu, cpu->regs[REG_NO_SP] + 24, false, false, fsr);
 
     paceSetPriviledged(cpu->privileged);
@@ -1061,6 +989,7 @@ static void execFn_peephole_ADC_sdiv10(struct ArmCpu *cpu, uint32_t instr) {
     cpuPrvSetPC(cpu, cpuPrvGetRegNotPC(cpu, REG_NO_LR));
 }
 
+template <int memorySystemKind>
 static void execFn_peephole_ADC_memcpy(struct ArmCpu *cpu, uint32_t instr) {
     uint32_t src = cpuPrvGetRegNotPC(cpu, 1);
     uint32_t dest = cpuPrvGetRegNotPC(cpu, 0);
@@ -1071,7 +1000,11 @@ static void execFn_peephole_ADC_memcpy(struct ArmCpu *cpu, uint32_t instr) {
     icacheInvalRange(cpu->ic, dest, size);
 
     MemcpyResult result;
-    memcpy_armToArm(dest, src, size, cpu->privileged, cpu->mem, cpu->mmu, &result);
+    if constexpr (memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
+        memcpy_armToArm(dest, src, size, cpu->privileged, cpu->mem, cpu->memorySystem.mmu, &result);
+    } else {
+        memcpy_armToArm(dest, src, size, cpu->privileged, cpu->mem, cpu->memorySystem.mpu, &result);
+    }
 
     if (!result.ok) {
         cpuPrvHandleMemErr(cpu, result.faultAddr, result.wasWrite, false, result.fsr);
@@ -1080,7 +1013,7 @@ static void execFn_peephole_ADC_memcpy(struct ArmCpu *cpu, uint32_t instr) {
     }
 }
 
-template <bool wasT>
+template <int memorySystemKind, bool wasT>
 static void execFn_invalid(struct ArmCpu *cpu, uint32_t instr) {
     fprintf(stderr, "Invalid instr 0x%08lx seen at 0x%08lx with CPSR 0x%08lx\n",
             (unsigned long)instr, (unsigned long)cpu->curInstrPC,
@@ -1093,7 +1026,7 @@ static void execFn_invalid(struct ArmCpu *cpu, uint32_t instr) {
         uint32_t word = 0;
         uint_fast8_t fsr = 0;
         uint32_t address = cpu->curInstrPC + offset;
-        if (cpuPrvMemOp<4>(cpu, &word, address, false, cpu->privileged, &fsr))
+        if (cpuPrvMemOp<memorySystemKind, 4, false>(cpu, &word, address, cpu->privileged, &fsr))
             fprintf(stderr, " %08lx:%08lx", (unsigned long)address, (unsigned long)word);
     }
     fprintf(stderr, "\n");
@@ -1102,7 +1035,7 @@ static void execFn_invalid(struct ArmCpu *cpu, uint32_t instr) {
                     ARM_SR_MODE_UND | ARM_SR_I);
 }
 
-template <bool wasT, bool align2>
+template <int memorySystemKind, bool wasT, bool align2>
 static void execFn_b2thumb(struct ArmCpu *cpu, uint32_t instr) {
     uint32_t ea;
 
@@ -1119,7 +1052,7 @@ static void execFn_b2thumb(struct ArmCpu *cpu, uint32_t instr) {
     cpuPrvSetPC(cpu, ea);
 }
 
-template <bool wasT, bool two>
+template <int memorySystemKind, bool wasT, bool two>
 static void execFn_cp_mem2reg(struct ArmCpu *cpu, uint32_t instr) {
     uint32_t addBefore, addAfter;
     uint_fast8_t mode, cpNo;
@@ -1155,10 +1088,10 @@ static void execFn_cp_mem2reg(struct ArmCpu *cpu, uint32_t instr) {
     return;
 
 invalid_instr:
-    execFn_invalid<wasT>(cpu, instr);
+    execFn_invalid<memorySystemKind, wasT>(cpu, instr);
 }
 
-template <bool wasT, bool two>
+template <int memorySystemKind, bool wasT, bool two>
 static void execFn_cp_dp(struct ArmCpu *cpu, uint32_t instr) {
     uint_fast8_t cpNo;
 
@@ -1191,10 +1124,10 @@ static void execFn_cp_dp(struct ArmCpu *cpu, uint32_t instr) {
     return;
 
 invalid_instr:
-    execFn_invalid<wasT>(cpu, instr);
+    execFn_invalid<memorySystemKind, wasT>(cpu, instr);
 }
 
-template <bool wasT, int tag>
+template <int memorySystemKind, bool wasT, int tag>
 static void execFn_swb(struct ArmCpu *cpu, uint32_t instr) {
     uint32_t op1, ea, memVal32;
     bool ok;
@@ -1207,14 +1140,14 @@ static void execFn_swb(struct ArmCpu *cpu, uint32_t instr) {
         case 0:  // SWP
 
             ea = cpuPrvGetRegNotPC(cpu, (instr >> 16) & 0x0F);
-            ok = cpuPrvMemOp<4>(cpu, &memVal32, ea, false, cpu->privileged, &fsr);
+            ok = cpuPrvMemOp<memorySystemKind, 4, false>(cpu, &memVal32, ea, cpu->privileged, &fsr);
             if (!ok) {
                 cpuPrvHandleMemErr(cpu, ea, false, false, fsr);
                 return;
             }
             op1 = memVal32;
             memVal32 = cpuPrvGetRegNotPC(cpu, instr & 0x0F);
-            ok = cpuPrvMemOp<4>(cpu, &memVal32, ea, true, cpu->privileged, &fsr);
+            ok = cpuPrvMemOp<memorySystemKind, 4, true>(cpu, &memVal32, ea, cpu->privileged, &fsr);
             if (!ok) {
                 cpuPrvHandleMemErr(cpu, ea, true, false, fsr);
                 return;
@@ -1225,14 +1158,14 @@ static void execFn_swb(struct ArmCpu *cpu, uint32_t instr) {
         case 4:  // SWPB
 
             ea = cpuPrvGetRegNotPC(cpu, (instr >> 16) & 0x0F);
-            ok = cpuPrvMemOp<1>(cpu, &memVal8, ea, false, cpu->privileged, &fsr);
+            ok = cpuPrvMemOp<memorySystemKind, 1, false>(cpu, &memVal8, ea, cpu->privileged, &fsr);
             if (!ok) {
                 cpuPrvHandleMemErr(cpu, ea, false, false, fsr);
                 return;
             }
             op1 = memVal8;
             memVal8 = cpuPrvGetRegNotPC(cpu, instr & 0x0F);
-            ok = cpuPrvMemOp<1>(cpu, &memVal8, ea, true, cpu->privileged, &fsr);
+            ok = cpuPrvMemOp<memorySystemKind, 1, true>(cpu, &memVal8, ea, cpu->privileged, &fsr);
             if (!ok) {
                 cpuPrvHandleMemErr(cpu, ea, true, false, fsr);
                 return;
@@ -1241,11 +1174,11 @@ static void execFn_swb(struct ArmCpu *cpu, uint32_t instr) {
             break;
 
         default:
-            return execFn_invalid<wasT>(cpu, instr);
+            return execFn_invalid<memorySystemKind, wasT>(cpu, instr);
     }
 }
 
-template <bool wasT, int tag, bool flags>
+template <int memorySystemKind, bool wasT, int tag, bool flags>
 static void execFn_mult(struct ArmCpu *cpu, uint32_t instr) {
     uint32_t op1, op2, res;
     uint64_t res64;
@@ -1316,11 +1249,12 @@ static void execFn_mult(struct ArmCpu *cpu, uint32_t instr) {
             break;
 
         default:
-            return execFn_invalid<wasT>(cpu, instr);
+            return execFn_invalid<memorySystemKind, wasT>(cpu, instr);
     }
 }
 
-template <bool wasT, int mode, bool pc, bool addBefore, bool addAfter, bool immediate, bool negate>
+template <int memorySystemKind, bool wasT, int mode, bool pc, bool addBefore, bool addAfter,
+          bool immediate, bool negate>
 static void execFn_load_store_1(struct ArmCpu *cpu, uint32_t instr) {
     uint32_t ea, increment;
     bool ok;
@@ -1347,7 +1281,8 @@ static void execFn_load_store_1(struct ArmCpu *cpu, uint32_t instr) {
         switch (mode & ARM_MODE_3_TYPE) {
             case ARM_MODE_3_H:
 
-                ok = cpuPrvMemOp<2>(cpu, &memVal16, ea, false, cpu->privileged, &fsr);
+                ok = cpuPrvMemOp<memorySystemKind, 2, false>(cpu, &memVal16, ea, cpu->privileged,
+                                                             &fsr);
                 if (!ok) {
                     cpuPrvHandleMemErr(cpu, ea, false, false, fsr);
                     return;
@@ -1357,7 +1292,8 @@ static void execFn_load_store_1(struct ArmCpu *cpu, uint32_t instr) {
 
             case ARM_MODE_3_SH:
 
-                ok = cpuPrvMemOp<2>(cpu, &memVal16, ea, false, cpu->privileged, &fsr);
+                ok = cpuPrvMemOp<memorySystemKind, 2, false>(cpu, &memVal16, ea, cpu->privileged,
+                                                             &fsr);
                 if (!ok) {
                     cpuPrvHandleMemErr(cpu, ea, false, false, fsr);
                     return;
@@ -1367,7 +1303,8 @@ static void execFn_load_store_1(struct ArmCpu *cpu, uint32_t instr) {
 
             case ARM_MODE_3_SB:
 
-                ok = cpuPrvMemOp<1>(cpu, &memVal8, ea, false, cpu->privileged, &fsr);
+                ok = cpuPrvMemOp<memorySystemKind, 1, false>(cpu, &memVal8, ea, cpu->privileged,
+                                                             &fsr);
                 if (!ok) {
                     cpuPrvHandleMemErr(cpu, ea, false, false, fsr);
                     return;
@@ -1377,7 +1314,8 @@ static void execFn_load_store_1(struct ArmCpu *cpu, uint32_t instr) {
 
             case ARM_MODE_3_D:
 
-                ok = cpuPrvMemOp<8>(cpu, doubleMem, ea, false, cpu->privileged, &fsr);
+                ok = cpuPrvMemOp<memorySystemKind, 8, false>(cpu, doubleMem, ea, cpu->privileged,
+                                                             &fsr);
                 if (!ok) {
                     cpuPrvHandleMemErr(cpu, ea, false, false, fsr);
                     return;
@@ -1393,7 +1331,8 @@ static void execFn_load_store_1(struct ArmCpu *cpu, uint32_t instr) {
                 memVal16 = mode & ARM_MDOE_3_PCREL
                                ? cpuPrvGetReg<wasT, true>(cpu, (instr >> 12) & 0x0F)
                                : cpuPrvGetRegNotPC(cpu, (instr >> 12) & 0x0F);
-                ok = cpuPrvMemOp<2>(cpu, &memVal16, ea, true, cpu->privileged, &fsr);
+                ok = cpuPrvMemOp<memorySystemKind, 2, true>(cpu, &memVal16, ea, cpu->privileged,
+                                                            &fsr);
                 if (!ok) {
                     cpuPrvHandleMemErr(cpu, ea, true, false, fsr);
                     return;
@@ -1402,13 +1341,14 @@ static void execFn_load_store_1(struct ArmCpu *cpu, uint32_t instr) {
 
             case ARM_MODE_3_SH:
             case ARM_MODE_3_SB:
-                return execFn_invalid<wasT>(cpu, instr);
+                return execFn_invalid<memorySystemKind, wasT>(cpu, instr);
 
             case ARM_MODE_3_D:
 
                 doubleMem[0] = cpuPrvGetRegNotPC(cpu, ((instr >> 12) & 0x0F) + 0);
                 doubleMem[1] = cpuPrvGetRegNotPC(cpu, ((instr >> 12) & 0x0F) + 1);
-                ok = cpuPrvMemOp<8>(cpu, doubleMem, ea, true, cpu->privileged, &fsr);
+                ok = cpuPrvMemOp<memorySystemKind, 8, true>(cpu, doubleMem, ea, cpu->privileged,
+                                                            &fsr);
                 if (!ok) {
                     cpuPrvHandleMemErr(cpu, ea, true, false, fsr);
                     return;
@@ -1425,14 +1365,14 @@ static void execFn_load_store_1(struct ArmCpu *cpu, uint32_t instr) {
     }
 }
 
-template <bool wasT>
+template <int memorySystemKind, bool wasT>
 static void execFn_clz(struct ArmCpu *cpu, uint32_t instr) {
     if (table_conditions[((cpu->flags & 0xf0000000UL) >> 24) | (instr >> 28)]) return;
 
     cpuPrvSetRegNotPC(cpu, (instr >> 12) & 0x0F, cpuPrvClz(cpuPrvGetRegNotPC(cpu, instr & 0xF)));
 }
 
-template <bool wasT, bool link>
+template <int memorySystemKind, bool wasT, bool link>
 static void execFn_bl_reg(struct ArmCpu *cpu, uint32_t instr) {
     if (table_conditions[((cpu->flags & 0xf0000000UL) >> 24) | (instr >> 28)]) return;
 
@@ -1444,21 +1384,21 @@ static void execFn_bl_reg(struct ArmCpu *cpu, uint32_t instr) {
     cpuPrvSetPC(cpu, ea);
 }
 
-template <bool wasT, bool spsr>
+template <int memorySystemKind, bool wasT, bool spsr>
 static void execFn_psr2reg(struct ArmCpu *cpu, uint32_t instr) {
     if (table_conditions[((cpu->flags & 0xf0000000UL) >> 24) | (instr >> 28)]) return;
 
     cpuPrvSetRegNotPC(cpu, (instr >> 12) & 0x0F, spsr ? cpu->SPSR : cpuPrvMaterializeCPSR(cpu));
 }
 
-template <bool wasT, bool spsr, bool pc>
+template <int memorySystemKind, bool wasT, bool spsr, bool pc>
 static void execFn_reg2psr(struct ArmCpu *cpu, uint32_t instr) {
     if (table_conditions[((cpu->flags & 0xf0000000UL) >> 24) | (instr >> 28)]) return;
 
     cpuPrvSetPSR<spsr>(cpu, (instr >> 16) & 0x0F, cpuPrvGetReg<wasT, pc>(cpu, instr & 0x0F));
 }
 
-template <bool wasT, int tag>
+template <int memorySystemKind, bool wasT, int tag>
 static void execFn_dspadd(struct ArmCpu *cpu, uint32_t instr) {
     uint32_t op1, op2, res;
 
@@ -1524,7 +1464,7 @@ static void execFn_dspadd(struct ArmCpu *cpu, uint32_t instr) {
     cpuPrvSetRegNotPC(cpu, (instr >> 12) & 0x0F, res);
 }
 
-template <bool wasT>
+template <int memorySystemKind, bool wasT>
 static void execFn_softbreak(struct ArmCpu *cpu, uint32_t instr) {
     if (table_conditions[((cpu->flags & 0xf0000000UL) >> 24) | (instr >> 28)]) return;
 
@@ -1532,7 +1472,7 @@ static void execFn_softbreak(struct ArmCpu *cpu, uint32_t instr) {
                     ARM_SR_MODE_ABT | ARM_SR_I);
 }
 
-template <bool wasT, int tag>
+template <int memorySystemKind, bool wasT, int tag>
 static void execFn_dspmul(struct ArmCpu *cpu, uint32_t instr) {
     uint32_t op1, op2, res;
     uint64_t res64;
@@ -1617,7 +1557,8 @@ static void execFn_dspmul(struct ArmCpu *cpu, uint32_t instr) {
     }
 }
 
-template <bool wasT, int op, bool setFlags, bool srcPc, bool destPc, int tier = 0>
+template <int memorySystemKind, bool wasT, int op, bool setFlags, bool srcPc, bool destPc,
+          int tier = 0>
 static void execFn_dproc(struct ArmCpu *cpu, uint32_t instr) {
     uint32_t op1, op2, res, sr;
     uint64_t res64;
@@ -1783,9 +1724,9 @@ static void execFn_dproc(struct ArmCpu *cpu, uint32_t instr) {
     }
 }
 
-template <bool wasT, int mode, bool srcPc, bool destPc, bool addBefore, bool addAfter,
-          bool immediate, bool negate>
-static void execFn_load_store_2(struct ArmCpu *cpu, uint32_t instr) {
+template <int memorySystemKind, bool wasT, int mode, bool srcPc, bool destPc, bool addBefore,
+          bool addAfter, bool immediate, bool negate>
+static void execFn_memop_load_store_2(struct ArmCpu *cpu, uint32_t instr) {
     uint32_t op1, ea, memVal32, increment;
     bool ok;
     uint_fast8_t fsr, sourceReg, destReg;
@@ -1836,7 +1777,7 @@ static void execFn_load_store_2(struct ArmCpu *cpu, uint32_t instr) {
 
     if (mode & ARM_MODE_2_LOAD) {
         if (mode & ARM_MODE_2_WORD) {
-            ok = cpuPrvMemOpWord(cpu, &memVal32, ea, false, privileged, &fsr);
+            ok = cpuPrvMemOp<memorySystemKind, 4, false>(cpu, &memVal32, ea, privileged, &fsr);
             if (!ok) {
                 cpuPrvHandleMemErr(cpu, ea, false, false, fsr);
                 return;
@@ -1864,7 +1805,7 @@ static void execFn_load_store_2(struct ArmCpu *cpu, uint32_t instr) {
                 cpuPrvSetReg<destPc>(cpu, destReg, memVal32);
             }
         } else {
-            ok = cpuPrvMemOp<1>(cpu, &memVal8, ea, false, privileged, &fsr);
+            ok = cpuPrvMemOp<memorySystemKind, 1, false>(cpu, &memVal8, ea, privileged, &fsr);
             if (!ok) {
                 cpuPrvHandleMemErr(cpu, ea, false, false, fsr);
                 return;
@@ -1876,14 +1817,14 @@ static void execFn_load_store_2(struct ArmCpu *cpu, uint32_t instr) {
 
         if (mode & ARM_MODE_2_WORD) {
             memVal32 = op1;
-            ok = cpuPrvMemOpWord(cpu, &memVal32, ea, true, privileged, &fsr);
+            ok = cpuPrvMemOp<memorySystemKind, 4, true>(cpu, &memVal32, ea, privileged, &fsr);
             if (!ok) {
                 cpuPrvHandleMemErr(cpu, ea, true, false, fsr);
                 return;
             }
         } else {
             memVal8 = op1;
-            ok = cpuPrvMemOp<1>(cpu, &memVal8, ea, true, privileged, &fsr);
+            ok = cpuPrvMemOp<memorySystemKind, 1, true>(cpu, &memVal8, ea, privileged, &fsr);
             if (!ok) {
                 cpuPrvHandleMemErr(cpu, ea, true, false, fsr);
                 return;
@@ -1899,8 +1840,8 @@ static void execFn_load_store_2(struct ArmCpu *cpu, uint32_t instr) {
     }
 }
 
-template <bool wasT, int mode, bool isLoad, bool sBit>
-static void execFn_load_store_multi(struct ArmCpu *cpu, uint32_t instr) {
+template <int memorySystemKind, bool wasT, int mode, bool isLoad, bool sBit>
+static void execFn_memop_load_store_multi(struct ArmCpu *cpu, uint32_t instr) {
     if (table_conditions[((cpu->flags & 0xf0000000UL) >> 24) | (instr >> 28)]) return;
 
     bool userModeRegs = false, copySPSR = false, ok;
@@ -1919,52 +1860,52 @@ static void execFn_load_store_multi(struct ArmCpu *cpu, uint32_t instr) {
             userModeRegs = true;
     }
 
-#define LOAD_STORE_MULTI_ITER(idx)                                               \
-    do {                                                                         \
-        constexpr uint8_t regNo = (mode & ARM_MODE_4_INC) ? idx : 15 - idx;      \
-        if (!(regsList & (1 << regNo))) continue;                                \
-                                                                                 \
-        if (!isLoad) {                                                           \
-            memVal32 = cpuPrvGetReg<wasT>(cpu, regNo);                           \
-            if (unlikely(userModeRegs)) {                                        \
-                if (regNo >= 8 && regNo <= 12 && (cpu->M == ARM_SR_MODE_FIQ))    \
-                    memVal32 = cpu->extra_regs[regNo - 8];                       \
-                else if (regNo == REG_NO_SP)                                     \
-                    memVal32 = cpu->bank_usr.R13;                                \
-                else if (regNo == REG_NO_LR)                                     \
-                    memVal32 = cpu->bank_usr.R14;                                \
-            }                                                                    \
-        }                                                                        \
-                                                                                 \
-        if (mode & ARM_MODE_4_BFR) ea += (mode & ARM_MODE_4_INC) ? 4 : -4;       \
-        ok = cpuPrvMemOp<4>(cpu, &memVal32, ea, !isLoad, cpu->privileged, &fsr); \
-        if (!ok) {                                                               \
-            cpuPrvHandleMemErr(cpu, ea, !isLoad, false, fsr);                    \
-            if (regsList & (1 << reg)) cpuPrvSetReg(cpu, reg, origBaseRegVal);   \
-                                                                                 \
-            return;                                                              \
-        }                                                                        \
-        if (!(mode & ARM_MODE_4_BFR)) ea += (mode & ARM_MODE_4_INC) ? 4 : -4;    \
-                                                                                 \
-        if (isLoad) {                                                            \
-            if (unlikely(userModeRegs)) {                                        \
-                if (regNo >= 8 && regNo <= 12 && (cpu->M == ARM_SR_MODE_FIQ)) {  \
-                    cpu->extra_regs[regNo - 8] = memVal32;                       \
-                    continue;                                                    \
-                } else if (regNo == REG_NO_SP) {                                 \
-                    cpu->bank_usr.R13 = memVal32;                                \
-                    continue;                                                    \
-                } else if (regNo == REG_NO_LR) {                                 \
-                    cpu->bank_usr.R14 = memVal32;                                \
-                    continue;                                                    \
-                }                                                                \
-            }                                                                    \
-                                                                                 \
-            if (unlikely(regNo == REG_NO_PC && copySPSR))                        \
-                loadedPc = memVal32;                                             \
-            else                                                                 \
-                cpuPrvSetReg(cpu, regNo, memVal32);                              \
-        }                                                                        \
+#define LOAD_STORE_MULTI_ITER(idx)                                                                 \
+    do {                                                                                           \
+        constexpr uint8_t regNo = (mode & ARM_MODE_4_INC) ? idx : 15 - idx;                        \
+        if (!(regsList & (1 << regNo))) continue;                                                  \
+                                                                                                   \
+        if (!isLoad) {                                                                             \
+            memVal32 = cpuPrvGetReg<wasT>(cpu, regNo);                                             \
+            if (unlikely(userModeRegs)) {                                                          \
+                if (regNo >= 8 && regNo <= 12 && (cpu->M == ARM_SR_MODE_FIQ))                      \
+                    memVal32 = cpu->extra_regs[regNo - 8];                                         \
+                else if (regNo == REG_NO_SP)                                                       \
+                    memVal32 = cpu->bank_usr.R13;                                                  \
+                else if (regNo == REG_NO_LR)                                                       \
+                    memVal32 = cpu->bank_usr.R14;                                                  \
+            }                                                                                      \
+        }                                                                                          \
+                                                                                                   \
+        if (mode & ARM_MODE_4_BFR) ea += (mode & ARM_MODE_4_INC) ? 4 : -4;                         \
+        ok = cpuPrvMemOp<memorySystemKind, 4, !isLoad>(cpu, &memVal32, ea, cpu->privileged, &fsr); \
+        if (!ok) {                                                                                 \
+            cpuPrvHandleMemErr(cpu, ea, !isLoad, false, fsr);                                      \
+            if (regsList & (1 << reg)) cpuPrvSetReg(cpu, reg, origBaseRegVal);                     \
+                                                                                                   \
+            return;                                                                                \
+        }                                                                                          \
+        if (!(mode & ARM_MODE_4_BFR)) ea += (mode & ARM_MODE_4_INC) ? 4 : -4;                      \
+                                                                                                   \
+        if (isLoad) {                                                                              \
+            if (unlikely(userModeRegs)) {                                                          \
+                if (regNo >= 8 && regNo <= 12 && (cpu->M == ARM_SR_MODE_FIQ)) {                    \
+                    cpu->extra_regs[regNo - 8] = memVal32;                                         \
+                    continue;                                                                      \
+                } else if (regNo == REG_NO_SP) {                                                   \
+                    cpu->bank_usr.R13 = memVal32;                                                  \
+                    continue;                                                                      \
+                } else if (regNo == REG_NO_LR) {                                                   \
+                    cpu->bank_usr.R14 = memVal32;                                                  \
+                    continue;                                                                      \
+                }                                                                                  \
+            }                                                                                      \
+                                                                                                   \
+            if (unlikely(regNo == REG_NO_PC && copySPSR))                                          \
+                loadedPc = memVal32;                                                               \
+            else                                                                                   \
+                cpuPrvSetReg(cpu, regNo, memVal32);                                                \
+        }                                                                                          \
     } while (0)
 
     LOAD_STORE_MULTI_ITER(0);
@@ -1999,7 +1940,7 @@ static void execFn_load_store_multi(struct ArmCpu *cpu, uint32_t instr) {
     }
 }
 
-template <bool wasT, bool link>
+template <int memorySystemKind, bool wasT, bool link>
 static void execFn_bl(struct ArmCpu *cpu, uint32_t instr) {
     uint32_t ea;
 
@@ -2017,7 +1958,7 @@ static void execFn_bl(struct ArmCpu *cpu, uint32_t instr) {
     cpuPrvSetPC(cpu, ea);
 }
 
-template <bool wasT>
+template <int memorySystemKind, bool wasT>
 static void execFn_swi(struct ArmCpu *cpu, uint32_t instr) {
     uint_fast8_t fsr;
 
@@ -2029,14 +1970,14 @@ static void execFn_swi(struct ArmCpu *cpu, uint32_t instr) {
             uint32_t addr = cpu->regs[1];
             uint8_t ch;
 
-            while (cpuPrvMemOp<1>(cpu, &ch, addr++, false, true, &fsr) && ch)
+            while (cpuPrvMemOp<memorySystemKind, 1, false>(cpu, &ch, addr++, true, &fsr) && ch)
                 fprintf(stderr, "%c", ch);
 
             return;
         } else if (cpu->regs[0] == 3) {
             uint8_t ch;
 
-            if (cpuPrvMemOp<1>(cpu, &ch, cpu->regs[1], false, true, &fsr) && ch)
+            if (cpuPrvMemOp<memorySystemKind, 1, false>(cpu, &ch, cpu->regs[1], true, &fsr) && ch)
                 fprintf(stderr, "%c", ch);
 
             return;
@@ -2054,13 +1995,15 @@ static void execFn_swi(struct ArmCpu *cpu, uint32_t instr) {
                     ARM_SR_MODE_SVC | ARM_SR_I);
 }
 
+template <int memorySystemKind>
 static void execFn_peephole_ADC_udivmod(struct ArmCpu *cpu, uint32_t instr) {
     const uint32_t num = cpuPrvGetRegNotPC(cpu, 1);
     const uint32_t den = cpuPrvGetRegNotPC(cpu, 0);
 
     if (den == 0) {
         // mov r2, #0
-        execFn_dproc<false, 13, false, false, false, 1>(cpu, FIRST_INSTRUCTION_ADS_UDIVMOD);
+        execFn_dproc<memorySystemKind, false, 13, false, false, false, 1>(
+            cpu, FIRST_INSTRUCTION_ADS_UDIVMOD);
         return;
     }
 
@@ -2070,13 +2013,15 @@ static void execFn_peephole_ADC_udivmod(struct ArmCpu *cpu, uint32_t instr) {
     cpuPrvSetPC(cpu, cpuPrvGetRegNotPC(cpu, REG_NO_LR));
 }
 
+template <int memorySystemKind>
 static void execFn_peephole_ADC_sdivmod(struct ArmCpu *cpu, uint32_t instr) {
     const int32_t num = cpuPrvGetRegNotPC(cpu, 1);
     const int32_t den = cpuPrvGetRegNotPC(cpu, 0);
 
     if (den == 0) {
         // ands r2, r0, #128, #8
-        execFn_dproc<false, 0, true, false, false, 1>(cpu, FIRST_INSTRUCTION_ADS_SDIVMOD);
+        execFn_dproc<memorySystemKind, false, 0, true, false, false, 1>(
+            cpu, FIRST_INSTRUCTION_ADS_SDIVMOD);
         return;
     }
 
@@ -2086,45 +2031,46 @@ static void execFn_peephole_ADC_sdivmod(struct ArmCpu *cpu, uint32_t instr) {
     cpuPrvSetPC(cpu, cpuPrvGetRegNotPC(cpu, REG_NO_LR));
 }
 
-template <bool wasT>
+template <int memorySystemKind, bool wasT>
 static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
     if ((instr >> 28) == 0x0f) {
         switch ((instr >> 24) & 0x0f) {
             case 5:
             case 7:
                 return (instr & 0x0D70F000UL) == 0x0550F000UL
-                           ? PREFIX_EXEC_FN(execFn_noop<wasT>)
-                           : PREFIX_EXEC_FN(execFn_invalid<wasT>);
+                           ? PREFIX_EXEC_FN(execFn_noop<memorySystemKind, wasT>)
+                           : PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
 
             case 10:
             case 11:
-                return (instr & 0x01000000UL) ? PREFIX_EXEC_FN(execFn_b2thumb<wasT, true>)
-                                              : PREFIX_EXEC_FN(execFn_b2thumb<wasT, false>);
+                return (instr & 0x01000000UL)
+                           ? PREFIX_EXEC_FN(execFn_b2thumb<memorySystemKind, wasT, true>)
+                           : PREFIX_EXEC_FN(execFn_b2thumb<memorySystemKind, wasT, false>);
 
             case 12:
             case 13:
-                return PREFIX_EXEC_FN(execFn_cp_mem2reg<wasT, true>);
+                return PREFIX_EXEC_FN(execFn_cp_mem2reg<memorySystemKind, wasT, true>);
 
             case 14:
-                return PREFIX_EXEC_FN(execFn_cp_dp<wasT, true>);
+                return PREFIX_EXEC_FN(execFn_cp_dp<memorySystemKind, wasT, true>);
         }
 
         if (!wasT) {
             switch (instr) {
                 case INSTR_PACE_ENTER:
-                    return PREFIX_EXEC_FN(execFn_paceEnter);
+                    return PREFIX_EXEC_FN(execFn_paceEnter<memorySystemKind>);
 
                 case INSTR_PACE_RESUME:
                     return PREFIX_EXEC_FN(execFn_paceResume);
 
                 case INSTR_PACE_RETURN_FROM_CALLOUT:
-                    return PREFIX_EXEC_FN(execFn_paceReturnFromCallout);
+                    return PREFIX_EXEC_FN(execFn_paceReturnFromCallout<memorySystemKind>);
 
                 case INSTR_PEEPHOLE_ADS_UDIVMOD:
-                    return PREFIX_EXEC_FN(execFn_peephole_ADC_udivmod);
+                    return PREFIX_EXEC_FN(execFn_peephole_ADC_udivmod<memorySystemKind>);
 
                 case INSTR_PEEPHOLE_ADS_SDIVMOD:
-                    return PREFIX_EXEC_FN(execFn_peephole_ADC_sdivmod);
+                    return PREFIX_EXEC_FN(execFn_peephole_ADC_sdivmod<memorySystemKind>);
 
                 case INSTR_PEEPHOLE_ADS_UDIV10:
                     return PREFIX_EXEC_FN(execFn_peephole_ADC_udiv10);
@@ -2133,11 +2079,11 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
                     return PREFIX_EXEC_FN(execFn_peephole_ADC_sdiv10);
 
                 case INSTR_PEEPHOLE_ADS_MEMCPY:
-                    return PREFIX_EXEC_FN(execFn_peephole_ADC_memcpy);
+                    return PREFIX_EXEC_FN(execFn_peephole_ADC_memcpy<memorySystemKind>);
             }
         }
 
-        return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+        return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
     }
 
     switch ((instr >> 24) & 0x0F) {
@@ -2152,21 +2098,21 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
 
                         switch ((instr >> 20) & 0x0F) {
                             case 0:  // SWP
-                                return PREFIX_EXEC_FN(execFn_swb<wasT, 0>);
+                                return PREFIX_EXEC_FN(execFn_swb<memorySystemKind, wasT, 0>);
 
                             case 4:  // SWPB
-                                return PREFIX_EXEC_FN(execFn_swb<wasT, 4>);
+                                return PREFIX_EXEC_FN(execFn_swb<memorySystemKind, wasT, 4>);
 
                             default:
-                                return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+                                return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
                         }
 
                     } else {
                         const bool flags = instr & 0x00100000UL;
 
-#define EXEC_MULT(tag)                                          \
-    return flags ? PREFIX_EXEC_FN(execFn_mult<wasT, tag, true>) \
-                 : PREFIX_EXEC_FN(execFn_mult<wasT, tag, false>);
+#define EXEC_MULT(tag)                                                            \
+    return flags ? PREFIX_EXEC_FN(execFn_mult<memorySystemKind, wasT, tag, true>) \
+                 : PREFIX_EXEC_FN(execFn_mult<memorySystemKind, wasT, tag, false>);
 
                         switch ((instr >> 20) & 0x0F) {  // multiplies
 
@@ -2191,7 +2137,7 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
                                 EXEC_MULT(10);
 
                             default:
-                                return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+                                return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
                         }
 
 #undef EXEC_MULT
@@ -2204,19 +2150,21 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
                     const bool negate = !(instr & 0x00800000UL);
                     const bool immediate = instr & 0x00400000UL;
 
-                    if (mode & ARM_MODE_2_INV) return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+                    if (mode & ARM_MODE_2_INV)
+                        return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
 
-#define EXEC_LOAD_STORE_1_IMMEDIATE(mode, pc, addBefore, addAfter, immediate)                \
-    (negate ? PREFIX_EXEC_FN(                                                                \
-                  execFn_load_store_1<wasT, mode, pc, addBefore, addAfter, immediate, true>) \
-            : PREFIX_EXEC_FN(                                                                \
-                  execFn_load_store_1<wasT, mode, pc, addBefore, addAfter, immediate, false>))
+#define EXEC_LOAD_STORE_1_IMMEDIATE(mode, pc, addBefore, addAfter, immediate)                 \
+    (negate ? PREFIX_EXEC_FN(execFn_load_store_1<memorySystemKind, wasT, mode, pc, addBefore, \
+                                                 addAfter, immediate, true>)                  \
+            : PREFIX_EXEC_FN(execFn_load_store_1<memorySystemKind, wasT, mode, pc, addBefore, \
+                                                 addAfter, immediate, false>))
 
 #define EXEC_LOAD_STORE_1_ADD_AFTER(mode, pc, addBefore, addAfter)                         \
     ((addBefore || addAfter)                                                               \
          ? (immediate ? EXEC_LOAD_STORE_1_IMMEDIATE(mode, pc, addBefore, addAfter, true)   \
                       : EXEC_LOAD_STORE_1_IMMEDIATE(mode, pc, addBefore, addAfter, false)) \
-         : PREFIX_EXEC_FN(execFn_load_store_1<wasT, mode, pc, addBefore, addAfter, false, false>))
+         : PREFIX_EXEC_FN(execFn_load_store_1<memorySystemKind, wasT, mode, pc, addBefore, \
+                                              addAfter, false, false>))
 
 #define EXEC_LOAD_STORE_1_ADD_BEFORE(mode, pc, addBefore)              \
     (addAfter ? EXEC_LOAD_STORE_1_ADD_AFTER(mode, pc, addBefore, true) \
@@ -2253,7 +2201,7 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
 
                             case ARM_MODE_3_SH:
                             case ARM_MODE_3_SB:
-                                return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+                                return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
 
                             case ARM_MODE_3_D:
                                 EXEC_LOAD_STORE_1(ARM_MODE_3_D);
@@ -2271,43 +2219,50 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
 
                         if ((instr & 0x00BF0FFFUL) == 0x000F0000UL) {  // move PSR to reg
                             return (instr & 0x00400000UL)
-                                       ? PREFIX_EXEC_FN(execFn_psr2reg<wasT, true>)
-                                       : PREFIX_EXEC_FN(execFn_psr2reg<wasT, false>);
+                                       ? PREFIX_EXEC_FN(
+                                             execFn_psr2reg<memorySystemKind, wasT, true>)
+                                       : PREFIX_EXEC_FN(
+                                             execFn_psr2reg<memorySystemKind, wasT, false>);
                         } else if ((instr & 0x00B0FFF0UL) == 0x0020F000UL) {  // move reg to PSR
                             if ((instr & 0x0f) == 0x0f)
                                 return (instr & 0x00400000UL)
-                                           ? PREFIX_EXEC_FN(execFn_reg2psr<wasT, true, true>)
-                                           : PREFIX_EXEC_FN(execFn_reg2psr<wasT, false, true>);
+                                           ? PREFIX_EXEC_FN(
+                                                 execFn_reg2psr<memorySystemKind, wasT, true, true>)
+                                           : PREFIX_EXEC_FN(execFn_reg2psr<memorySystemKind, wasT,
+                                                                           false, true>);
                             else
                                 return (instr & 0x00400000UL)
-                                           ? PREFIX_EXEC_FN(execFn_reg2psr<wasT, true, false>)
-                                           : PREFIX_EXEC_FN(execFn_reg2psr<wasT, false, false>);
+                                           ? PREFIX_EXEC_FN(execFn_reg2psr<memorySystemKind, wasT,
+                                                                           true, false>)
+                                           : PREFIX_EXEC_FN(execFn_reg2psr<memorySystemKind, wasT,
+                                                                           false, false>);
 
                         } else
-                            return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+                            return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
 
                     case 5:  // enhanced DSP adds/subtracts
-                        if (instr & 0x00000F00UL) return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+                        if (instr & 0x00000F00UL)
+                            return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
 
                         switch ((instr >> 21) & 3) {  // what op?
                             case 0:                   // QADD
-                                return PREFIX_EXEC_FN(execFn_dspadd<wasT, 0>);
+                                return PREFIX_EXEC_FN(execFn_dspadd<memorySystemKind, wasT, 0>);
 
                             case 1:  // QSUB
-                                return PREFIX_EXEC_FN(execFn_dspadd<wasT, 1>);
+                                return PREFIX_EXEC_FN(execFn_dspadd<memorySystemKind, wasT, 1>);
 
                             case 2:  // QDADD
-                                return PREFIX_EXEC_FN(execFn_dspadd<wasT, 2>);
+                                return PREFIX_EXEC_FN(execFn_dspadd<memorySystemKind, wasT, 2>);
 
                             case 3:  // QDSUB
-                                return PREFIX_EXEC_FN(execFn_dspadd<wasT, 3>);
+                                return PREFIX_EXEC_FN(execFn_dspadd<memorySystemKind, wasT, 3>);
 
                             default:
                                 __builtin_unreachable();
                         }
 
                     case 7:  // soft breakpoint
-                        return PREFIX_EXEC_FN(execFn_softbreak<wasT>);
+                        return PREFIX_EXEC_FN(execFn_softbreak<memorySystemKind, wasT>);
 
                     case 8:
                     case 9:
@@ -2319,21 +2274,21 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
                     case 15:
                         switch ((instr >> 21) & 3) {  // what op?
                             case 0:                   // SMLAxy
-                                return PREFIX_EXEC_FN(execFn_dspmul<wasT, 0>);
+                                return PREFIX_EXEC_FN(execFn_dspmul<memorySystemKind, wasT, 0>);
 
                             case 1:  // SMLAWy/SMULWy
                                 if ((instr & 0x00000020UL) && (instr & 0x0000F000UL))
-                                    return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+                                    return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
 
-                                return PREFIX_EXEC_FN(execFn_dspmul<wasT, 1>);
+                                return PREFIX_EXEC_FN(execFn_dspmul<memorySystemKind, wasT, 1>);
 
                             case 2:  // SMLALxy
-                                return PREFIX_EXEC_FN(execFn_dspmul<wasT, 2>);
+                                return PREFIX_EXEC_FN(execFn_dspmul<memorySystemKind, wasT, 2>);
 
                             case 3:  // SMULxy
                                 if (instr & 0x0000F000UL)
-                                    return PREFIX_EXEC_FN(execFn_invalid<wasT>);
-                                return PREFIX_EXEC_FN(execFn_dspmul<wasT, 3>);
+                                    return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
+                                return PREFIX_EXEC_FN(execFn_dspmul<memorySystemKind, wasT, 3>);
 
                             default:
                                 __builtin_unreachable();
@@ -2342,18 +2297,19 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
                     case 1:  // BLX/BX/BXJ or CLZ
                     case 3:
                         if (instr & 0x00400000UL) {  // CLZ
-                            return PREFIX_EXEC_FN(execFn_clz<wasT>);
+                            return PREFIX_EXEC_FN(execFn_clz<memorySystemKind, wasT>);
                         } else {
                             if ((instr & 0x0FFFFF00UL) != 0x012FFF00UL)
-                                return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+                                return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
 
                             return (instr & 0x00000030UL) == 0x00000030UL
-                                       ? PREFIX_EXEC_FN(execFn_bl_reg<wasT, true>)
-                                       : PREFIX_EXEC_FN(execFn_bl_reg<wasT, false>);
+                                       ? PREFIX_EXEC_FN(execFn_bl_reg<memorySystemKind, wasT, true>)
+                                       : PREFIX_EXEC_FN(
+                                             execFn_bl_reg<memorySystemKind, wasT, false>);
                         }
 
                     default:
-                        return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+                        return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
                 }
 
                 // fall through to data processing;
@@ -2368,21 +2324,29 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
             const bool srcPc = ((instr >> 16) & 0x0F) == 0x0f;
             const bool destPc = ((instr >> 12) & 0x0F) == 0x0f;
 
-#define EXEC_DPROC(op)                                                                   \
-    if (setFlags) {                                                                      \
-        if (srcPc)                                                                       \
-            return destPc ? PREFIX_EXEC_FN(execFn_dproc<wasT, op, true, true, true>)     \
-                          : PREFIX_EXEC_FN(execFn_dproc<wasT, op, true, true, false>);   \
-        else                                                                             \
-            return destPc ? PREFIX_EXEC_FN(execFn_dproc<wasT, op, true, false, true>)    \
-                          : PREFIX_EXEC_FN(execFn_dproc<wasT, op, true, false, false>);  \
-    } else {                                                                             \
-        if (srcPc)                                                                       \
-            return destPc ? PREFIX_EXEC_FN(execFn_dproc<wasT, op, false, true, true>)    \
-                          : PREFIX_EXEC_FN(execFn_dproc<wasT, op, false, true, false>);  \
-        else                                                                             \
-            return destPc ? PREFIX_EXEC_FN(execFn_dproc<wasT, op, false, false, true>)   \
-                          : PREFIX_EXEC_FN(execFn_dproc<wasT, op, false, false, false>); \
+#define EXEC_DPROC(op)                                                                          \
+    if (setFlags) {                                                                             \
+        if (srcPc)                                                                              \
+            return destPc ? PREFIX_EXEC_FN(                                                     \
+                                execFn_dproc<memorySystemKind, wasT, op, true, true, true>)     \
+                          : PREFIX_EXEC_FN(                                                     \
+                                execFn_dproc<memorySystemKind, wasT, op, true, true, false>);   \
+        else                                                                                    \
+            return destPc ? PREFIX_EXEC_FN(                                                     \
+                                execFn_dproc<memorySystemKind, wasT, op, true, false, true>)    \
+                          : PREFIX_EXEC_FN(                                                     \
+                                execFn_dproc<memorySystemKind, wasT, op, true, false, false>);  \
+    } else {                                                                                    \
+        if (srcPc)                                                                              \
+            return destPc ? PREFIX_EXEC_FN(                                                     \
+                                execFn_dproc<memorySystemKind, wasT, op, false, true, true>)    \
+                          : PREFIX_EXEC_FN(                                                     \
+                                execFn_dproc<memorySystemKind, wasT, op, false, true, false>);  \
+        else                                                                                    \
+            return destPc ? PREFIX_EXEC_FN(                                                     \
+                                execFn_dproc<memorySystemKind, wasT, op, false, false, true>)   \
+                          : PREFIX_EXEC_FN(                                                     \
+                                execFn_dproc<memorySystemKind, wasT, op, false, false, false>); \
     }
 
             switch ((instr >> 21) & 0x0F) {
@@ -2411,14 +2375,14 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
                     EXEC_DPROC(7);
 
                 case 8:  // TST
-                    if (!setFlags) return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+                    if (!setFlags) return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
                     EXEC_DPROC(8);
 
                 case 9:  // TEQ
                     EXEC_DPROC(9);
 
                 case 10:  // CMP
-                    if (!setFlags) return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+                    if (!setFlags) return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
                     EXEC_DPROC(10);
 
                 case 11:  // CMN
@@ -2451,7 +2415,7 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
         case 6:
         case 7:                        // load/store reg offset
             if (instr & 0x00000010UL)  // media and undefined instrs
-                return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+                return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
 
         load_store_mode_2: {
             const uint_fast8_t mode = cpuPrvArmAdrModeDecode_2(instr);
@@ -2466,18 +2430,19 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
             const bool syscall = (regSrc == 9 && regDst == 12) || (regSrc == 12 && destPc);
 
 #define EXEC_LOAD_STORE_2_IMMEDIATE(mode, srcPc, destPc, addBefore, addAfter, immediate)         \
-    (negate ? PREFIX_EXEC_FN(execFn_load_store_2<wasT, mode, srcPc, destPc, addBefore, addAfter, \
-                                                 immediate, true>)                               \
-            : PREFIX_EXEC_FN(execFn_load_store_2<wasT, mode, srcPc, destPc, addBefore, addAfter, \
-                                                 immediate, false>))
+    (negate                                                                                      \
+         ? PREFIX_EXEC_FN(execFn_memop_load_store_2<memorySystemKind, wasT, mode, srcPc, destPc, \
+                                                    addBefore, addAfter, immediate, true>)       \
+         : PREFIX_EXEC_FN(execFn_memop_load_store_2<memorySystemKind, wasT, mode, srcPc, destPc, \
+                                                    addBefore, addAfter, immediate, false>))
 
-#define EXEC_LOAD_STORE_2_ADD_AFTER(mode, srcPc, destPc, addBefore, addAfter)                   \
-    ((addBefore || addAfter)                                                                    \
-         ? (immediate                                                                           \
-                ? EXEC_LOAD_STORE_2_IMMEDIATE(mode, srcPc, destPc, addBefore, addAfter, true)   \
-                : EXEC_LOAD_STORE_2_IMMEDIATE(mode, srcPc, destPc, addBefore, addAfter, false)) \
-         : (PREFIX_EXEC_FN(execFn_load_store_2<wasT, mode, srcPc, destPc, addBefore, addAfter,  \
-                                               false, false>)))
+#define EXEC_LOAD_STORE_2_ADD_AFTER(mode, srcPc, destPc, addBefore, addAfter)                     \
+    ((addBefore || addAfter)                                                                      \
+         ? (immediate                                                                             \
+                ? EXEC_LOAD_STORE_2_IMMEDIATE(mode, srcPc, destPc, addBefore, addAfter, true)     \
+                : EXEC_LOAD_STORE_2_IMMEDIATE(mode, srcPc, destPc, addBefore, addAfter, false))   \
+         : (PREFIX_EXEC_FN(execFn_memop_load_store_2<memorySystemKind, wasT, mode, srcPc, destPc, \
+                                                     addBefore, addAfter, false, false>)))
 
 #define EXEC_LOAD_STORE_2_ADD_BEFORE(mode, srcPc, destPc, addBefore)              \
     (addAfter ? EXEC_LOAD_STORE_2_ADD_AFTER(mode, srcPc, destPc, addBefore, true) \
@@ -2494,7 +2459,8 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
 #define EXEC_LOAD_STORE_2(mode) \
     return (srcPc ? EXEC_LOAD_STORE_2_SRC_PC(mode, true) : EXEC_LOAD_STORE_2_SRC_PC(mode, false))
 
-            if (mode & ARM_MODE_2_INV) return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+            if (mode & ARM_MODE_2_INV)
+                return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
 
             if (mode & ARM_MODE_2_LOAD) {
                 if (mode & ARM_MODE_2_WORD) {
@@ -2542,9 +2508,12 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
 #undef EXEC_LOAD_STORE_2
         }
 
-#define EXEC_LOAD_STORE_MULTI(wasT, mode, isLoad)                                               \
-    ((instr & 0x00400000UL) ? PREFIX_EXEC_FN(execFn_load_store_multi<wasT, mode, isLoad, true>) \
-                            : PREFIX_EXEC_FN(execFn_load_store_multi<wasT, mode, isLoad, false>))
+#define EXEC_LOAD_STORE_MULTI(wasT, mode, isLoad)                                         \
+    ((instr & 0x00400000UL)                                                               \
+         ? PREFIX_EXEC_FN(                                                                \
+               execFn_memop_load_store_multi<memorySystemKind, wasT, mode, isLoad, true>) \
+         : PREFIX_EXEC_FN(                                                                \
+               execFn_memop_load_store_multi<memorySystemKind, wasT, mode, isLoad, false>))
 
         case 8:
         case 9:  // load/store multiple
@@ -2600,39 +2569,41 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderArm(uint32_t instr) {
 
         case 10:
         case 11:  // B/BL/BLX(if cond=0b1111)
-            return (instr & 0x01000000UL) ? PREFIX_EXEC_FN(execFn_bl<wasT, true>)
-                                          : PREFIX_EXEC_FN(execFn_bl<wasT, false>);
+            return (instr & 0x01000000UL)
+                       ? PREFIX_EXEC_FN(execFn_bl<memorySystemKind, wasT, true>)
+                       : PREFIX_EXEC_FN(execFn_bl<memorySystemKind, wasT, false>);
 
         case 12:
         case 13:  // coprocessor load/store and double register transfers
                   // coproc_mem_2reg:
-            return PREFIX_EXEC_FN(execFn_cp_mem2reg<wasT, false>);
+            return PREFIX_EXEC_FN(execFn_cp_mem2reg<memorySystemKind, wasT, false>);
 
         case 14:  // coprocessor data processing and register transfers
             // coproc_dp:
-            return PREFIX_EXEC_FN(execFn_cp_dp<wasT, false>);
+            return PREFIX_EXEC_FN(execFn_cp_dp<memorySystemKind, wasT, false>);
 
         case 15:  // SWI
-            return PREFIX_EXEC_FN(execFn_swi<wasT>);
+            return PREFIX_EXEC_FN(execFn_swi<memorySystemKind, wasT>);
     }
 
-    return PREFIX_EXEC_FN(execFn_invalid<wasT>);
+    return PREFIX_EXEC_FN(execFn_invalid<memorySystemKind, wasT>);
 }
 
+template <int memorySystemKind>
 static void execFn_thumb_3_ldr(struct ArmCpu *cpu, uint32_t instr) {
     const uint32_t pc = cpuPrvGetReg<true>(cpu, REG_NO_PC) & ~0x03UL;
     const uint32_t addr = pc + ((instr & 0xff) << 2);
     uint32_t memVal32;
     uint_fast8_t fsr;
 
-    bool ok = cpuPrvMemOp<4>(cpu, &memVal32, addr, false, cpu->privileged, &fsr);
+    bool ok = cpuPrvMemOp<memorySystemKind, 4, false>(cpu, &memVal32, addr, cpu->privileged, &fsr);
     if (!ok)
         cpuPrvHandleMemErr(cpu, addr, false, false, fsr);
     else
         cpuPrvSetRegNotPC(cpu, (instr >> 8) & 0x07, memVal32);
 }
 
-template <bool pcD, bool pcS>
+template <int memorySystemKind, bool pcD, bool pcS>
 static void execFn_thumb_4_add(struct ArmCpu *cpu, uint32_t instr) {
     uint_fast8_t vD = (instr & 7) | ((instr >> 4) & 0x08);
     uint_fast8_t v8 = (instr >> 3) & 0xF;
@@ -2643,7 +2614,7 @@ static void execFn_thumb_4_add(struct ArmCpu *cpu, uint32_t instr) {
     cpuPrvSetReg<pcD>(cpu, vD, v32);
 }
 
-template <bool pcD, bool pcS>
+template <int memorySystemKind, bool pcD, bool pcS>
 static void execFn_thumb_3_mov(struct ArmCpu *cpu, uint32_t instr) {
     uint_fast8_t vD = (instr & 7) | ((instr >> 4) & 0x08);
     uint_fast8_t v8 = (instr >> 3) & 0xF;
@@ -2654,7 +2625,7 @@ static void execFn_thumb_3_mov(struct ArmCpu *cpu, uint32_t instr) {
     cpuPrvSetReg<pcD>(cpu, vD, v32);
 }
 
-template <bool blx, bool pcS>
+template <int memorySystemKind, bool blx, bool pcS>
 static void execFn_thumb_bl_x(struct ArmCpu *cpu, uint32_t instr) {
     if constexpr (blx) cpu->regs[REG_NO_LR] = cpu->regs[REG_NO_PC] + 1;
 
@@ -2664,7 +2635,7 @@ static void execFn_thumb_bl_x(struct ArmCpu *cpu, uint32_t instr) {
         cpuPrvSetPC(cpu, cpu->regs[(instr >> 3) & 0xF]);
 }
 
-template <bool sp>
+template <int memorySystemKind, bool sp>
 static void execFn_thumb_load_addr(struct ArmCpu *cpu, uint32_t instr) {
     cpuPrvSetReg<false>(
         cpu, (instr >> 8) & 0x07,
@@ -2672,6 +2643,7 @@ static void execFn_thumb_load_addr(struct ArmCpu *cpu, uint32_t instr) {
             ((instr & 0xff) << 2));
 }
 
+template <int memorySystemKind>
 static void execFn_thumb_bl_x_prefix(struct ArmCpu *cpu, uint32_t instr) {
     uint32_t offsetHi = instr & 0x7FF;
 
@@ -2679,6 +2651,7 @@ static void execFn_thumb_bl_x_prefix(struct ArmCpu *cpu, uint32_t instr) {
     cpu->regs[REG_NO_LR] = cpu->regs[REG_NO_PC] + (offsetHi << 12);
 }
 
+template <int memorySystemKind>
 static void execFn_thumb_bl_suffix(struct ArmCpu *cpu, uint32_t instr) {
     const uint32_t lr = cpu->regs[REG_NO_PC] | 1ul;
     const uint32_t offsetLo = instr & 0x7FF;
@@ -2687,6 +2660,7 @@ static void execFn_thumb_bl_suffix(struct ArmCpu *cpu, uint32_t instr) {
     cpu->regs[REG_NO_LR] = lr;
 }
 
+template <int memorySystemKind>
 static void execFn_thumb_blx_suffix(struct ArmCpu *cpu, uint32_t instr) {
     const uint32_t lr = cpu->regs[REG_NO_PC] | 1ul;
     const uint32_t offsetLo = instr & 0x7FF;
@@ -2698,13 +2672,14 @@ static void execFn_thumb_blx_suffix(struct ArmCpu *cpu, uint32_t instr) {
     cpu->T = 0;
 }
 
+template <int memorySystemKind>
 static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderThumb(uint32_t instr) {
     switch (instr >> 12) {
         case 4:  // LDR(3) ADD(4) CMP(3) MOV(3) BX MVN CMP(2) CMN TST ADC SBC NEG MUL LSL(2)
                  // LSR(2) ASR(2) ROR AND EOR ORR BIC
 
             if (instr & 0x0800) {  // LDR(3)
-                return PREFIX_EXEC_FN(execFn_thumb_3_ldr);
+                return PREFIX_EXEC_FN(execFn_thumb_3_ldr<memorySystemKind>);
             } else if (instr & 0x0400) {
                 const bool pcD = ((instr & 7) | ((instr >> 4) & 0x08)) == 15;
                 const bool pcS = ((instr >> 3) & 0xF) == 15;
@@ -2712,42 +2687,57 @@ static ExecFn ATTR_EMCC_NOINLINE cpuPrvDecoderThumb(uint32_t instr) {
 
                 switch ((instr >> 8) & 0x03) {
                     case 0:
-                        return (pcS ? (pcD ? PREFIX_EXEC_FN(execFn_thumb_4_add<true, true>)
-                                           : PREFIX_EXEC_FN(execFn_thumb_4_add<false, true>))
-                                    : (pcD ? PREFIX_EXEC_FN(execFn_thumb_4_add<true, false>)
-                                           : PREFIX_EXEC_FN(execFn_thumb_4_add<false, false>)));
+                        return (
+                            pcS ? (pcD ? PREFIX_EXEC_FN(
+                                             execFn_thumb_4_add<memorySystemKind, true, true>)
+                                       : PREFIX_EXEC_FN(
+                                             execFn_thumb_4_add<memorySystemKind, false, true>))
+                                : (pcD ? PREFIX_EXEC_FN(
+                                             execFn_thumb_4_add<memorySystemKind, true, false>)
+                                       : PREFIX_EXEC_FN(
+                                             execFn_thumb_4_add<memorySystemKind, false, false>)));
 
                     case 2:
-                        return (pcS ? (pcD ? PREFIX_EXEC_FN(execFn_thumb_3_mov<true, true>)
-                                           : PREFIX_EXEC_FN(execFn_thumb_3_mov<false, true>))
-                                    : (pcD ? PREFIX_EXEC_FN(execFn_thumb_3_mov<true, false>)
-                                           : PREFIX_EXEC_FN(execFn_thumb_3_mov<false, false>)));
+                        return (
+                            pcS ? (pcD ? PREFIX_EXEC_FN(
+                                             execFn_thumb_3_mov<memorySystemKind, true, true>)
+                                       : PREFIX_EXEC_FN(
+                                             execFn_thumb_3_mov<memorySystemKind, false, true>))
+                                : (pcD ? PREFIX_EXEC_FN(
+                                             execFn_thumb_3_mov<memorySystemKind, true, false>)
+                                       : PREFIX_EXEC_FN(
+                                             execFn_thumb_3_mov<memorySystemKind, false, false>)));
 
                     case 3:
-                        return blx ? (pcS ? PREFIX_EXEC_FN(execFn_thumb_bl_x<true, true>)
-                                          : PREFIX_EXEC_FN(execFn_thumb_bl_x<true, false>))
-                                   : (pcS ? PREFIX_EXEC_FN(execFn_thumb_bl_x<false, true>)
-                                          : PREFIX_EXEC_FN(execFn_thumb_bl_x<false, false>));
+                        return blx ? (pcS ? PREFIX_EXEC_FN(
+                                                execFn_thumb_bl_x<memorySystemKind, true, true>)
+                                          : PREFIX_EXEC_FN(
+                                                execFn_thumb_bl_x<memorySystemKind, true, false>))
+                                   : (pcS ? PREFIX_EXEC_FN(
+                                                execFn_thumb_bl_x<memorySystemKind, false, true>)
+                                          : PREFIX_EXEC_FN(
+                                                execFn_thumb_bl_x<memorySystemKind, false, false>));
                 }
             }
 
             break;
 
         case 10:
-            return (instr & 0x0800) ? PREFIX_EXEC_FN(execFn_thumb_load_addr<true>)
-                                    : PREFIX_EXEC_FN(execFn_thumb_load_addr<false>);
+            return (instr & 0x0800)
+                       ? PREFIX_EXEC_FN(execFn_thumb_load_addr<memorySystemKind, true>)
+                       : PREFIX_EXEC_FN(execFn_thumb_load_addr<memorySystemKind, false>);
 
         case 14:
         case 15:
             switch ((instr >> 11) & 3) {
                 case 1:
-                    return PREFIX_EXEC_FN(execFn_thumb_blx_suffix);
+                    return PREFIX_EXEC_FN(execFn_thumb_blx_suffix<memorySystemKind>);
 
                 case 2:
-                    return PREFIX_EXEC_FN(execFn_thumb_bl_x_prefix);
+                    return PREFIX_EXEC_FN(execFn_thumb_bl_x_prefix<memorySystemKind>);
 
                 case 3:
-                    return PREFIX_EXEC_FN(execFn_thumb_bl_suffix);
+                    return PREFIX_EXEC_FN(execFn_thumb_bl_suffix<memorySystemKind>);
             }
     }
 
@@ -2759,7 +2749,7 @@ static uint32_t cpuPrvCompressExecFn(ExecFn execFn) {
 #ifdef __EMSCRIPTEN__
     return (uint32_t)execFn;
 #else
-    return (int32_t)((uint8_t *)execFn - (uint8_t *)execFn_noop<true>);
+    return (int32_t)((uint8_t *)execFn - (uint8_t *)execFn_noop<ARM_MEMORY_SYSTEM_MMU, true>);
 #endif
 }
 
@@ -2767,39 +2757,44 @@ static ExecFn cpuPrvDecompressExecFn(uint32_t compressed) {
 #ifdef __EMSCRIPTEN__
     return (ExecFn)compressed;
 #else
-    return (ExecFn)((uint8_t *)execFn_noop<true> + (int32_t)compressed);
+    return (ExecFn)((uint8_t *)execFn_noop<ARM_MEMORY_SYSTEM_MMU, true> + (int32_t)compressed);
 #endif
 }
 
+template <int memorySystemKind>
 uint32_t cpuDecodeArm(uint32_t instr) {
-    return cpuPrvCompressExecFn(cpuPrvDecoderArm<false>(instr));
+    return cpuPrvCompressExecFn(cpuPrvDecoderArm<memorySystemKind, false>(instr));
 }
 
+template uint32_t cpuDecodeArm<ARM_MEMORY_SYSTEM_MMU>(uint32_t instr);
+template uint32_t cpuDecodeArm<ARM_MEMORY_SYSTEM_MPU>(uint32_t instr);
+
+template <int memorySystemKind>
 uint32_t cpuDecodeThumb(uint16_t instr, uint32_t &translatedInstr) {
     translatedInstr = table_thumb2arm[instr];
 
     if (translatedInstr) {
-        return cpuPrvCompressExecFn(cpuPrvDecoderArm<true>(translatedInstr));
+        return cpuPrvCompressExecFn(cpuPrvDecoderArm<memorySystemKind, true>(translatedInstr));
     } else {
         translatedInstr = instr;
-        return cpuPrvCompressExecFn(cpuPrvDecoderThumb(instr));
+        return cpuPrvCompressExecFn(cpuPrvDecoderThumb<memorySystemKind>(instr));
     }
-
-    return cpuPrvCompressExecFn(translatedInstr ? cpuPrvDecoderArm<true>(translatedInstr)
-                                                : cpuPrvDecoderThumb(instr));
 }
+
+template uint32_t cpuDecodeThumb<ARM_MEMORY_SYSTEM_MMU>(uint16_t instr, uint32_t &translatedInstr);
+template uint32_t cpuDecodeThumb<ARM_MEMORY_SYSTEM_MPU>(uint16_t instr, uint32_t &translatedInstr);
 
 #ifdef __EMSCRIPTEN__
 
 // The content of this function will be replaced with a jump table later.
-template <int tier>
+template <int memorySystemKind, int tier>
 static void __attribute__((noinline)) cpuPrvDispatchExecFnArm(ExecFn execFn, struct ArmCpu *cpu,
                                                               uint32_t instr) {
     ((ExecFn)((uint32_t)execFn & 0xffff))(cpu, instr);
 }
 
 // The content of this function will be replaced with a jump table later.
-template <int tier>
+template <int memorySystemKind, int tier>
 static void __attribute__((noinline)) cpuPrvDispatchExecFnThumb(ExecFn execFn, struct ArmCpu *cpu,
                                                                 uint32_t instr) {
     ((ExecFn)((uint32_t)execFn & 0xffff))(cpu, instr);
@@ -3218,9 +3213,18 @@ void cpuReset(struct ArmCpu *cpu, uint32_t pc) {
     cpu->privileged = true;
 
     cpuPrvSetPC(cpu, pc);
-    mmuReset(cpu->mmu);
     icacheInval(cpu->ic);
     systemStateSetUiInitialized(cpu->systemState, false);
+
+    switch (cpu->memorySystemKind) {
+        case ARM_MEMORY_SYSTEM_MMU:
+            mmuReset(cpu->memorySystem.mmu);
+            break;
+
+        case ARM_MEMORY_SYSTEM_MPU:
+            mpuReset(cpu->memorySystem.mpu);
+            break;
+    }
 
     cpuUpdateSlowPath(cpu);
 }
@@ -3239,9 +3243,10 @@ static void initStatic() {
     for (int i = 0; i < 128; i++) table_immShiftImm[i] = cpuPrvImmShiftImmTableEntry(i);
 }
 
-struct ArmCpu *cpuInit(uint32_t pc, struct ArmMem *mem, bool xscale, bool omap, int debugPort,
-                       uint32_t cpuid, uint32_t cacheId, struct PatchDispatch *patchDispatch,
-                       struct PacePatch *pacePatch, struct SystemState *systemState) {
+struct ArmCpu *cpuInit(uint32_t pc, struct ArmMem *mem, uint8_t memorySystemKind, bool xscale,
+                       bool omap, int debugPort, uint32_t cpuid, uint32_t cacheId,
+                       struct PatchDispatch *patchDispatch, struct PacePatch *pacePatch,
+                       struct SystemState *systemState) {
     initStatic();
 
     struct ArmCpu *cpu = (struct ArmCpu *)malloc(sizeof(*cpu));
@@ -3255,22 +3260,32 @@ struct ArmCpu *cpuInit(uint32_t pc, struct ArmMem *mem, bool xscale, bool omap, 
 
     cpu->mem = mem;
 
-    cpu->mmu = mmuInit(mem, xscale);
-    if (!cpu->mmu) ERR("Cannot init MMU");
+    cpu->memorySystemKind = memorySystemKind;
+    if (memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
+        cpu->memorySystem.mmu = mmuInit(mem, xscale);
+        cpu->ic = icacheInit(mem, cpu->memorySystem.mmu);
+        cpu->cp15.cp15mmu =
+            cp15MMUInit(cpu, cpu->memorySystem.mmu, cpu->ic, cpuid, cacheId, xscale, omap);
 
-    paceInit(cpu->mem, cpu->mmu);
+        paceInit(cpu->mem, cpu->memorySystem.mmu);
+    } else {
+        cpu->memorySystem.mpu = mpuCreate();
+        cpu->ic = icacheInit(mem, cpu->memorySystem.mpu);
+        cpu->cp15.cp15mpu = cp15MPUInit(cpu, cpu->memorySystem.mpu, cpu->ic, cpuid, cacheId);
 
-    cpu->ic = icacheInit(mem, cpu->mmu);
+        paceInit(cpu->mem, cpu->memorySystem.mpu);
+    }
+
     if (!cpu->ic) ERR("Cannot init icache");
-
-    cpu->cp15 = cp15Init(cpu, cpu->mmu, cpu->ic, cpuid, cacheId, xscale, omap);
-    if (!cpu->mmu) ERR("Cannot init CP15");
 
     cpu->patchDispatch = patchDispatch;
     cpu->pacePatch = pacePatch;
     cpu->systemState = systemState;
 
     cpu->m68kTrap0Handlers = new M68kTrapHandlerMap();
+
+    // CPAR is only for XScale
+    if (!xscale) cpu->CPAR = 0xffff;
 
     cpuReset(cpu, pc);
 
@@ -3326,8 +3341,8 @@ static void cpuPrvPaceReturn(struct ArmCpu *cpu) {
     if (!paceSave68kState()) return cpuPrvHandlePaceMemoryFault(cpu);
 
     for (uint_fast8_t reg : {1, 4, 5, 6, 7, 8, 9, 10, 11, REG_NO_LR}) {
-        if (!cpuPrvMemOp<4>(cpu, &cpu->regs[reg], cpu->regs[REG_NO_SP], false, cpu->privileged,
-                            &fsr))
+        if (!cpuPrvMemOpGeneric<4, false>(cpu, &cpu->regs[reg], cpu->regs[REG_NO_SP],
+                                          cpu->privileged, &fsr))
             return cpuPrvHandleMemErr(cpu, cpu->regs[REG_NO_SP], true, false, fsr);
 
         cpu->regs[REG_NO_SP] += 4;
@@ -3477,7 +3492,7 @@ ATTR_EMCC_NOINLINE static uint32_t cpuCyclePace(struct ArmCpu *cpu, uint32_t cyc
     return cycleAcc;
 }
 
-template <bool injected>
+template <int memorySystemKind, bool injected>
 ATTR_EMCC_NOINLINE static uint32_t cpuCycleThumb(struct ArmCpu *cpu, uint32_t cycles) {
     uint32_t cycleAcc = 0;
     bool ok;
@@ -3490,12 +3505,15 @@ ATTR_EMCC_NOINLINE static uint32_t cpuCycleThumb(struct ArmCpu *cpu, uint32_t cy
         gdbStubReportPc(cpu->debugStub, cpu->regs[REG_NO_PC],
                         true);  // early in case it changes PC
 
+        cycleAcc += 1;
+
         // FCSE
 #ifdef SUPPORT_FCSE
         if (fetchPc < 0x02000000UL) fetchPc |= cpu->pid;
 #endif
 
-        ok = icacheFetch<2, injected>(cpu->ic, cpu->curInstrPC, &fsr, translatedInstr, decoded);
+        ok = icacheFetch<memorySystemKind, 2, injected>(cpu->ic, cpu->curInstrPC, &fsr,
+                                                        translatedInstr, decoded);
 
         if (!ok) {
             cpuPrvHandleMemErr(cpu, cpu->curInstrPC, false, true, fsr);
@@ -3506,12 +3524,11 @@ ATTR_EMCC_NOINLINE static uint32_t cpuCycleThumb(struct ArmCpu *cpu, uint32_t cy
         cpu->regs[REG_NO_PC] += 2;
 
 #ifdef __EMSCRIPTEN__
-        cpuPrvDispatchExecFnThumb<injected>(cpuPrvDecompressExecFn(decoded), cpu, translatedInstr);
+        cpuPrvDispatchExecFnThumb<memorySystemKind, injected>(cpuPrvDecompressExecFn(decoded), cpu,
+                                                              translatedInstr);
 #else
         cpuPrvDecompressExecFn(decoded)(cpu, translatedInstr);
 #endif
-
-        cycleAcc += 1;
 
         if constexpr (injected) {
             if (cpu->regs[REG_NO_PC] == INJECTED_CALL_LR_MAGIC)
@@ -3524,7 +3541,7 @@ ATTR_EMCC_NOINLINE static uint32_t cpuCycleThumb(struct ArmCpu *cpu, uint32_t cy
     return cycleAcc;
 }
 
-template <bool injected>
+template <int memorySystemKind, bool injected>
 ATTR_EMCC_NOINLINE static uint32_t cpuCycleArm(struct ArmCpu *cpu, uint32_t cycles) {
     uint32_t cycleAcc = 0;
     bool ok;
@@ -3539,12 +3556,15 @@ ATTR_EMCC_NOINLINE static uint32_t cpuCycleArm(struct ArmCpu *cpu, uint32_t cycl
         gdbStubReportPc(cpu->debugStub, cpu->regs[REG_NO_PC],
                         true);  // early in case it changes PC
 
+        cycleAcc += 1;
+
         // FCSE
 #ifdef SUPPORT_FCSE
         if (fetchPc < 0x02000000UL) fetchPc |= cpu->pid;
 #endif
 
-        ok = icacheFetch<4, injected>(cpu->ic, cpu->curInstrPC, &fsr, instr, decoded);
+        ok = icacheFetch<memorySystemKind, 4, injected>(cpu->ic, cpu->curInstrPC, &fsr, instr,
+                                                        decoded);
 
         if (!ok) {
             cpuPrvHandleMemErr(cpu, cpu->curInstrPC, false, true, fsr);
@@ -3555,12 +3575,11 @@ ATTR_EMCC_NOINLINE static uint32_t cpuCycleArm(struct ArmCpu *cpu, uint32_t cycl
         cpu->regs[REG_NO_PC] += 4;
 
 #ifdef __EMSCRIPTEN__
-        cpuPrvDispatchExecFnArm<injected>(cpuPrvDecompressExecFn(decoded), cpu, instr);
+        cpuPrvDispatchExecFnArm<memorySystemKind, injected>(cpuPrvDecompressExecFn(decoded), cpu,
+                                                            instr);
 #else
         cpuPrvDecompressExecFn(decoded)(cpu, instr);
 #endif
-
-        cycleAcc += 1;
 
         if constexpr (injected) {
             if (cpu->regs[REG_NO_PC] == INJECTED_CALL_LR_MAGIC)
@@ -3573,7 +3592,7 @@ ATTR_EMCC_NOINLINE static uint32_t cpuCycleArm(struct ArmCpu *cpu, uint32_t cycl
     return cycleAcc;
 }
 
-template <bool injected>
+template <int memorySystemKind, bool injected>
 ATTR_EMCC_NOINLINE uint32_t cpuCycle(struct ArmCpu *cpu, uint32_t cycles) {
     if (cpu->waitingEventsTotal) {
         if (cpu->waitingFiqs && !cpu->F)
@@ -3584,7 +3603,9 @@ ATTR_EMCC_NOINLINE uint32_t cpuCycle(struct ArmCpu *cpu, uint32_t cycles) {
                             ARM_SR_MODE_IRQ | ARM_SR_I);
     }
 
-    cp15Cycle(cpu->cp15);
+    if (cpu->memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
+        cp15MMUCycle(cpu->cp15.cp15mmu);
+    }
     patchOnBeforeExecute(cpu->patchDispatch, cpu->regs);
 
     cpuClearSlowPath(cpu, SLOW_PATH_REASON_INSTRUCTION_SET_CHANGE | SLOW_PATH_REASON_RESCHEDULE |
@@ -3594,13 +3615,15 @@ ATTR_EMCC_NOINLINE uint32_t cpuCycle(struct ArmCpu *cpu, uint32_t cycles) {
     if (cpu->modePace)
         return cpuCyclePace(cpu, cycles);
     else if (cpu->T)
-        return cpuCycleThumb<injected>(cpu, cycles);
+        return cpuCycleThumb<memorySystemKind, injected>(cpu, cycles);
     else
-        return cpuCycleArm<injected>(cpu, cycles);
+        return cpuCycleArm<memorySystemKind, injected>(cpu, cycles);
 }
 
-template uint32_t cpuCycle<true>(struct ArmCpu *cpu, uint32_t cycles);
-template uint32_t cpuCycle<false>(struct ArmCpu *cpu, uint32_t cycles);
+template uint32_t cpuCycle<ARM_MEMORY_SYSTEM_MMU, true>(struct ArmCpu *cpu, uint32_t cycles);
+template uint32_t cpuCycle<ARM_MEMORY_SYSTEM_MPU, true>(struct ArmCpu *cpu, uint32_t cycles);
+template uint32_t cpuCycle<ARM_MEMORY_SYSTEM_MMU, false>(struct ArmCpu *cpu, uint32_t cycles);
+template uint32_t cpuCycle<ARM_MEMORY_SYSTEM_MPU, false>(struct ArmCpu *cpu, uint32_t cycles);
 
 uint32_t cpuCyclePure(struct ArmCpu *cpu) {
     cpuClearSlowPath(cpu, SLOW_PATH_REASON_INSTRUCTION_SET_CHANGE | SLOW_PATH_REASON_RESCHEDULE |
@@ -3612,20 +3635,24 @@ uint32_t cpuCyclePure(struct ArmCpu *cpu) {
     if (cpu->modePace)
         return cpuCyclePace(cpu, 1);
     else if (cpu->T)
-        return cpuCycleThumb<true>(cpu, 1);
+        return (cpu->memorySystemKind == ARM_MEMORY_SYSTEM_MMU)
+                   ? cpuCycleThumb<ARM_MEMORY_SYSTEM_MMU, true>(cpu, 1)
+                   : cpuCycleThumb<ARM_MEMORY_SYSTEM_MPU, true>(cpu, 1);
     else
-        return cpuCycleArm<true>(cpu, 1);
+        return (cpu->memorySystemKind == ARM_MEMORY_SYSTEM_MMU)
+                   ? cpuCycleArm<ARM_MEMORY_SYSTEM_MMU, true>(cpu, 1)
+                   : cpuCycleArm<ARM_MEMORY_SYSTEM_MPU, true>(cpu, 1);
 }
 
 void cpuStartInjectedSyscall(struct ArmCpu *cpu, uint32_t syscall) {
     const uint8_t table = syscall >> 12;
     uint32_t tableAddr;
-    if (!cpuPrvMemOpEx<4>(cpu, &tableAddr, cpu->regs[9] - table, false, true, NULL))
+    if (!cpuPrvMemOpExGeneric<4, false>(cpu, &tableAddr, cpu->regs[9] - table, true, NULL))
         ERR("failed to dispatch syscall %#010x: unable to read table address\n", syscall);
 
     const uint32_t offset = syscall & 0xfff;
     uint32_t entryAddr;
-    if (!cpuPrvMemOpEx<4>(cpu, &entryAddr, tableAddr + offset, false, true, NULL))
+    if (!cpuPrvMemOpExGeneric<4, false>(cpu, &entryAddr, tableAddr + offset, true, NULL))
         ERR("failed to dispatch syscall %#010x: unable to read entry point\n", syscall);
 
     cpu->modePace = false;
@@ -3643,7 +3670,8 @@ void cpuFinishInjectedSyscall68k(struct ArmCpu *cpu) {
     uint_fast8_t fsr = 0;
 
     // restore r0 / state pointer from stack
-    if (!cpuPrvMemOp<4>(cpu, &cpu->regs[0], cpu->regs[REG_NO_SP], false, cpu->privileged, &fsr))
+    if (!cpuPrvMemOpGeneric<4, false>(cpu, &cpu->regs[0], cpu->regs[REG_NO_SP], cpu->privileged,
+                                      &fsr))
         ERR("failed to restore r0 after injected PACE trap");
 
     paceSetPriviledged(cpu->privileged);
@@ -3710,9 +3738,25 @@ void cpuSetBreakPaceSyscall(struct ArmCpu *cpu, uint16_t syscall) {
     cpu->breakPaceSyscall = syscall;
 }
 
-struct ArmMmu *cpuGetMMU(struct ArmCpu *cpu) { return cpu->mmu; }
+struct ArmMmu *cpuGetMMU(struct ArmCpu *cpu) {
+    if (cpu->memorySystemKind != ARM_MEMORY_SYSTEM_MMU) {
+        ERR("this system does not use a MMU");
+    }
+
+    return cpu->memorySystem.mmu;
+}
+
+struct ArmMpu *cpuGetMPU(struct ArmCpu *cpu) {
+    if (cpu->memorySystemKind != ARM_MEMORY_SYSTEM_MPU) {
+        ERR("this system does not use a MPU");
+    }
+
+    return cpu->memorySystem.mpu;
+}
 
 struct ArmMem *cpuGetMem(struct ArmCpu *cpu) { return cpu->mem; }
+
+uint32_t cpuGetMemorySystemKind(struct ArmCpu *cpu) { return cpu->memorySystemKind; }
 
 void cpuAddM68kTrap0Handler(struct ArmCpu *cpu, uint32_t address, M68kTrapHandler handler) {
     (*cpu->m68kTrap0Handlers)[address] = handler;
@@ -3728,6 +3772,8 @@ void cpuSetModePace(struct ArmCpu *cpu, bool modePace) { cpu->modePace = modePac
 
 bool cpuIsThumb(struct ArmCpu *cpu) { return cpu->T; }
 
+bool cpuHasPendingInterrupt(struct ArmCpu *cpu) { return cpu->waitingEventsTotal > 0; }
+
 void cpuSetCurInstrPC(struct ArmCpu *cpu, uint32_t curInstrPC) { cpu->curInstrPC = curInstrPC; }
 
 uint32_t cpuGetCurInstrPC(struct ArmCpu *cpu) { return cpu->curInstrPC; }
@@ -3735,8 +3781,15 @@ uint32_t cpuGetCurInstrPC(struct ArmCpu *cpu) { return cpu->curInstrPC; }
 template <typename T>
 void cpuSave(ArmCpu *cpu, T &savestate) {
     paceSave(savestate);
-    mmuSave(cpu->mmu, savestate);
-    cp15Save(cpu->cp15, savestate);
+
+    if (cpu->memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
+        mmuSave(cpu->memorySystem.mmu, savestate);
+        cp15MMUSave(cpu->cp15.cp15mmu, savestate);
+    } else {
+        mpuSave(cpu->memorySystem.mpu, savestate);
+        cp15MPUSave(cpu->cp15.cp15mpu, savestate);
+    }
+
     patchDispatchSave(cpu->patchDispatch, savestate);
 
     auto chunk = savestate.GetChunk(ChunkType::cpu, SAVESTATE_VERSION);
@@ -3751,8 +3804,14 @@ void cpuLoad(ArmCpu *cpu, T &loader) {
     icacheInval(cpu->ic);
 
     paceLoad(loader);
-    mmuLoad(cpu->mmu, loader);
-    cp15Load(cpu->cp15, loader);
+
+    if (cpu->memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
+        mmuLoad(cpu->memorySystem.mmu, loader);
+        cp15MMULoad(cpu->cp15.cp15mmu, loader);
+    } else {
+        mpuLoad(cpu->memorySystem.mpu, loader);
+        cp15MPULoad(cpu->cp15.cp15mpu, loader);
+    }
     patchDispatchLoad(cpu->patchDispatch, loader);
 
     uint32_t version;

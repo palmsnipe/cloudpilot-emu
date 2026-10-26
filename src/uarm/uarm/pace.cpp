@@ -1,8 +1,11 @@
 #include "pace.h"
 
-#include <stdlib.h>
+#include <cstdlib>
 
 #include "CPEndian.h"
+#include "CPU.h"
+#include "MMU.h"
+#include "MPU.h"
 #include "cputil.h"
 #include "mem.h"
 #include "memcpy.h"
@@ -15,90 +18,234 @@
 
 #define SAVESTATE_VERSION 1
 
-static struct ArmMem* mem = NULL;
-static struct ArmMmu* mmu = NULL;
+#ifdef __BIG_ENDIAN__
+    #define HI_WORD(x) ((uint16_t*)(x))
+    #define LO_WORD(x) ((uint16_t*)(x) + 1)
+#else
+    #define HI_WORD(x) ((uint16_t*)(x) + 1)
+    #define LO_WORD(x) ((uint16_t*)(x))
+#endif
 
-static uint_fast8_t fsr = 0;
-static uint32_t lastAddr = 0;
-static bool wasWrite = false;
-
-static uint32_t pendingStatus = 0;
-static uint32_t statePtr;
-static bool priviledged = false;
-
+namespace {
 #ifdef __EMSCRIPTEN__
-static cpuop_func* cpufunctbl_base;
+    cpuop_func* cpufunctbl_base;
 #else
-static cpuop_func* cpufunctbl[65536];  // (normally in newcpu.c)
+    cpuop_func* cpufunctbl[65536];  // (normally in newcpu.c)
 #endif
 
-static uint32_t pace_get_le(uint32_t addr, uint8_t size) {
-    if (fsr != 0) return 0;
+    struct ArmMem* mem = nullptr;
 
-    lastAddr = addr;
-    wasWrite = false;
+    union {
+        struct ArmMpu* mpu{nullptr};
+        struct ArmMmu* mmu;
+    } memorySystem;
 
-    MMUTranslateResult translateResult = mmuTranslate(mmu, addr, priviledged, false);
+    uint8_t memorySystemKind = ARM_MEMORY_SYSTEM_MMU;
 
-    if (!MMU_TRANSLATE_RESULT_OK(translateResult)) {
-        fsr = MMU_TRANSLATE_RESULT_FSR(translateResult);
-        return 0;
-    }
+    uint_fast8_t fsr = 0;
+    uint32_t lastAddr = 0;
+    bool wasWrite = false;
 
-    const uint32_t pa = MMU_TRANSLATE_RESULT_PA(translateResult);
+    uint32_t pendingStatus = 0;
+    uint32_t statePtr;
+    bool priviledged = false;
 
-    uint32_t result = 0;
-
-#if __BYTE_ORDER == __BIG_ENDIAN
-    bool ok = memAccess(mem, pa, size, false, reinterpret_cast<uint8_t*>(&result) + 4 - size);
-#else
-    bool ok = memAccess(mem, pa, size, false, &result);
-#endif
-
-    if (!ok) {
-        fsr = 10;  // external abort on non-linefetch
-        return 0;
-    }
-
-    return result;
-}
-
-static uint32_t uae_get32_split(uint32_t addr) {
-    if ((addr & 0x3ff) <= (0x3ff - 4)) {
+    template <int size>
+    uint32_t pace_get_le(uint32_t addr) {
         if (fsr != 0) return 0;
 
         lastAddr = addr;
         wasWrite = false;
 
-        MMUTranslateResult translateResult = mmuTranslate(mmu, addr, priviledged, false);
+        uint32_t pa;
+        if (memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
+            MMUTranslateResult translateResult =
+                mmuTranslate(memorySystem.mmu, addr, priviledged, false);
 
-        if (!MMU_TRANSLATE_RESULT_OK(translateResult)) {
-            fsr = MMU_TRANSLATE_RESULT_FSR(translateResult);
+            if (!MMU_TRANSLATE_RESULT_OK(translateResult)) {
+                fsr = MMU_TRANSLATE_RESULT_FSR(translateResult);
+                return 0;
+            }
+
+            pa = MMU_TRANSLATE_RESULT_PA(translateResult);
+        } else {
+            if (!MPU_TEST_RESULT_OK(mpuTestAddress(memorySystem.mpu, addr, priviledged, false))) {
+                fsr = 1;
+                return 0;
+            }
+
+            pa = addr;
+        }
+
+        uint32_t result = 0;
+
+#if __BYTE_ORDER == __BIG_ENDIAN
+        bool ok = memAccess<size, false>(mem, pa, reinterpret_cast<uint8_t*>(&result) + 4 - size);
+#else
+        bool ok = memAccess<size, false>(mem, pa, &result);
+#endif
+
+        if (!ok) {
+            fsr = 10;  // external abort on non-linefetch
             return 0;
         }
 
-        const uint32_t pa = MMU_TRANSLATE_RESULT_PA(translateResult);
-        uint32_t val_le;
-
-        if (!memAccess(mem, pa, 2, false, &val_le)) {
-            fsr = 10;
-            return 0;
-        }
-
-        lastAddr += 2;
-
-        if (!memAccess(mem, pa + 2, 2, false, (uint8_t*)(&val_le) + 2)) {
-            fsr = 10;
-            return 0;
-        }
-
-        return htobe32(val_le);
-    } else {
-        return htobe32(pace_get_le(addr, 2) | (pace_get_le(addr + 2, 2) << 16));
+        return result;
     }
-}
 
-uint8_t uae_get8(uint32_t addr) { return pace_get_le(addr, 1); }
+    uint32_t uae_get32_split(uint32_t addr) {
+        if (fsr != 0) return 0;
+
+        if (memorySystemKind == ARM_MEMORY_SYSTEM_MMU && (addr & 0x3ff) <= (0x3ff - 4)) {
+            lastAddr = addr;
+            wasWrite = false;
+
+            MMUTranslateResult translateResult =
+                mmuTranslate(memorySystem.mmu, addr, priviledged, false);
+
+            if (!MMU_TRANSLATE_RESULT_OK(translateResult)) {
+                fsr = MMU_TRANSLATE_RESULT_FSR(translateResult);
+                return 0;
+            }
+
+            const uint32_t pa = MMU_TRANSLATE_RESULT_PA(translateResult);
+            uint32_t val_le;
+
+            if (!memAccess<2, false>(mem, pa, LO_WORD(&val_le))) {
+                fsr = 10;
+                return 0;
+            }
+
+            lastAddr += 2;
+
+            if (!memAccess<2, false>(mem, pa + 2, HI_WORD(&val_le))) {
+                fsr = 10;
+                return 0;
+            }
+
+            return bswap32(val_le);
+        } else if (memorySystemKind == ARM_MEMORY_SYSTEM_MPU && (addr & 0xfff) <= (0xfff - 4)) {
+            lastAddr = addr;
+            wasWrite = false;
+
+            if (!MPU_TEST_RESULT_OK(mpuTestAddress(memorySystem.mpu, addr, priviledged, false))) {
+                fsr = 1;
+                return 0;
+            }
+
+            uint32_t val_le;
+
+            if (!memAccess<2, false>(mem, addr, LO_WORD(&val_le))) {
+                fsr = 1;
+                return 0;
+            }
+
+            lastAddr += 2;
+
+            if (!memAccess<2, false>(mem, addr + 2, HI_WORD(&val_le))) {
+                fsr = 1;
+                return 0;
+            }
+
+            return bswap32(val_le);
+        } else {
+            return bswap32(pace_get_le<2>(addr) | (pace_get_le<2>(addr + 2) << 16));
+        }
+    }
+
+    template <int size>
+    void pace_put_le(uint32_t addr, uint32_t value) {
+        if (fsr != 0) return;
+
+        lastAddr = addr;
+        wasWrite = true;
+
+        uint32_t pa;
+        if (memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
+            MMUTranslateResult translateResult =
+                mmuTranslate(memorySystem.mmu, addr, priviledged, true);
+
+            if (!MMU_TRANSLATE_RESULT_OK(translateResult)) {
+                fsr = MMU_TRANSLATE_RESULT_FSR(translateResult);
+                return;
+            }
+
+            pa = MMU_TRANSLATE_RESULT_PA(translateResult);
+        } else {
+            if (!MPU_TEST_RESULT_OK(mpuTestAddress(memorySystem.mpu, addr, priviledged, true))) {
+                fsr = 1;
+                return;
+            }
+
+            pa = addr;
+        }
+
+#if __BYTE_ORDER == __BIG_ENDIAN
+        bool ok = memAccess<size, true>(mem, pa, reinterpret_cast<uint8_t*>(&value) + 4 - size);
+#else
+        bool ok = memAccess<size, true>(mem, pa, &value);
+#endif
+
+        if (!ok) {
+            fsr = 10;  // external abort on non-linefetch
+        }
+    }
+
+    void uae_put32_split(uint32_t addr, uint32_t value) {
+        if (fsr != 0) return;
+        value = bswap32(value);
+
+        if (memorySystemKind == ARM_MEMORY_SYSTEM_MMU && (addr & 0x3ff) <= (0x3ff - 4)) {
+            lastAddr = addr;
+            wasWrite = true;
+
+            MMUTranslateResult translateResult =
+                mmuTranslate(memorySystem.mmu, addr, priviledged, false);
+
+            if (!MMU_TRANSLATE_RESULT_OK(translateResult)) {
+                fsr = MMU_TRANSLATE_RESULT_FSR(translateResult);
+                return;
+            }
+
+            const uint32_t pa = MMU_TRANSLATE_RESULT_PA(translateResult);
+
+            if (!memAccess<2, true>(mem, pa, LO_WORD(&value))) {
+                fsr = 10;
+                return;
+            }
+
+            lastAddr += 2;
+
+            if (!memAccess<2, true>(mem, pa + 2, HI_WORD(&value))) fsr = 10;
+        } else if (memorySystemKind == ARM_MEMORY_SYSTEM_MPU && (addr & 0xfff) <= (0xfff - 4)) {
+            lastAddr = addr;
+            wasWrite = true;
+
+            if (!MPU_TEST_RESULT_OK(mpuTestAddress(memorySystem.mpu, addr, priviledged, true))) {
+                fsr = 1;
+                return;
+            }
+
+            if (!memAccess<2, true>(mem, addr, LO_WORD(&value))) {
+                fsr = 10;
+                return;
+            }
+
+            lastAddr += 2;
+
+            if (!memAccess<2, true>(mem, addr + 2, HI_WORD(&value))) fsr = 10;
+        } else {
+            pace_put_le<2>(addr, value);
+            pace_put_le<2>(addr + 2, value >> 16);
+        }
+    }
+
+}  // namespace
+
+// The following functions are called by UAE
+extern "C" {
+
+uint8_t uae_get8(uint32_t addr) { return pace_get_le<1>(addr); }
 
 uint16_t uae_get16(uint32_t addr) {
     if (!fsr && addr & 0x01) {
@@ -106,7 +253,7 @@ uint16_t uae_get16(uint32_t addr) {
         return 0;
     }
 
-    return htobe16(pace_get_le(addr, 2));
+    return htobe16(pace_get_le<2>(addr));
 }
 
 uint32_t uae_get32(uint32_t addr) {
@@ -121,39 +268,11 @@ uint32_t uae_get32(uint32_t addr) {
             return uae_get32_split(addr);
 
         default:
-            return htobe32(pace_get_le(addr, 4));
+            return htobe32(pace_get_le<4>(addr));
     }
 }
 
-static void pace_put_le(uint32_t addr, uint32_t value, uint8_t size) {
-    if (fsr != 0) return;
-
-    lastAddr = addr;
-    wasWrite = true;
-
-    // fprintf(stderr, "%u byte write %#010x to %#010x\n", (uint32_t)size, value, addr);
-
-    MMUTranslateResult translateResult = mmuTranslate(mmu, addr, priviledged, true);
-
-    if (!MMU_TRANSLATE_RESULT_OK(translateResult)) {
-        fsr = MMU_TRANSLATE_RESULT_FSR(translateResult);
-        return;
-    }
-
-    uint32_t pa = MMU_TRANSLATE_RESULT_PA(translateResult);
-
-#if __BYTE_ORDER == __BIG_ENDIAN
-    bool ok = memAccess(mem, pa, size, true, reinterpret_cast<uint8_t*>(&value) + 4 - size);
-#else
-    bool ok = memAccess(mem, pa, size, true, &value);
-#endif
-
-    if (!ok) {
-        fsr = 10;  // external abort on non-linefetch
-    }
-}
-
-void uae_put8(uint32_t addr, uint8_t value) { pace_put_le(addr, value, 1); };
+void uae_put8(uint32_t addr, uint8_t value) { pace_put_le<1>(addr, value); };
 
 void uae_put16(uint32_t addr, uint16_t value) {
     if (!fsr && addr & 0x01) {
@@ -161,39 +280,7 @@ void uae_put16(uint32_t addr, uint16_t value) {
         return;
     }
 
-    pace_put_le(addr, be16toh(value), 2);
-}
-
-static void uae_put32_split(uint32_t addr, uint32_t value) {
-    value = htobe32(value);
-
-    if ((addr & 0x3ff) <= (0x3ff - 4)) {
-        if (fsr != 0) return;
-
-        lastAddr = addr;
-        wasWrite = true;
-
-        MMUTranslateResult translateResult = mmuTranslate(mmu, addr, priviledged, false);
-
-        if (!MMU_TRANSLATE_RESULT_OK(translateResult)) {
-            fsr = MMU_TRANSLATE_RESULT_FSR(translateResult);
-            return;
-        }
-
-        const uint32_t pa = MMU_TRANSLATE_RESULT_PA(translateResult);
-
-        if (!memAccess(mem, pa, 2, true, &value)) {
-            fsr = 10;
-            return;
-        }
-
-        lastAddr += 2;
-
-        if (!memAccess(mem, pa + 2, 2, true, (uint8_t*)(&value) + 2)) fsr = 10;
-    } else {
-        pace_put_le(addr, value, 2);
-        pace_put_le(addr + 2, value >> 16, 2);
-    }
+    pace_put_le<2>(addr, be16toh(value));
 }
 
 void uae_put32(uint32_t addr, uint32_t value) {
@@ -209,7 +296,7 @@ void uae_put32(uint32_t addr, uint32_t value) {
             break;
 
         default:
-            pace_put_le(addr, be32toh(value), 4);
+            pace_put_le<4>(addr, be32toh(value));
             break;
     }
 }
@@ -248,6 +335,7 @@ unsigned long op_line1010(uint32_t opcode) REGPARAM {
 }
 
 void notifiyReturn() { pendingStatus = pace_status_return; }
+}
 
 static void staticInit() {
     static bool initialized = false;
@@ -331,11 +419,20 @@ static void staticInit() {
     initialized = true;
 }
 
-void paceInit(struct ArmMem* _mem, struct ArmMmu* _mmu) {
+void paceInit(struct ArmMem* _mem, struct ArmMmu* mmu) {
     staticInit();
-
     mem = _mem;
-    mmu = _mmu;
+
+    memorySystemKind = ARM_MEMORY_SYSTEM_MMU;
+    memorySystem.mmu = mmu;
+}
+
+void paceInit(struct ArmMem* _mem, struct ArmMpu* mpu) {
+    staticInit();
+    mem = _mem;
+
+    memorySystemKind = ARM_MEMORY_SYSTEM_MPU;
+    memorySystem.mpu = mpu;
 }
 
 void paceSetStatePtr(uint32_t addr) { statePtr = addr; }
@@ -423,7 +520,14 @@ bool paceLoad68kState() {
                          : (uint8_t*)stateScratchBuffer;
 
     struct MemcpyResult result;
-    memcpy_armToHost(state, statePtr, sizeof(stateScratchBuffer), priviledged, mem, mmu, &result);
+
+    if (memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
+        memcpy_armToHost(state, statePtr, sizeof(stateScratchBuffer), priviledged, mem,
+                         memorySystem.mmu, &result);
+    } else {
+        memcpy_armToHost(state, statePtr, sizeof(stateScratchBuffer), priviledged, mem,
+                         memorySystem.mpu, &result);
+    }
 
     if (!result.ok) {
         lastAddr = result.faultAddr;
@@ -465,7 +569,14 @@ bool paceSave68kState() {
     }
 
     struct MemcpyResult result;
-    memcpy_hostToArm(statePtr, state, sizeof(stateScratchBuffer), priviledged, mem, mmu, &result);
+
+    if (memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
+        memcpy_hostToArm(statePtr, state, sizeof(stateScratchBuffer), priviledged, mem,
+                         memorySystem.mmu, &result);
+    } else {
+        memcpy_hostToArm(statePtr, state, sizeof(stateScratchBuffer), priviledged, mem,
+                         memorySystem.mpu, &result);
+    }
 
     if (!result.ok) {
         lastAddr = result.faultAddr;

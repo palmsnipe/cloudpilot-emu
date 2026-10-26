@@ -3,28 +3,26 @@
 #ifndef _RAM_H_
 #define _RAM_H_
 
-#include <stdbool.h>
-#include <stdint.h>
+#include <cstdint>
 
 #include "mem.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 struct ArmRam;
-struct SoC;
+class SoC;
 struct MemoryBuffer;
 
-struct ArmRam* ramInit(struct ArmMem* mem, struct SoC* soc, uint32_t adr, uint32_t sz,
+struct ArmRam* ramInit(struct ArmMem* mem, class SoC* soc, uint32_t adr, uint32_t sz,
                        const struct MemoryBuffer* buf, bool primary);
+
+template <int size, bool write>
+bool ramAccessF(void* userData, uint32_t pa, void* bufP);
 
 bool ramAccessF(void* userData, uint32_t pa, uint_fast8_t size, bool write, void* bufP);
 
 void ramSetFramebuffer(struct ArmRam* ram, uint32_t base, uint32_t size);
 
-#ifdef __cplusplus
-}
-#endif
+void* ramResolveAddress(struct ArmRam* ram, uint32_t pa, uint32_t size);
+
+void ramMarkDirty(struct ArmRam* ram, uint32_t base, uint32_t size);
 
 #endif

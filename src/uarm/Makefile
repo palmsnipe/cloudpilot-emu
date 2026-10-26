@@ -2,7 +2,7 @@
 
 CFLAGS_COMMON := \
 	-Wextra -Wall -Wno-unused-parameter -Wno-unknown-pragmas \
-	-Wno-visibility -Wno-constant-conversion -Wno-constant-logical-operand \
+	-Wno-visibility -Wno-constant-conversion -Wno-constant-logical-operand -Wno-array-bounds \
 	-D_FILE_OFFSET_BITS=64
 
 CFLAGS_EMCC_EXTRA = -g
@@ -38,24 +38,6 @@ YARN = yarn
 
 SOURCE_C = 								\
 	cputil.c							\
-	uarm/sdcard.c 						\
-	uarm/patches.c						\
-	uarm/syscall.c						\
-	uarm/mem.c 							\
-	uarm/memory_buffer.c				\
-	uarm/RAM.c 							\
-	uarm/ROM.c 							\
-	uarm/gdbstub.c						\
-	uarm/keys.c 						\
-	uarm/timeutil.c						\
-	uarm/app_launcher.c 				\
-	uarm/pxa270_UDC.c 					\
-	uarm/pxa270_IMC.c 					\
-	uarm/pxa270_KPC.c 					\
-	uarm/pxa270_WMMX.c 					\
-	uarm/pace_patch.c 					\
-	uarm/peephole.c						\
-	uarm/patch68k.c 					\
 	uarm/uae/cpudefs.c 					\
 	uarm/uae/cpuemu.c 					\
 	uarm/uae/cpustbl.c 					\
@@ -63,16 +45,49 @@ SOURCE_C = 								\
 	uarm/uae/newcpu.c
 
 SOURCE_CXX =		 					\
-	uarm/socPXA.cpp						\
-	uarm/netlib.cpp						\
-	uarm/netlib_backend.cpp				\
-	uarm/netlib_native.cpp				\
+	uarm/SoC.cpp \
+	uarm/soc_PXA.cpp \
+	uarm/soc_pv.cpp \
+	uarm/pv_ic.cpp \
+	uarm/pv_timer.cpp \
+	uarm/pv_uart.cpp \
+	uarm/pv_hypercall_interface.cpp \
+	uarm/pv_display.cpp \
+	uarm/pv_keys.cpp \
+	uarm/pv_rtc.cpp \
+	uarm/pv_audio.cpp \
+	uarm/pv_touch.cpp \
+	uarm/pv_sysctl.cpp \
+	uarm/pv_storage.cpp \
+	uarm/device_configuration.cpp \
+	uarm/patch68k.cpp \
+	uarm/peephole.cpp \
+	uarm/pace_patch.cpp \
+	uarm/app_launcher.cpp \
+	uarm/timeutil.cpp \
+	uarm/keys.cpp \
+	uarm/gdbstub.cpp \
+	uarm/ROM.cpp \
+	uarm/RAM.cpp \
+	uarm/memory_buffer.cpp \
+	uarm/mem.cpp \
+	uarm/syscall.cpp \
+	uarm/sdcard.cpp \
+	uarm/patches.cpp \
+	uarm/netlib.cpp \
+	uarm/netlib_backend.cpp \
+	uarm/netlib_native.cpp \
 	MainLoop.cpp						\
 	uarm/patch_dispatch.cpp				\
 	uarm/icache.cpp						\
 	uarm/CPU.cpp						\
 	uarm/pace.cpp 						\
 	uarm/MMU.cpp						\
+	uarm/MPU.cpp						\
+	uarm/pxa270_WMMX.cpp				\
+	uarm/pxa270_KPC.cpp					\
+	uarm/pxa270_IMC.cpp					\
+	uarm/pxa270_UDC.cpp					\
 	uarm/pxa_TIMR.cpp 					\
 	uarm/pxa_IC.cpp						\
 	uarm/pxa_LCD.cpp					\
@@ -97,7 +112,8 @@ SOURCE_CXX =		 					\
 	uarm/uartdev_bcm2035.cpp			\
 	uarm/vSD.cpp						\
 	uarm/devicePalmTungstenE2.cpp 		\
-	uarm/cp15.cpp 						\
+	uarm/cp15mmu.cpp 					\
+	uarm/cp15mpu.cpp 					\
 	uarm/memcpy.cpp						\
 	uarm/syscall_dispatch.cpp			\
 	uarm/db_installer.cpp				\
@@ -137,7 +153,7 @@ OBJECTS_EXTRA_NATIVE = ../common/libcommon.a
 OBJECTS_EXTRA_TEST = ../common/libcommon.a
 OBJECTS_EXTRA_EMCC = ../common/libcommon-wasm.a
 
-BINARY_NATIVE = cp-uarm
+BINARY_NATIVE = cp-uarm$(EXE_SUFFIX)
 BINARY_EMCC = uarm_web.wasm
 BINARY_TEST = test/test
 
@@ -170,7 +186,7 @@ test: $(BINARY_TEST)
 emscripten: $(OPTIMIZED_BINARY_WASM)
 
 $(PROCESSED_BINARY_WASM): $(BINARY_EMCC)
-	if test -z "$(DEVELOP)"; then $(YARN) --cwd ./tools/build-jump-table && $(YARN) --cwd ./tools/build-jump-table build-jump-table "$$(pwd)/$^" "$$(pwd)/$@"; fi
+	if test -z "$(DEVELOP)"; then $(YARN) --cwd ./tools/build-jump-table && $(YARN) --cwd ./tools/build-jump-table build-jump-table "$$(pwd)/$^" "$$(pwd)/$@"; else cp $^ $@; fi
 
 $(OPTIMIZED_BINARY_WASM): $(PROCESSED_BINARY_WASM)
 	if test -n "$(DEVELOP)"; then cp $^ $@; else $(WASMOPT) $(WASMOPT_FLAGS) -o $@ $^; fi

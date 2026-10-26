@@ -19,7 +19,7 @@
 #define PXA_TIMR_BASE_HZ 3686400ULL
 
 struct PxaTimr {
-    struct SocIc *ic;
+    struct PxaIc *ic;
 
     uint32_t OSMR[12];  // Match Register 0-11
     uint32_t OSCR;     // Counter Register
@@ -58,18 +58,18 @@ static uint32_t pxaTimrPrvCounterFrequency(const struct PxaTimr *timr, uint_fast
 
 static void pxaTimrPrvRaiseLowerInts(struct PxaTimr *timr) {
     if (timr->interruptsSuspendCount > 0) {
-        socIcInt(timr->ic, PXA_I_TIMR0, false);
-        socIcInt(timr->ic, PXA_I_TIMR1, false);
-        socIcInt(timr->ic, PXA_I_TIMR2, false);
-        socIcInt(timr->ic, PXA_I_TIMR3, false);
-        socIcInt(timr->ic, PXA_I_TIMR4_11, false);
+        pxaIcInt(timr->ic, PXA_I_TIMR0, false);
+        pxaIcInt(timr->ic, PXA_I_TIMR1, false);
+        pxaIcInt(timr->ic, PXA_I_TIMR2, false);
+        pxaIcInt(timr->ic, PXA_I_TIMR3, false);
+        pxaIcInt(timr->ic, PXA_I_TIMR4_11, false);
     } else {
-        socIcInt(timr->ic, PXA_I_TIMR0, (timr->OSSR & 1) != 0);
-        socIcInt(timr->ic, PXA_I_TIMR1, (timr->OSSR & 2) != 0);
-        socIcInt(timr->ic, PXA_I_TIMR2, (timr->OSSR & 4) != 0);
-        socIcInt(timr->ic, PXA_I_TIMR3, (timr->OSSR & 8) != 0);
+        pxaIcInt(timr->ic, PXA_I_TIMR0, (timr->OSSR & 1) != 0);
+        pxaIcInt(timr->ic, PXA_I_TIMR1, (timr->OSSR & 2) != 0);
+        pxaIcInt(timr->ic, PXA_I_TIMR2, (timr->OSSR & 4) != 0);
+        pxaIcInt(timr->ic, PXA_I_TIMR3, (timr->OSSR & 8) != 0);
         if (timr->pxa270)
-            socIcInt(timr->ic, PXA_I_TIMR4_11, (timr->OSSR & 0xff0) != 0);
+            pxaIcInt(timr->ic, PXA_I_TIMR4_11, (timr->OSSR & 0xff0) != 0);
     }
 }
 
@@ -265,7 +265,7 @@ static bool pxaTimrPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
     return true;
 }
 
-struct PxaTimr *pxaTimrInit(struct ArmMem *physMem, struct SocIc *ic, bool pxa270) {
+struct PxaTimr *pxaTimrInit(struct ArmMem *physMem, struct PxaIc *ic, bool pxa270) {
     struct PxaTimr *timr = (struct PxaTimr *)malloc(sizeof(*timr));
 
     if (!timr) ERR("cannot alloc OSTIMER");

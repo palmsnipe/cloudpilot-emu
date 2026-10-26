@@ -3,11 +3,10 @@
 #ifndef _PXA_IC_H_
 #define _PXA_IC_H_
 
-#include "soc_IC.h"
+#include <cstdint>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+#include "CPU.h"
+#include "mem.h"
 
 #define PXA_I_CIF 33  // PXA27x
 
@@ -47,14 +46,18 @@ extern "C" {
 #define PXA_I_MSL 1       // PXA27x
 #define PXA_I_SSP3 0      // PXA27x
 
-#ifdef __cplusplus
-}
+class SoC;
+struct PxaIc;
+
+struct PxaIc *pxaIcInit(struct ArmCpu *cpu, struct ArmMem *physMem, class SoC *soc,
+                        uint_fast8_t socRev);
+
+void pxaIcInt(struct PxaIc *ic, uint_fast8_t intNum, bool raise);
 
 template <typename T>
-void pxaIcSave(struct SocIc* ic, T& savestate);
+void pxaIcSave(struct PxaIc *ic, T &savestate);
 
 template <typename T>
-void pxaIcLoad(struct SocIc* ic, T& loader);
-#endif
+void pxaIcLoad(struct PxaIc *ic, T &loader);
 
 #endif

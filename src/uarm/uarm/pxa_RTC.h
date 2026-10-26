@@ -5,27 +5,18 @@
 
 #include "CPU.h"
 #include "mem.h"
-#include "soc_IC.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
+#include "pxa_IC.h"
 
 struct PxaRtc;
 
-struct PxaRtc* pxaRtcInit(struct ArmMem* physMem, struct SocIc* ic);
+struct PxaRtc* pxaRtcInit(struct ArmMem* physMem, struct PxaIc* ic);
 
 void pxaRtcTick(struct PxaRtc* rtc);
-
-#ifdef __cplusplus
-}
 
 template <typename T>
 void pxaRtcSave(struct PxaRtc* rtc, T& savestate);
 
 template <typename T>
 void pxaRtcLoad(struct PxaRtc* rtc, T& loader);
-
-#endif
 
 #endif

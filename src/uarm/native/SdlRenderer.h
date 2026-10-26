@@ -3,13 +3,16 @@
 
 #include <SDL.h>
 
+#include <cstdint>
+
 #include "Rotation.h"
 #include "SoC.h"
-#include "device.h"
+#include "device_configuration.h"
 
 class SdlRenderer {
    public:
-    SdlRenderer(SDL_Window* window, SoC* soc, int scale, Rotation rotation);
+    SdlRenderer(SDL_Window* window, SoC* soc, int scale, DisplayConfiguration& displayConfiguration,
+                Rotation rotation);
     ~SdlRenderer();
 
     void Draw(bool forceRedraw);
@@ -23,16 +26,19 @@ class SdlRenderer {
     SDL_Renderer* renderer{nullptr};
 
     SDL_Texture* frameTexture{nullptr};
+    SDL_Texture* intermediateTexture{nullptr};
     SDL_Texture* silkscreenTexture{nullptr};
 
     bool frameTextureValid{false};
     bool lcdEnabled{true};
 
+    uint32_t flushPipelineCounter{0};
+
     SoC* soc{nullptr};
 
     const int scale;
     Rotation rotation;
-    DeviceDisplayConfiguration displayConfiguration;
+    DisplayConfiguration displayConfiguration;
 
    private:
     SdlRenderer();

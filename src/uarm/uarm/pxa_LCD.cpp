@@ -2,9 +2,9 @@
 
 #include "pxa_LCD.h"
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 #include <algorithm>
 
@@ -29,9 +29,9 @@
 #define SAVESTATE_VERSION 0
 
 struct PxaLcd {
-    struct SocIc *ic;
+    struct PxaIc *ic;
     struct ArmMem *mem;
-    struct SoC *soc;
+    class SoC *soc;
 
     // registers
     uint32_t lccr0, lccr1, lccr2, lccr3, lccr4, lccr5, liicr, trgbr, tcr;
@@ -110,7 +110,7 @@ static void pxaLcdPrvUpdateInts(struct PxaLcd *lcd) {
 
     if ((ints && !lcd->intWasPending) || (!ints && lcd->intWasPending)) {
         lcd->intWasPending = !!ints;
-        socIcInt(lcd->ic, PXA_I_LCD, !!ints);
+        pxaIcInt(lcd->ic, PXA_I_LCD, !!ints);
     }
 }
 
@@ -366,7 +366,7 @@ static bool pxaLcdPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size, 
 static uint32_t pxaLcdPrvGetWord(struct PxaLcd *lcd, uint32_t addr) {
     uint32_t v;
 
-    if (!memAccess(lcd->mem, addr, 4, false, &v)) return 0;
+    if (!memAccess<4, false>(lcd->mem, addr, &v)) return 0;
 
     return v;
 }
@@ -401,7 +401,7 @@ static void pxaLcdUpdatePalette(struct PxaLcd *lcd, int32_t len) {
         if (dirty) *entry_mapped = unpack_rgb16(*entry);
     }
 
-    if (dirty) socSetFramebufferDirty(lcd->soc);
+    if (dirty) lcd->soc->SetFramebufferDirty();
 }
 
 static void pxaLcdPrvScreenDataPixel(struct PxaLcd *lcd, uint32_t color) {
@@ -432,14 +432,14 @@ static void pxaLcdPrvScreenDataDma(struct PxaLcd *lcd, uint32_t addr /*PA*/, uin
             //         (int)(1 << bpp));
 
             lcd->framebufferDirty = true;
-            lcd->framebufferTrackingActive = socSetFramebuffer(lcd->soc, addr, len);
+            lcd->framebufferTrackingActive = lcd->soc->SetFramebuffer(addr, len);
         } else {
             // fprintf(stderr,
             //         "framebuffer size %u bytes does not match depth %d bpp, assuming segmented "
             //         "framebuffer\n",
             //         len, (int)(1 << bpp));
 
-            socSetFramebuffer(lcd->soc, 0, 0);
+            lcd->soc->SetFramebuffer(0, 0);
             lcd->framebufferDirty = true;
             lcd->framebufferTrackingActive = false;
         }
@@ -496,6 +496,7 @@ static void pxaLcdPrvScreenDataDma(struct PxaLcd *lcd, uint32_t addr /*PA*/, uin
     }
 
     lcd->framebufferDirty = false;
+    lcd->soc->ClearFramebufferDirty();
 }
 
 static bool pxaLcdPrvLoadChannelDescriptor(struct PxaLcd *lcd, unsigned channel) {
@@ -683,7 +684,7 @@ void pxaLcdSetFramebufferDirty(struct PxaLcd *lcd) { lcd->framebufferDirty = tru
 
 bool pxaLcdIsEnabled(struct PxaLcd *lcd) { return lcd->lccr0 & 0x0001; }
 
-struct PxaLcd *pxaLcdInit(struct ArmMem *physMem, struct SoC *soc, struct SocIc *ic,
+struct PxaLcd *pxaLcdInit(struct ArmMem *physMem, class SoC *soc, struct PxaIc *ic,
                           struct MemoryBuffer *buffer, uint16_t width, uint16_t height) {
     struct PxaLcd *lcd = (struct PxaLcd *)malloc(sizeof(*lcd));
 
@@ -736,9 +737,9 @@ void pxaLcdLoad(struct PxaLcd *lcd, T &loader) {
 
     if (lcd->framebufferTrackingActive) {
         lcd->framebufferTrackingActive =
-            socSetFramebuffer(lcd->soc, lcd->framebufferBase, lcd->framebufferSize);
+            lcd->soc->SetFramebuffer(lcd->framebufferBase, lcd->framebufferSize);
     } else {
-        socSetFramebuffer(lcd->soc, 0, 0);
+        lcd->soc->SetFramebuffer(0, 0);
     }
 }
 

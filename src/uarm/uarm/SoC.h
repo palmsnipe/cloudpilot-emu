@@ -1,118 +1,206 @@
-//(c) uARM project    https://github.com/uARM-Palm/uARM    uARM@dmitry.gr
-
 #ifndef _SOC_H_
 #define _SOC_H_
 
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
+#include <memory.h>
 
-#include "SoC_type.h"
+#include <cstdint>
+
 #include "buffer.h"
+#include "device_configuration.h"
 #include "device_type5.h"
 #include "keys.h"
+#include "memory_buffer.h"
+#include "queue.h"
+#include "savestate/ChunkTypeUarm.h"
+#include "savestate/Savestate.h"
+#include "sdcard.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-#define CHAR_CTL_C -1L
-#define CHAR_NONE -2L
-
-struct SoC;
-struct AudioQueue;
-struct ArmCpu;
-struct SyscallDispatch;
+struct ArmRam;
+struct ArmRom;
+struct ArmMem;
 struct NAND;
+struct ArmCpu;
 struct SystemState;
+struct SyscallDispatch;
+struct PacePatch;
+struct PatchDispatch;
+struct AudioQueue;
+struct PatchContext;
 
-typedef bool (*SdSectorR)(uint32_t secNum, void *buf);
-typedef bool (*SdSectorW)(uint32_t secNum, const void *buf);
+class SoC {
+   public:
+    virtual void Reset();
 
-struct SoC *socInit(enum DeviceType5 deviceType, uint32_t ramSize, void *romData,
-                    const uint32_t romSize, uint8_t *nandContent, size_t nandSize, int gdbPort,
-                    uint_fast8_t socRev);
+    virtual uint64_t Run(uint64_t maxCycles, uint64_t cyclesPerSecond) = 0;
+    virtual bool RunToPaceSyscall(uint16_t syscall, uint64_t maxCycles,
+                                  uint64_t cyclesPerSecond) = 0;
+    virtual bool ExecuteInjected(uint64_t maxCycles, uint64_t cyclesPerSecond) = 0;
 
-void socReset(struct SoC *soc);
+    uint64_t GetInjectedTimeNsec() { return injectedTimeNsec; }
+    void ResetInjectedTimeNsec() { injectedTimeNsec = 0; }
 
-uint64_t socRun(struct SoC *soc, uint64_t maxCycles, uint64_t cyclesPerSecond);
-bool socRunToPaceSyscall(struct SoC *soc, uint16_t syscall, uint64_t maxCycles,
-                         uint64_t cyclesPerSecond);
-bool socExecuteInjected(struct SoC *soc, struct ArmCpu *cpu, uint64_t maxCycles,
-                        uint64_t cyclesPerSecond);
-uint64_t socGetInjectedTimeNsec(struct SoC *soc);
-void socResetInjectedTimeNsec(struct SoC *soc);
+    void KeyDown(enum KeyId key);
+    void KeyUp(enum KeyId key);
+    void PenDown(int x, int y);
+    void PenUp();
+    bool PenInputPending();
 
-uint32_t *socGetPendingFrame(struct SoC *soc);
-uint32_t *socGetCurrentFrame(struct SoC *soc);
-void socResetPendingFrame(struct SoC *soc);
+    void SetFramebufferDirty(uint32_t pa = 0, uint32_t size = ~0u);
+    bool SetFramebuffer(uint32_t start, uint32_t size);
+    void ClearFramebufferDirty();
 
-void socKeyDown(struct SoC *soc, enum KeyId key);
-void socKeyUp(struct SoC *soc, enum KeyId key);
-void socPenDown(struct SoC *soc, int x, int y);
-void socPenUp(struct SoC *soc);
-bool socPenInputPending(struct SoC *soc);
-void socSyncOrientation(struct SoC *soc);
+    void Sleep();
+    void Wakeup(uint8_t wakeupSource);
 
-void socSleep(struct SoC *soc);
-void socWakeup(struct SoC *soc, uint8_t wakeupSource);
+    void SetAudioQueue(struct AudioQueue *audioQueue);
+    void SetPcmOutputEnabled(bool pcmOutputEnabled);
+    void SetPcmSuspended(bool pcmSuspended);
+    void SetPcmInputEnabled(bool pcmInputEnabled);
+    void SetMicQueue(struct AudioQueue *micQueue);
 
-void socSetFramebufferDirty(struct SoC *soc);
-bool socSetFramebuffer(struct SoC *soc, uint32_t start, uint32_t size);
+    Buffer GetRomData();
 
-bool socSetCameraImage(struct SoC *soc, const uint8_t *pixels, uint32_t width, uint32_t height,
-                       uint32_t pitch);
+    struct Buffer GetNandData();
+    struct Buffer GetNandDirtyPages();
+    bool IsNandDirty();
+    void SetNandDirty(bool isDirty);
 
-void socSetAudioQueue(struct SoC *soc, struct AudioQueue *audioQueue);
-void socSetMicQueue(struct SoC *soc, struct AudioQueue *micQueue);
-void socSetPcmSuspended(struct SoC *soc, bool pcmSuspended);
-void socSetPcmInputEnabled(struct SoC *soc, bool pcmInputEnabled);
+    Buffer GetMemoryData();
+    Buffer GetMemoryDirtyPages();
 
-void socSetPcmOutputEnabled(struct SoC *soc, bool pcmOutputEnabled);
+    virtual bool Save() = 0;
+    virtual bool Load(size_t savestateSize, void *savestateData) = 0;
+    struct Buffer GetSavestate();
 
-struct Buffer socGetRomData(struct SoC *soc);
+    void SdInsert();
+    bool SdRemount();
+    void SdEject();
+    bool SdInserted() { return cardInserted; }
 
-struct Buffer socGetNandData(struct SoC *soc);
-struct Buffer socGetNandDirtyPages(struct SoC *soc);
-bool socIsNandDirty(struct SoC *soc);
-void socSetNandDirty(struct SoC *soc, bool isDirty);
+    virtual void DumpMMU() = 0;
 
-struct Buffer socGetMemoryData(struct SoC *soc);
-struct Buffer socGetMemoryDirtyPages(struct SoC *soc);
-bool socPatchPaceFromRam(struct SoC *soc);
-void socTryPatchPaceAfterRamWrite(struct SoC *soc, uint32_t address, uint32_t size);
+    struct ArmCpu *GetCpu() { return cpu; }
+    struct SyscallDispatch *GetSyscallDispatch() { return syscallDispatch; };
+    uint32_t GetRamSize() { return ramSize; };
+    struct NAND *GetNand() { return nand; };
+    struct SystemState *GetSystemState() { return systemState; };
 
-bool socSave(struct SoC *soc);
-bool socLoad(struct SoC *soc, size_t savestateSize, void *savestateData);
-struct Buffer socGetSavestate(struct SoC *soc);
+    virtual void JamKey(enum KeyId key, uint32_t durationMsec) = 0;
 
-void socSdInsert(struct SoC *soc);
-bool socSdRemount(struct SoC *soc);
-void socSdEject(struct SoC *soc);
-bool socSdInserted(struct SoC *soc);
+    bool IsPacePatched();
+    virtual uint64_t GetTime() = 0;
 
-void socDumpMMU(struct SoC *soc);
+    // Actual SoC needs to implement those, the other virtuals are taken
+    // care of in soc_generic.h
+    virtual uint32_t *GetPendingFrame(uint32_t &firstDirtyLine, uint32_t &lastDirtyLine) = 0;
+    virtual uint32_t *GetCurrentFrame() = 0;
+    virtual void ResetPendingFrame() = 0;
+    virtual DeviceType5 GetDeviceType() = 0;
+    virtual DisplayMode GetDisplayMode() = 0;
+    virtual void SuspendTimerInterrupts(bool suspendInterrupts) = 0;
+    virtual bool LcdEnabled() = 0;
 
-enum DeviceType5 socGetDeviceType(struct SoC *soc);
+    // Optional hooks for devices with additional features (Zire 72 / TX).
+    virtual bool SetCameraImage(const uint8_t *pixels, uint32_t width, uint32_t height,
+                                uint32_t pitch) {
+        return false;
+    }
+    virtual void SyncOrientation() {}
+    virtual bool PatchPaceFromRam() { return false; }
+    virtual void TryPatchPaceAfterRamWrite(uint32_t address, uint32_t size) {}
 
-struct ArmCpu *socGetCpu(struct SoC *soc);
-struct SyscallDispatch *socGetSyscallDispatch(struct SoC *soc);
-bool socIsPacePatched(struct SoC *soc);
+   protected:
+    // Actual SoC needs to implement those, the other virtuals are taken
+    // care of in soc_generic.h
+    virtual void OnSetFramebufferDirty() = 0;
+    virtual bool OnSleep() = 0;
+    virtual void OnWakeup() = 0;
+    virtual void OnSetAudioQueue(struct AudioQueue *audioQueue) = 0;
+    virtual void OnSetPcmOutputEnabled() = 0;
+    virtual void OnSetPcmSuspended() = 0;
+    virtual void OnSetPcmInputEnabled() {}
+    virtual void OnSetMicQueue(struct AudioQueue *micQueue) {}
+    virtual void OnSdInsert() = 0;
+    virtual void OnSdRemount() = 0;
+    virtual void OnSdEject() = 0;
+    virtual void OnPenUp() {}
+    virtual void OnRamWrite(uint32_t pa, uint32_t size) {}
 
-uint32_t socGetRamSize(struct SoC *soc);
+   protected:
+    struct PenEvent {
+        bool penDown;
+        int x, y;
 
-void socJamKey(struct SoC *soc, enum KeyId key, uint32_t durationMsec);
+        static PenEvent PenDown(int x, int y);
+        static PenEvent PenUp();
+    };
 
-struct NAND *socGetNand(struct SoC *soc);
+    struct KeyEvent {
+        bool keyDown;
+        enum KeyId key;
 
-void socSuspendTimerInterrupts(struct SoC *soc, bool suspendInterrupts);
+        static KeyEvent KeyDown(enum KeyId key);
+        static KeyEvent KeyUp(enum KeyId key);
+    };
 
-struct SystemState *socGetSystemState(struct SoC *soc);
+   protected:
+    SoC();
 
-bool socLcdEnabled(struct SoC *soc);
+   protected:
+    ArmRom *rom{nullptr};
+    ArmRam *ram{nullptr};
+    ArmCpu *cpu{nullptr};
+    ArmMem *mem{nullptr};
 
-#ifdef __cplusplus
-}
-#endif
+    NAND *nand{nullptr};
 
-#endif
+    SystemState *systemState{nullptr};
+    SyscallDispatch *syscallDispatch{nullptr};
+    PacePatch *pacePatch{nullptr};
+    PatchDispatch *patchDispatch{nullptr};
+    PatchContext *patchContext{nullptr};
+
+    MemoryBuffer bufferMemory{};
+
+    std::unique_ptr<Savestate<ChunkType>> savestate;
+    std::unique_ptr<Savestate<ChunkType>> powerOnState;
+
+    std::unique_ptr<Queue<PenEvent>> penEventQueue;
+    std::unique_ptr<Queue<KeyEvent>> keyEventQueue;
+    struct AudioQueue *audioQueue;
+
+    bool sleeping{false};
+    bool framebufferDirty{true};
+    bool pcmEnabled{false};
+    bool pcmSuspended{false};
+    bool pcmInputEnabled{false};
+    uint64_t injectedTimeNsec{0};
+
+    DisplayConfiguration displayConfiguration{};
+
+    uint64_t eventQueueTicks{0};
+    uint64_t eventQueueTicksAtPenDown{0};
+    uint64_t eventQueueTicksAtPenUp{0};
+    int penX{0};
+    int penY{0};
+    KeyId jammedKey{keyInvalid};
+    uint64_t releaseJammedKeyAt{0};
+    bool penDown{false};
+
+    bool cardInserted{false};
+    char cardId[SD_CARD_ID_MAX_LEN + 1]{};
+
+    uint32_t ramBase{0};
+    uint32_t ramSize{0};
+
+    uint32_t framebufferAccessLowWatermark{0};
+    uint32_t framebufferAccessHighWatermark{~0u};
+
+   private:
+    SoC(const SoC &) = delete;
+    SoC(SoC &&) = delete;
+    SoC &operator=(const SoC &) = delete;
+    SoC &operator=(SoC &&) = delete;
+};
+
+#endif  // _SOC_H_
