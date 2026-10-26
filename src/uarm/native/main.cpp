@@ -30,11 +30,13 @@
 #include "device_configuration.h"
 #include "device_type5.h"
 #include "md5.h"
+#include "netlib.h"
 #include "rom_info5.h"
 #include "sdcard.h"
 #include "session/session_file5.h"
 #include "soc_PXA.h"
 #include "soc_pv.h"
+#include "syscall_dispatch.h"
 
 using namespace std;
 
@@ -49,6 +51,8 @@ struct Options {
     optional<unsigned int> ramSize;
     bool smallWindow;
     optional<DisplayMode> displayMode;
+    bool netNative;
+    bool traceNetlib;
 };
 
 namespace {
@@ -280,6 +284,13 @@ namespace {
             soc->SdInsert();
         }
 
+        // Net.lib registration and native redirection are configured lazily:
+        // injected syscalls need the guest to be running, which only happens
+        // once the main loop starts. Retry until the guest reaches its event
+        // loop and the setup succeeds.
+        bool netlibPending = options.netNative;
+        uint64_t netlibNextTryUsec = 0;
+
         AudioQueue* audioQueue = audioQueueCreate(AUDIO_QUEUE_SIZE);
         soc->SetAudioQueue(audioQueue);
 
@@ -323,6 +334,26 @@ namespace {
             if (!options.disableAudio) soc->SetPcmSuspended(audioDriver.GetAudioBackpressure());
 
             mainLoop.Cycle(now);
+
+            if (netlibPending && now >= netlibNextTryUsec) {
+                uint16_t netRefNum = 0xffff;
+                if (syscall68k_NetLibEnsure(soc->GetSyscallDispatch(), &netRefNum)) {
+                    const uint32_t nativeNetlibCode = syscall68k_GetResourcePointer(
+                        soc->GetSyscallDispatch(), 0x6c696272, 0x6e65746c, 0x616d6463, 0);
+                    const bool configured = netlibConfigure(true, options.traceNetlib, netRefNum,
+                                                            soc->GetCpu(), nativeNetlibCode);
+                    if (options.traceNetlib) {
+                        if (configured)
+                            cerr << "native NetLib redirection enabled for refnum " << netRefNum
+                                 << endl;
+                        else
+                            cerr << "native ARM NetLib entry points were not discovered" << endl;
+                    }
+                    netlibPending = false;
+                } else {
+                    netlibNextTryUsec = now + 500000;
+                }
+            }
 
             sdlRenderer->Draw(sdlEventHandler.RedrawRequested());
             sdlEventHandler.ClearRedrawRequested();
@@ -368,6 +399,7 @@ namespace {
 
         audioDriver.Pause();
         cli::Stop();
+        netlibReset();
 
         return true;
     }
@@ -430,6 +462,16 @@ int main(int argc, char** argv) {
             throw runtime_error("invalid display mode");
         });
 
+    program.add_argument("--net-native")
+        .help("enable native NetLib redirection")
+        .default_value(false)
+        .implicit_value(true);
+
+    program.add_argument("--trace-netlib")
+        .help("trace native NetLib calls")
+        .default_value(false)
+        .implicit_value(true);
+
     program.add_argument("--script").help("execute script on startup").metavar("<script file>");
 
     try {
@@ -455,7 +497,9 @@ int main(int argc, char** argv) {
                        .script = program.present("--script"),
                        .ramSize = program.present<unsigned int>("--ram-size"),
                        .smallWindow = program.get<bool>("--small-window"),
-                       .displayMode = program.present<DisplayMode>("--display")};
+                       .displayMode = program.present<DisplayMode>("--display"),
+                       .netNative = program.get<bool>("--net-native"),
+                       .traceNetlib = program.get<bool>("--trace-netlib")};
 
     logEnable();
 
