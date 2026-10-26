@@ -210,7 +210,7 @@ bool Send(struct ArmCpu* cpu) {
     const int16_t result =
         netlib::Send(handle, bufferP ? buffer.data() : nullptr, length,
                      static_cast<uint16_t>(cpuGetRegExternal(cpu, 3)),
-                     static_cast<int32_t>(StackArgument(cpu, 2)), error);
+                     static_cast<int32_t>(StackArgument(cpu, 2)), 0, 0, 0, error);
     Done(cpu, StackArgument(cpu, 3), result, error);
     return true;
 }
@@ -220,11 +220,13 @@ bool Receive(struct ArmCpu* cpu) {
     const uint32_t bufferP = cpuGetRegExternal(cpu, 1);
     const uint16_t length = static_cast<uint16_t>(cpuGetRegExternal(cpu, 2));
     std::vector<uint8_t> buffer(length);
-    uint16_t error = 0;
+    uint16_t error = 0, outFamily = 0, outPort = 0;
+    uint32_t outAddress = 0;
     const int16_t result =
         netlib::Receive(handle, bufferP ? buffer.data() : nullptr, length,
                         static_cast<uint16_t>(cpuGetRegExternal(cpu, 3)),
-                        static_cast<int32_t>(StackArgument(cpu, 2)), error);
+                        static_cast<int32_t>(StackArgument(cpu, 2)), 0, outFamily, outPort,
+                        outAddress, error);
     if (result > 0) WriteBytes(cpu, bufferP, buffer.data(), result);
     Done(cpu, StackArgument(cpu, 3), result, error);
     return true;

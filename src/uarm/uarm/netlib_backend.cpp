@@ -32,12 +32,14 @@ int16_t Connect(int16_t, uint16_t, uint16_t, uint32_t, uint16_t& error) {
     return -1;
 }
 
-int16_t Send(int16_t, const void*, uint16_t, uint16_t, int32_t, uint16_t& error) {
+int16_t Send(int16_t, const void*, uint16_t, uint16_t, int32_t, uint16_t, uint16_t, uint32_t,
+             uint16_t& error) {
     error = kErrorInternal;
     return -1;
 }
 
-int16_t Receive(int16_t, void*, uint16_t, uint16_t, int32_t, uint16_t& error) {
+int16_t Receive(int16_t, void*, uint16_t, uint16_t, int32_t, uint16_t, uint16_t&, uint16_t&,
+                uint32_t&, uint16_t& error) {
     error = kErrorInternal;
     return -1;
 }
@@ -311,7 +313,8 @@ int16_t Connect(int16_t handle, uint16_t family, uint16_t port, uint32_t address
 }
 
 int16_t Send(int16_t handle, const void* buffer, uint16_t length, uint16_t flags,
-             int32_t timeout, uint16_t& error) {
+             int32_t timeout, uint16_t family, uint16_t port, uint32_t address,
+             uint16_t& error) {
     Slot* slot = GetSlot(handle);
     if (!slot) {
         error = kErrorSocketNotOpen;
@@ -328,7 +331,17 @@ int16_t Send(int16_t handle, const void* buffer, uint16_t length, uint16_t flags
         return -1;
     }
 
-    const ssize_t count = send(slot->fd, buffer, length, MessageFlags(flags));
+    ssize_t count;
+    if (family != 0) {
+        sockaddr_in destination{};
+        destination.sin_family = AF_INET;
+        destination.sin_port = port;
+        destination.sin_addr.s_addr = address;
+        count = sendto(slot->fd, buffer, length, MessageFlags(flags),
+                       reinterpret_cast<sockaddr*>(&destination), sizeof(destination));
+    } else {
+        count = send(slot->fd, buffer, length, MessageFlags(flags));
+    }
     if (count < 0) {
         error = MapErrno(errno);
         return -1;
@@ -339,7 +352,8 @@ int16_t Send(int16_t handle, const void* buffer, uint16_t length, uint16_t flags
 }
 
 int16_t Receive(int16_t handle, void* buffer, uint16_t length, uint16_t flags,
-                int32_t timeout, uint16_t& error) {
+                int32_t timeout, uint16_t family, uint16_t& outFamily, uint16_t& outPort,
+                uint32_t& outAddress, uint16_t& error) {
     Slot* slot = GetSlot(handle);
     if (!slot) {
         error = kErrorSocketNotOpen;
@@ -356,7 +370,18 @@ int16_t Receive(int16_t handle, void* buffer, uint16_t length, uint16_t flags,
         return -1;
     }
 
-    const ssize_t count = recv(slot->fd, buffer, length, MessageFlags(flags));
+    ssize_t count;
+    if (family != 0) {
+        sockaddr_in source{};
+        socklen_t sourceLength = sizeof(source);
+        count = recvfrom(slot->fd, buffer, length, MessageFlags(flags),
+                         reinterpret_cast<sockaddr*>(&source), &sourceLength);
+        outFamily = source.sin_family;
+        outPort = source.sin_port;
+        outAddress = source.sin_addr.s_addr;
+    } else {
+        count = recv(slot->fd, buffer, length, MessageFlags(flags));
+    }
     if (count < 0) {
         error = MapErrno(errno);
         return -1;
