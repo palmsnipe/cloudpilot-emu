@@ -444,29 +444,6 @@ uint16_t syscall68k_SysUIAppSwitch(struct SyscallDispatch* sd, uint32_t flags, u
     });
 }
 
-bool syscall68k_SysLibFindByName(struct SyscallDispatch* sd, const char* name, uint16_t* refNum) {
-    if (!name || !refNum || !syscallDispatchPrepare(sd)) return false;
-
-    const size_t nameLen = strlen(name) + 1;
-    const uint32_t scratch = syscall68k_MemPtrNew(sd, SC_EXECUTE_PURE, nameLen + 2);
-    if (!scratch) return false;
-
-    const uint32_t refP = scratch + nameLen;
-    bool ok = syscallDispatch_memcpy_fromHost(sd, scratch, name, nameLen);
-    if (ok) {
-        const uint16_t err = syscall68k(sd, SC_EXECUTE_FULL, SYSCALL_68K_SYS_LIB_FIND, false, [=]() {
-            pacePush32(refP);
-            pacePush32(scratch);
-        });
-        uint8_t bytes[2];
-        ok = err == 0 && syscallDispatch_memcpy_toHost(sd, bytes, refP, sizeof(bytes));
-        if (ok) *refNum = static_cast<uint16_t>((bytes[0] << 8) | bytes[1]);
-    }
-
-    syscall68k_MemPtrFree(sd, SC_EXECUTE_PURE, scratch);
-    return ok;
-}
-
 uint32_t syscall68k_GetResourcePointer(struct SyscallDispatch* sd, uint32_t databaseType,
                                        uint32_t databaseCreator, uint32_t resourceType,
                                        uint16_t resourceId) {
