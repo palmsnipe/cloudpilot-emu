@@ -10,7 +10,7 @@
 #include "memory_buffer.h"
 #include "savestate/savestateAll.h"
 
-#define SAVESTATE_VERSION 0
+#define SAVESTATE_VERSION 1
 
 #define SD_SWITCH_STATUS_SIZE 64
 #define SD_SWITCH_GROUP_COUNT 6
@@ -63,7 +63,7 @@ struct VSD {
     uint32_t selectedFunctions;
 
     template <typename T>
-    void DoSaveLoad(T &chunkHelper) {
+    void DoSaveLoad(T &chunkHelper, uint32_t version) {
         uint8_t state8 = static_cast<uint8_t>(state);
 
         chunkHelper.Do32(nSec)
@@ -74,9 +74,19 @@ struct VSD {
             .Do32(nSec)
             .Do32(prevAcmd41Param)
             .Do32(curSec)
-            .Do32(numBlocksExpected)
-            .DoBuffer(curBuf, sizeof(curBuf))
-            .Do32(selectedFunctions);
+            .Do32(numBlocksExpected);
+
+        if (version == 0) {
+            // Version 0 stored the original 8-byte switch status buffer and
+            // had no selected-functions field.
+            uint8_t oldBuf[8] = {};
+            chunkHelper.DoBuffer(oldBuf, sizeof(oldBuf));
+            memset(curBuf, 0, sizeof(curBuf));
+            memcpy(curBuf, oldBuf, sizeof(oldBuf));
+            selectedFunctions = 0;
+        } else {
+            chunkHelper.DoBuffer(curBuf, sizeof(curBuf)).Do32(selectedFunctions);
+        }
 
         state = static_cast<State>(state8);
     }
@@ -783,16 +793,17 @@ void vsdSave(struct VSD *vsd, T &savestate) {
     if (!chunk) abort();
 
     SaveChunkHelper helper(*chunk);
-    vsd->DoSaveLoad(helper);
+    vsd->DoSaveLoad(helper, SAVESTATE_VERSION);
 }
 
 template <typename T>
 void vsdLoad(struct VSD *vsd, T &loader) {
-    auto chunk = loader.GetChunkOrFail(ChunkType::vsd, SAVESTATE_VERSION, "vsd");
+    uint32_t version;
+    auto chunk = loader.GetChunkOrFail(ChunkType::vsd, SAVESTATE_VERSION, "vsd", version);
     if (!chunk) return;
 
     LoadChunkHelper helper(*chunk);
-    vsd->DoSaveLoad(helper);
+    vsd->DoSaveLoad(helper, version);
 }
 
 template void vsdSave<Savestate<ChunkType>>(VSD *vsd, Savestate<ChunkType> &savestate);
