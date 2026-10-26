@@ -84,8 +84,14 @@ bool SocketOpen(uint16_t trap) {
     const int type = paceGet8(StackPointer() + 4);
     const int protocol = static_cast<int16_t>(Argument16(6));
     const uint32_t errorP = Argument32(12);
+    if (tracing)
+        std::fprintf(stderr, "NetLib[%u] socket-open args domain=%d type=%d protocol=%d\n",
+                     refNum, domain, type, protocol);
     uint16_t error = 0;
     const int16_t handle = netlib::SocketOpen(domain, type, protocol, error);
+    if (tracing)
+        std::fprintf(stderr, "NetLib[%u] socket-open result handle=%d error=%u\n", refNum,
+                     handle, error);
     return Done(errorP, handle, error);
 }
 
