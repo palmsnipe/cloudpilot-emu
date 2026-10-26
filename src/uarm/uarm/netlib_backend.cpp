@@ -27,6 +27,11 @@ int16_t OptionGetError(int16_t, uint16_t& value, uint16_t& error) {
     return -1;
 }
 
+int16_t Bind(int16_t, uint16_t, uint16_t, uint32_t, uint16_t& error) {
+    error = kErrorInternal;
+    return -1;
+}
+
 int16_t Connect(int16_t, uint16_t, uint16_t, uint32_t, uint16_t& error) {
     error = kErrorInternal;
     return -1;
@@ -285,6 +290,31 @@ int16_t OptionGetError(int16_t handle, uint16_t& value, uint16_t& error) {
     value = socketError ? MapErrno(socketError) : 0;
     error = 0;
     return 0;
+}
+
+int16_t Bind(int16_t handle, uint16_t family, uint16_t port, uint32_t address,
+             uint16_t& error) {
+    Slot* slot = GetSlot(handle);
+    if (!slot) {
+        error = kErrorSocketNotOpen;
+        return -1;
+    }
+    if (family != 2) {
+        error = kErrorParam;
+        return -1;
+    }
+
+    sockaddr_in hostAddress{};
+    hostAddress.sin_family = AF_INET;
+    hostAddress.sin_port = port;
+    hostAddress.sin_addr.s_addr = address;
+    if (bind(slot->fd, reinterpret_cast<sockaddr*>(&hostAddress), sizeof(hostAddress)) == 0) {
+        error = 0;
+        return 0;
+    }
+
+    error = MapErrno(errno);
+    return -1;
 }
 
 int16_t Connect(int16_t handle, uint16_t family, uint16_t port, uint32_t address,

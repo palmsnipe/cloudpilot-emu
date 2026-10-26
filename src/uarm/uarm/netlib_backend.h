@@ -21,6 +21,8 @@ int16_t SocketClose(int16_t handle, uint16_t& error);
 int16_t OptionSet(int16_t handle, uint16_t level, uint16_t option, bool value,
                   uint16_t valueLength, uint16_t lingerSeconds, uint16_t& error);
 int16_t OptionGetError(int16_t handle, uint16_t& value, uint16_t& error);
+int16_t Bind(int16_t handle, uint16_t family, uint16_t port, uint32_t address,
+             uint16_t& error);
 int16_t Connect(int16_t handle, uint16_t family, uint16_t port, uint32_t address,
                 uint16_t& error);
 int16_t Send(int16_t handle, const void* buffer, uint16_t length, uint16_t flags,

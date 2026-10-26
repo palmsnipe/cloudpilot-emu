@@ -2,14 +2,19 @@
 
 #include "Commands.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "CPEndian.h"
+#include "CPU.h"
 #include "Cli.h"
 #include "FileUtil.h"
 #include "SoC.h"
@@ -18,6 +23,8 @@
 #include "db_installer.h"
 #include "db_list.h"
 #include "md5.h"
+#include "netlib.h"
+#include "netlib_native.h"
 #include "sdcard.h"
 #include "session/session_file5.h"
 #include "syscall_dispatch.h"
@@ -405,6 +412,262 @@ namespace {
              << flush;
     }
 
+    class NativeNetLibHarness {
+       public:
+        NativeNetLibHarness(SoC* soc) : soc(soc), cpu(soc->GetCpu()) {
+            for (unsigned i = 0; i < 16; ++i) savedRegs[i] = cpuGetRegExternal(cpu, i);
+
+            sp = savedRegs[13] - 0x1000;
+            errP = sp + 0x40;
+            addrP = sp + 0x60;
+            bufP = sp + 0x80;
+            lenP = sp + 0xa0;
+            nameP = sp + 0xc0;
+            dnsBufP = sp + 0x100;
+            loopP = sp + 0x800;
+
+            write32(loopP, 0xeafffffe);
+        }
+
+        ~NativeNetLibHarness() { restore(); }
+
+        bool call(uint32_t entry, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3,
+                  uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0, uint32_t a3 = 0,
+                  uint32_t a4 = 0) {
+            if (!write32(sp, a0) || !write32(sp + 4, a1) || !write32(sp + 8, a2) ||
+                !write32(sp + 12, a3) || !write32(sp + 16, a4))
+                return false;
+
+            cpuSetReg(cpu, 0, r0);
+            cpuSetReg(cpu, 1, r1);
+            cpuSetReg(cpu, 2, r2);
+            cpuSetReg(cpu, 3, r3);
+            cpuSetReg(cpu, 13, sp);
+            cpuSetReg(cpu, 14, loopP);
+            cpuSetReg(cpu, 15, entry);
+
+            soc->ExecuteInjected(20000, 100000000);
+            return true;
+        }
+
+        int16_t result() const { return static_cast<int16_t>(cpuGetRegExternal(cpu, 0)); }
+
+        uint32_t rawResult() const { return cpuGetRegExternal(cpu, 0); }
+
+        uint16_t error() const {
+            uint16_t value = 0;
+            read16(errP, value);
+            return value;
+        }
+
+        void clearError() { write16(errP, 0); }
+
+        bool write8(uint32_t address, uint8_t value) {
+            return cpuMemOpExternal(cpu, &value, address, 1, true);
+        }
+
+        bool write16(uint32_t address, uint16_t value) {
+            return cpuMemOpExternal(cpu, &value, address, 2, true);
+        }
+
+        bool write32(uint32_t address, uint32_t value) {
+            return cpuMemOpExternal(cpu, &value, address, 4, true);
+        }
+
+        bool read8(uint32_t address, uint8_t& value) const {
+            return cpuMemOpExternal(cpu, &value, address, 1, false);
+        }
+
+        bool read16(uint32_t address, uint16_t& value) const {
+            return cpuMemOpExternal(cpu, &value, address, 2, false);
+        }
+
+        bool read32(uint32_t address, uint32_t& value) const {
+            return cpuMemOpExternal(cpu, &value, address, 4, false);
+        }
+
+        bool writeBytes(uint32_t address, const void* data, size_t size) {
+            const auto* bytes = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < size; ++i)
+                if (!write8(address + i, bytes[i])) return false;
+            return true;
+        }
+
+        bool writeString(uint32_t address, const char* value) {
+            return writeBytes(address, value, strlen(value) + 1);
+        }
+
+        string readBytes(uint32_t address, size_t size) const {
+            string value;
+            for (size_t i = 0; i < size; ++i) {
+                uint8_t byte = 0;
+                if (!read8(address + i, byte)) break;
+                value.push_back(static_cast<char>(byte));
+            }
+            return value;
+        }
+
+        SoC* soc;
+        ArmCpu* cpu;
+        uint32_t savedRegs[16];
+        uint32_t sp, errP, addrP, bufP, lenP, nameP, dnsBufP, loopP;
+
+       private:
+        void restore() {
+            for (unsigned i = 0; i < 16; ++i) cpuSetReg(cpu, i, savedRegs[i]);
+            cpuClearSlowPath(cpu, SLOW_PATH_REASON_INJECTED_CALL_DONE);
+        }
+    };
+
+    void CmdNetlibNativeTest(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (!args.empty()) return env.PrintUsage();
+
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        SoC* soc = ctx->soc;
+        ArmCpu* cpu = soc->GetCpu();
+
+        if (cpuIsModePace(cpu) || cpuIsThumb(cpu)) {
+            cout << "netlib-native-test: CPU is not in ARM mode" << endl << flush;
+            return;
+        }
+
+        const uint32_t entryOpen = netlibNativeEntryForTrap(0xa807);
+        const uint32_t entryClose = netlibNativeEntryForTrap(0xa808);
+        const uint32_t entryBind = netlibNativeEntryForTrap(0xa80b);
+        const uint32_t entryOptionGet = netlibNativeEntryForTrap(0xa80a);
+        const uint32_t entryConnect = netlibNativeEntryForTrap(0xa80c);
+        const uint32_t entrySend = netlibNativeEntryForTrap(0xa811);
+        const uint32_t entryReceive = netlibNativeEntryForTrap(0xa813);
+        const uint32_t entryGetHostByName = netlibNativeEntryForTrap(0xa81b);
+        if (!entryOpen || !entryClose || !entryBind || !entryOptionGet || !entryConnect ||
+            !entrySend || !entryReceive || !entryGetHostByName) {
+            cout << "netlib-native-test: native NetLib not discovered" << endl << flush;
+            return;
+        }
+
+        NativeNetLibHarness h(soc);
+        const uint32_t refNum = netlibGetRefNum();
+
+        h.clearError();
+        h.call(entryOpen, refNum, 2, 1, 0, 0, h.errP);
+        const int16_t tcpHandle = h.result();
+        cout << "native tcp socketOpen handle=" << tcpHandle << " err=" << h.error() << endl
+             << flush;
+
+        if (tcpHandle > 0) {
+            h.write16(h.addrP, 2);
+            h.write16(h.addrP + 2, 0x901f);      // htons(8080)
+            h.write32(h.addrP + 4, 0x0100007f);  // inet_addr("127.0.0.1")
+
+            h.clearError();
+            h.call(entryConnect, refNum, static_cast<uint32_t>(tcpHandle), h.addrP, 8, 0,
+                   h.errP);
+            cout << "native tcp connect result=" << h.result() << " err=" << h.error() << endl
+                 << flush;
+
+            h.write16(h.bufP, 0);
+            h.write16(h.lenP, 0);
+            h.clearError();
+            h.call(entryOptionGet, refNum, static_cast<uint32_t>(tcpHandle), 0xffff, 0x1007,
+                   h.bufP, h.lenP, 0, h.errP);
+            uint16_t socketError = 0, optionLength = 0;
+            h.read16(h.bufP, socketError);
+            h.read16(h.lenP, optionLength);
+            cout << "native option-get result=" << h.result() << " err=" << h.error()
+                 << " value=" << socketError << " len=" << optionLength << endl
+                 << flush;
+
+            h.writeString(h.bufP, "ping");
+            h.clearError();
+            h.call(entrySend, refNum, static_cast<uint32_t>(tcpHandle), h.bufP, 4, 0, 0, 0, 0,
+                   h.errP);
+            cout << "native tcp send result=" << h.result() << " err=" << h.error() << endl
+                 << flush;
+
+            this_thread::sleep_for(chrono::milliseconds(500));
+
+            h.clearError();
+            h.call(entryReceive, refNum, static_cast<uint32_t>(tcpHandle), h.bufP, 4, 0, 0, 0,
+                   0, h.errP);
+            const int16_t received = h.result();
+            cout << "native tcp receive result=" << received << " err=" << h.error()
+                 << " data=" << h.readBytes(h.bufP, received > 0 ? received : 0) << endl
+                 << flush;
+
+            h.clearError();
+            h.call(entryClose, refNum, static_cast<uint32_t>(tcpHandle), 0, h.errP);
+            cout << "native tcp socketClose result=" << h.result() << " err=" << h.error()
+                 << endl
+                 << flush;
+        }
+
+        h.clearError();
+        h.call(entryOpen, refNum, 2, 2, 0, 0, h.errP);
+        const int16_t udpHandle = h.result();
+        cout << "native udp socketOpen handle=" << udpHandle << " err=" << h.error() << endl
+             << flush;
+
+        if (udpHandle > 0) {
+            h.write16(h.addrP, 2);
+            h.write16(h.addrP + 2, 0);
+            h.write32(h.addrP + 4, 0);
+            h.clearError();
+            h.call(entryBind, refNum, static_cast<uint32_t>(udpHandle), h.addrP, 8, 0,
+                   h.errP);
+            cout << "native udp bind result=" << h.result() << " err=" << h.error() << endl
+                 << flush;
+
+            h.write16(h.addrP, 2);
+            h.write16(h.addrP + 2, 0x911f);      // htons(8081)
+            h.write32(h.addrP + 4, 0x0100007f);  // inet_addr("127.0.0.1")
+            h.writeString(h.bufP, "ping");
+
+            h.clearError();
+            h.call(entrySend, refNum, static_cast<uint32_t>(udpHandle), h.bufP, 4, 0, h.addrP,
+                   8, 0, h.errP);
+            cout << "native udp send result=" << h.result() << " err=" << h.error() << endl
+                 << flush;
+
+            this_thread::sleep_for(chrono::milliseconds(500));
+
+            h.write16(h.addrP, 0);
+            h.write16(h.addrP + 2, 0);
+            h.write32(h.addrP + 4, 0);
+            h.write16(h.lenP, 8);
+            h.clearError();
+            h.call(entryReceive, refNum, static_cast<uint32_t>(udpHandle), h.bufP, 4, 0,
+                   h.addrP, h.lenP, 0, h.errP);
+            const int16_t udpReceived = h.result();
+            uint16_t fromFamily = 0, fromPort = 0, fromLength = 0;
+            uint32_t fromAddress = 0;
+            h.read16(h.addrP, fromFamily);
+            h.read16(h.addrP + 2, fromPort);
+            h.read32(h.addrP + 4, fromAddress);
+            h.read16(h.lenP, fromLength);
+            cout << "native udp receive result=" << udpReceived << " err=" << h.error()
+                 << " data=" << h.readBytes(h.bufP, udpReceived > 0 ? udpReceived : 0)
+                 << " from=" << fromFamily << ":" << fromPort << " len=" << fromLength
+                 << endl
+                 << flush;
+
+            h.clearError();
+            h.call(entryClose, refNum, static_cast<uint32_t>(udpHandle), 0, h.errP);
+            cout << "native udp socketClose result=" << h.result() << " err=" << h.error()
+                 << endl
+                 << flush;
+        }
+
+        h.writeString(h.nameP, "localhost");
+        h.clearError();
+        h.call(entryGetHostByName, refNum, h.nameP, h.dnsBufP, 0, h.errP);
+        uint32_t dnsAddress = 0;
+        h.read32(h.dnsBufP + 552, dnsAddress);
+        cout << "native dns buffer=0x" << hex << h.rawResult() << " expected=0x" << h.dnsBufP
+             << " err=" << dec << h.error() << " address=0x" << hex << dnsAddress << dec
+             << endl
+             << flush;
+    }
+
     void CmdTap(vector<string> args, cli::CommandEnvironment& env, void* context) {
         if (args.size() != 2) return env.PrintUsage();
 
@@ -559,6 +822,9 @@ namespace {
           .usage = "launch <name>",
           .description = "Launch app",
           .cmd = CmdLaunch},
+         {.name = "netlib-native-test",
+          .description = "Exercise ARM native NetLib entry points.",
+          .cmd = CmdNetlibNativeTest},
          {.name = "tap",
           .usage = "tap <x> <y>",
           .description = "Tap native Palm screen or silkscreen coordinates.",

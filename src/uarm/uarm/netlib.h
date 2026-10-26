@@ -22,6 +22,7 @@ bool netlibConfigure(bool enabled, bool trace, uint16_t refNum, struct ArmCpu* c
 void netlibReset(void);
 bool netlibHandle(uint16_t trapWord);
 bool netlibHandleNative(struct ArmCpu* cpu, uint32_t address);
+uint16_t netlibGetRefNum(void);
 
 #ifdef __cplusplus
 }

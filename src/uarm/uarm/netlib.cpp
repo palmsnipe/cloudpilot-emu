@@ -340,3 +340,5 @@ extern "C" bool netlibHandle(uint16_t trap) {
 extern "C" bool netlibHandleNative(struct ArmCpu* cpu, uint32_t address) {
     return enabled && netlibNativeHandle(cpu, address);
 }
+
+extern "C" uint16_t netlibGetRefNum(void) { return refNum; }

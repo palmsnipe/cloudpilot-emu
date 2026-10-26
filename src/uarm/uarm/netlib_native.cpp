@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "CPEndian.h"
+
 #include "CPU.h"
 #include "netlib.h"
 #include "netlib_backend.h"
@@ -16,6 +18,9 @@ constexpr uint32_t kHeaderVersionOffset = 0x0c;
 constexpr uint32_t kHeaderEntryCountOffset = 0x10;
 constexpr uint32_t kBranchTableOffset = 0x24;
 constexpr uint32_t kExpectedVersion = 3;
+
+constexpr uint16_t kLevelSocket = 0xffff;
+constexpr uint16_t kSocketError = 0x1007;
 
 enum class Entry {
     close,
@@ -28,7 +33,9 @@ enum class Entry {
     send,
     socketClose,
     connect,
+    socketBind,
     socketOpen,
+    optionGet,
     optionSet,
     count,
 };
@@ -49,7 +56,9 @@ constexpr std::array<EntryDefinition, static_cast<size_t>(Entry::count)> kEntryD
     {Entry::send, 50},
     {Entry::socketClose, 58},
     {Entry::connect, 59},
+    {Entry::socketBind, 60},
     {Entry::socketOpen, 61},
+    {Entry::optionGet, 62},
     {Entry::optionSet, 63},
 }};
 
@@ -150,6 +159,24 @@ bool SocketOpen(struct ArmCpu* cpu) {
     if (tracing && handle > 0)
         std::fprintf(stderr, "NativeNetLib socket-open handle=%d\n", handle);
     Done(cpu, StackArgument(cpu, 1), handle, error);
+    return true;
+}
+
+bool SocketBind(struct ArmCpu* cpu) {
+    const int16_t handle = static_cast<int16_t>(cpuGetRegExternal(cpu, 1));
+    const uint32_t addressP = cpuGetRegExternal(cpu, 2);
+    uint16_t family = 0, port = 0, error = 0;
+    uint32_t address = 0;
+    if (addressP) {
+        Read(cpu, addressP, family);
+        Read(cpu, addressP + 2, port);
+        Read(cpu, addressP + 4, address);
+    }
+
+    const int16_t result =
+        addressP ? netlib::Bind(handle, family, port, address, error) : -1;
+    if (!addressP) error = netlib::kErrorParam;
+    Done(cpu, StackArgument(cpu, 1), result, error);
     return true;
 }
 
@@ -256,6 +283,30 @@ bool Receive(struct ArmCpu* cpu) {
     return true;
 }
 
+bool OptionGet(struct ArmCpu* cpu) {
+    const int16_t handle = static_cast<int16_t>(cpuGetRegExternal(cpu, 1));
+    const uint16_t level = static_cast<uint16_t>(cpuGetRegExternal(cpu, 2));
+    const uint16_t option = static_cast<uint16_t>(cpuGetRegExternal(cpu, 3));
+    const uint32_t valueP = StackArgument(cpu, 0);
+    const uint32_t lengthP = StackArgument(cpu, 1);
+    const uint32_t errorP = StackArgument(cpu, 3);
+
+    if (!valueP || !lengthP || level != kLevelSocket || option != kSocketError) {
+        Done(cpu, errorP, -1, netlib::kErrorParam);
+        return true;
+    }
+
+    uint16_t value = 0, error = 0;
+    const int16_t result = netlib::OptionGetError(handle, value, error);
+    if (result == 0) {
+        Write(cpu, valueP, value);
+        Write(cpu, lengthP, static_cast<uint16_t>(2));
+    }
+
+    Done(cpu, errorP, result, error);
+    return true;
+}
+
 bool OptionSet(struct ArmCpu* cpu) {
     const int16_t handle = static_cast<int16_t>(cpuGetRegExternal(cpu, 1));
     const uint16_t level = static_cast<uint16_t>(cpuGetRegExternal(cpu, 2));
@@ -314,7 +365,7 @@ bool GetHostByName(struct ArmCpu* cpu) {
     Write(cpu, aliasesP, zero32);
     Write(cpu, addressesP, addressP);
     Write(cpu, addressesP + 4, zero32);
-    Write(cpu, addressP, address);
+    Write(cpu, addressP, be32toh(address));
 
     if (tracing) std::fprintf(stderr, "NativeNetLib get-host-by-name %s\n", name.c_str());
     Done(cpu, errorP, bufferP);
@@ -349,6 +400,26 @@ void netlibNativeReset(void) {
     netlibNativeMaxAddress = 0;
 }
 
+uint32_t netlibNativeEntryForTrap(uint16_t trap) {
+    Entry entry;
+    switch (trap) {
+        case 0xa801: entry = Entry::open; break;
+        case 0xa802: entry = Entry::close; break;
+        case 0xa807: entry = Entry::socketOpen; break;
+        case 0xa808: entry = Entry::socketClose; break;
+        case 0xa80a: entry = Entry::optionGet; break;
+        case 0xa80b: entry = Entry::socketBind; break;
+        case 0xa80c: entry = Entry::connect; break;
+        case 0xa811: entry = Entry::send; break;
+        case 0xa813: entry = Entry::receive; break;
+        case 0xa815: entry = Entry::select; break;
+        case 0xa81b: entry = Entry::getHostByName; break;
+        default: return 0;
+    }
+
+    return entryAddresses[static_cast<size_t>(entry)];
+}
+
 bool netlibNativeHandle(struct ArmCpu* cpu, uint32_t address) {
     const Entry entry = FindEntry(address);
     switch (entry) {
@@ -379,6 +450,8 @@ bool netlibNativeHandle(struct ArmCpu* cpu, uint32_t address) {
             return GetHostByName(cpu);
         case Entry::socketOpen:
             return SocketOpen(cpu);
+        case Entry::socketBind:
+            return SocketBind(cpu);
         case Entry::socketClose:
             return SocketClose(cpu);
         case Entry::connect:
@@ -389,6 +462,8 @@ bool netlibNativeHandle(struct ArmCpu* cpu, uint32_t address) {
             return Send(cpu);
         case Entry::receive:
             return Receive(cpu);
+        case Entry::optionGet:
+            return OptionGet(cpu);
         case Entry::optionSet:
             return OptionSet(cpu);
         case Entry::count:
