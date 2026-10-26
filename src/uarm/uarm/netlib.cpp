@@ -1,6 +1,10 @@
 #include "netlib.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#else
 #include <arpa/inet.h>
+#endif
 
 #include <algorithm>
 #include <csignal>
@@ -80,8 +84,14 @@ bool SocketOpen(uint16_t trap) {
     const int type = paceGet8(StackPointer() + 4);
     const int protocol = static_cast<int16_t>(Argument16(6));
     const uint32_t errorP = Argument32(12);
+    if (tracing)
+        std::fprintf(stderr, "NetLib[%u] socket-open args domain=%d type=%d protocol=%d\n",
+                     refNum, domain, type, protocol);
     uint16_t error = 0;
     const int16_t handle = netlib::SocketOpen(domain, type, protocol, error);
+    if (tracing)
+        std::fprintf(stderr, "NetLib[%u] socket-open result handle=%d error=%u\n", refNum,
+                     handle, error);
     return Done(errorP, handle, error);
 }
 
@@ -152,14 +162,24 @@ bool Send(uint16_t trap) {
     const int16_t handle = static_cast<int16_t>(Argument16(2));
     const uint32_t bufferP = Argument32(4);
     const uint16_t length = Argument16(8);
+    const uint32_t toAddrP = Argument32(12);
+    const uint16_t toLen = Argument16(16);
     const uint32_t errorP = Argument32(22);
     std::vector<uint8_t> buffer(length);
     if (bufferP) ReadBytes(bufferP, buffer.data(), length);
 
+    uint16_t family = 0, port = 0;
+    uint32_t address = 0;
+    if (toAddrP && toLen >= 8) {
+        family = paceGet16(toAddrP);
+        port = htons(paceGet16(toAddrP + 2));
+        address = htonl(paceGet32(toAddrP + 4));
+    }
+
     uint16_t error = 0;
     const int16_t result =
         netlib::Send(handle, bufferP ? buffer.data() : nullptr, length, Argument16(10),
-                     static_cast<int32_t>(Argument32(18)), error);
+                     static_cast<int32_t>(Argument32(18)), family, port, address, error);
     return Done(errorP, result, error);
 }
 
@@ -168,13 +188,26 @@ bool Receive(uint16_t trap) {
     const int16_t handle = static_cast<int16_t>(Argument16(2));
     const uint32_t bufferP = Argument32(4);
     const uint16_t length = Argument16(8);
+    const uint32_t fromAddrP = Argument32(12);
+    const uint32_t fromLenP = Argument32(16);
     const uint32_t errorP = Argument32(24);
     std::vector<uint8_t> buffer(length);
+    uint16_t outFamily = 0, outPort = 0;
+    uint32_t outAddress = 0;
     uint16_t error = 0;
     const int16_t result =
         netlib::Receive(handle, bufferP ? buffer.data() : nullptr, length, Argument16(10),
-                        static_cast<int32_t>(Argument32(20)), error);
-    if (result > 0) WriteBytes(bufferP, buffer.data(), result);
+                        static_cast<int32_t>(Argument32(20)), fromAddrP ? 2 : 0, outFamily,
+                        outPort, outAddress, error);
+    if (result > 0) {
+        WriteBytes(bufferP, buffer.data(), result);
+        if (fromAddrP) {
+            paceSet16(fromAddrP, outFamily);
+            paceSet16(fromAddrP + 2, ntohs(outPort));
+            paceSet32(fromAddrP + 4, ntohl(outAddress));
+        }
+        if (fromLenP) paceSet16(fromLenP, 8);
+    }
     return Done(errorP, result, error);
 }
 
@@ -239,12 +272,24 @@ bool GetHostByName(uint16_t trap) {
 
 extern "C" bool netlibConfigure(bool enable, bool trace, uint16_t reference,
                                  struct ArmCpu* cpu, uint32_t nativeCodeBase) {
+#ifdef _WIN32
+    (void)enable;
+    (void)trace;
+    (void)reference;
+    (void)cpu;
+    (void)nativeCodeBase;
+
+    return false;
+#else
     netlibReset();
+#ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
+#endif
     enabled = enable;
     tracing = trace;
     refNum = reference;
     return netlibNativeConfigure(enable, trace, cpu, nativeCodeBase);
+#endif
 }
 
 extern "C" void netlibReset(void) {

@@ -68,10 +68,10 @@ uint16_t syscall68k_SysUIAppSwitch(struct SyscallDispatch* sd, uint32_t flags, u
 uint16_t syscall68k_EvtEnqueueKey(struct SyscallDispatch* sd, uint32_t flags, uint16_t ascii,
                                   uint16_t keycode, uint16_t modifiers);
 uint16_t syscall68k_SysGetOrientation(struct SyscallDispatch* sd, uint32_t flags);
-bool syscall68k_SysLibFindByName(struct SyscallDispatch* sd, const char* name, uint16_t* refNum);
 uint32_t syscall68k_GetResourcePointer(struct SyscallDispatch* sd, uint32_t databaseType,
                                        uint32_t databaseCreator, uint32_t resourceType,
                                        uint16_t resourceId);
+bool syscall68k_NetLibEnsure(struct SyscallDispatch* sd, uint16_t* refNum);
 
 using M68kStub = std::function<void(struct ArmCpu*, uint32_t parameterBase,
                                     std::function<void()> deadMansSwitch)>;

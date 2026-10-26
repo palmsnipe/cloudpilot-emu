@@ -144,26 +144,26 @@ bool DiscoverEntries(struct ArmCpu* cpu, uint32_t codeBase) {
 bool SocketOpen(struct ArmCpu* cpu) {
     uint16_t error = 0;
     const int16_t handle =
-        netlib::SocketOpen(static_cast<int>(cpuGetRegExternal(cpu, 0)),
-                           static_cast<int>(cpuGetRegExternal(cpu, 1)),
-                           static_cast<int>(cpuGetRegExternal(cpu, 2)), error);
+        netlib::SocketOpen(static_cast<int>(cpuGetRegExternal(cpu, 1)),
+                           static_cast<int>(cpuGetRegExternal(cpu, 2)),
+                           static_cast<int>(cpuGetRegExternal(cpu, 3)), error);
     if (tracing && handle > 0)
         std::fprintf(stderr, "NativeNetLib socket-open handle=%d\n", handle);
-    Done(cpu, StackArgument(cpu, 0), handle, error);
+    Done(cpu, StackArgument(cpu, 1), handle, error);
     return true;
 }
 
 bool SocketClose(struct ArmCpu* cpu) {
     uint16_t error = 0;
     const int16_t result =
-        netlib::SocketClose(static_cast<int16_t>(cpuGetRegExternal(cpu, 0)), error);
-    Done(cpu, cpuGetRegExternal(cpu, 2), result, error);
+        netlib::SocketClose(static_cast<int16_t>(cpuGetRegExternal(cpu, 1)), error);
+    Done(cpu, cpuGetRegExternal(cpu, 3), result, error);
     return true;
 }
 
 bool Connect(struct ArmCpu* cpu) {
-    const int16_t handle = static_cast<int16_t>(cpuGetRegExternal(cpu, 0));
-    const uint32_t addressP = cpuGetRegExternal(cpu, 1);
+    const int16_t handle = static_cast<int16_t>(cpuGetRegExternal(cpu, 1));
+    const uint32_t addressP = cpuGetRegExternal(cpu, 2);
     uint16_t family = 0, port = 0, error = 0;
     uint32_t address = 0;
     if (addressP) {
@@ -175,14 +175,14 @@ bool Connect(struct ArmCpu* cpu) {
     const int16_t result =
         addressP ? netlib::Connect(handle, family, port, address, error) : -1;
     if (!addressP) error = netlib::kErrorParam;
-    Done(cpu, StackArgument(cpu, 0), result, error);
+    Done(cpu, StackArgument(cpu, 1), result, error);
     return true;
 }
 
 bool Select(struct ArmCpu* cpu) {
-    const uint32_t readP = cpuGetRegExternal(cpu, 1);
-    const uint32_t writeP = cpuGetRegExternal(cpu, 2);
-    const uint32_t exceptP = cpuGetRegExternal(cpu, 3);
+    const uint32_t readP = cpuGetRegExternal(cpu, 2);
+    const uint32_t writeP = cpuGetRegExternal(cpu, 3);
+    const uint32_t exceptP = StackArgument(cpu, 0);
     uint32_t reads = 0, writes = 0, excepts = 0;
     uint16_t error = 0;
     if (readP) Read(cpu, readP, reads);
@@ -191,51 +191,77 @@ bool Select(struct ArmCpu* cpu) {
 
     const int16_t result =
         netlib::Select(reads, writes, excepts, readP, writeP, exceptP,
-                       static_cast<int32_t>(StackArgument(cpu, 0)), error);
+                       static_cast<int32_t>(StackArgument(cpu, 1)), error);
     if (readP) Write(cpu, readP, reads);
     if (writeP) Write(cpu, writeP, writes);
     if (exceptP) Write(cpu, exceptP, excepts);
-    Done(cpu, StackArgument(cpu, 1), result, error);
+    Done(cpu, StackArgument(cpu, 2), result, error);
     return true;
 }
 
 bool Send(struct ArmCpu* cpu) {
-    const int16_t handle = static_cast<int16_t>(cpuGetRegExternal(cpu, 0));
-    const uint32_t bufferP = cpuGetRegExternal(cpu, 1);
-    const uint16_t length = static_cast<uint16_t>(cpuGetRegExternal(cpu, 2));
+    const int16_t handle = static_cast<int16_t>(cpuGetRegExternal(cpu, 1));
+    const uint32_t bufferP = cpuGetRegExternal(cpu, 2);
+    const uint16_t length = static_cast<uint16_t>(cpuGetRegExternal(cpu, 3));
+    const uint32_t toAddrP = StackArgument(cpu, 1);
+    const uint16_t toLen = static_cast<uint16_t>(StackArgument(cpu, 2));
     std::vector<uint8_t> buffer(length);
     for (uint16_t i = 0; bufferP && i < length; ++i) Read(cpu, bufferP + i, buffer[i]);
+
+    uint16_t family = 0, port = 0;
+    uint32_t address = 0;
+    if (toAddrP && toLen >= 8) {
+        Read(cpu, toAddrP, family);
+        Read(cpu, toAddrP + 2, port);
+        Read(cpu, toAddrP + 4, address);
+    }
 
     uint16_t error = 0;
     const int16_t result =
         netlib::Send(handle, bufferP ? buffer.data() : nullptr, length,
-                     static_cast<uint16_t>(cpuGetRegExternal(cpu, 3)),
-                     static_cast<int32_t>(StackArgument(cpu, 2)), error);
-    Done(cpu, StackArgument(cpu, 3), result, error);
+                     static_cast<uint16_t>(StackArgument(cpu, 0)),
+                     static_cast<int32_t>(StackArgument(cpu, 3)), family, port, address,
+                     error);
+    Done(cpu, StackArgument(cpu, 4), result, error);
     return true;
 }
 
 bool Receive(struct ArmCpu* cpu) {
-    const int16_t handle = static_cast<int16_t>(cpuGetRegExternal(cpu, 0));
-    const uint32_t bufferP = cpuGetRegExternal(cpu, 1);
-    const uint16_t length = static_cast<uint16_t>(cpuGetRegExternal(cpu, 2));
+    const int16_t handle = static_cast<int16_t>(cpuGetRegExternal(cpu, 1));
+    const uint32_t bufferP = cpuGetRegExternal(cpu, 2);
+    const uint16_t length = static_cast<uint16_t>(cpuGetRegExternal(cpu, 3));
+    const uint32_t fromAddrP = StackArgument(cpu, 1);
+    const uint32_t fromLenP = StackArgument(cpu, 2);
     std::vector<uint8_t> buffer(length);
-    uint16_t error = 0;
+    uint16_t error = 0, outFamily = 0, outPort = 0;
+    uint32_t outAddress = 0;
     const int16_t result =
         netlib::Receive(handle, bufferP ? buffer.data() : nullptr, length,
-                        static_cast<uint16_t>(cpuGetRegExternal(cpu, 3)),
-                        static_cast<int32_t>(StackArgument(cpu, 2)), error);
-    if (result > 0) WriteBytes(cpu, bufferP, buffer.data(), result);
-    Done(cpu, StackArgument(cpu, 3), result, error);
+                        static_cast<uint16_t>(StackArgument(cpu, 0)),
+                        static_cast<int32_t>(StackArgument(cpu, 3)), fromAddrP ? 2 : 0,
+                        outFamily, outPort, outAddress, error);
+    if (result > 0) {
+        WriteBytes(cpu, bufferP, buffer.data(), result);
+        if (fromAddrP) {
+            Write(cpu, fromAddrP, outFamily);
+            Write(cpu, fromAddrP + 2, outPort);
+            Write(cpu, fromAddrP + 4, outAddress);
+        }
+        if (fromLenP) {
+            const uint16_t addressLength = 8;
+            Write(cpu, fromLenP, addressLength);
+        }
+    }
+    Done(cpu, StackArgument(cpu, 4), result, error);
     return true;
 }
 
 bool OptionSet(struct ArmCpu* cpu) {
-    const int16_t handle = static_cast<int16_t>(cpuGetRegExternal(cpu, 0));
-    const uint16_t level = static_cast<uint16_t>(cpuGetRegExternal(cpu, 1));
-    const uint16_t option = static_cast<uint16_t>(cpuGetRegExternal(cpu, 2));
-    const uint32_t valueP = cpuGetRegExternal(cpu, 3);
-    const uint16_t length = static_cast<uint16_t>(StackArgument(cpu, 0));
+    const int16_t handle = static_cast<int16_t>(cpuGetRegExternal(cpu, 1));
+    const uint16_t level = static_cast<uint16_t>(cpuGetRegExternal(cpu, 2));
+    const uint16_t option = static_cast<uint16_t>(cpuGetRegExternal(cpu, 3));
+    const uint32_t valueP = StackArgument(cpu, 0);
+    const uint16_t length = static_cast<uint16_t>(StackArgument(cpu, 1));
     uint16_t value = 0, lingerSeconds = 0, error = 0;
     if (valueP) {
         if (length == 1) {
@@ -252,14 +278,14 @@ bool OptionSet(struct ArmCpu* cpu) {
                                                       lingerSeconds, error)
                                   : -1;
     if (!valueP) error = netlib::kErrorParam;
-    Done(cpu, StackArgument(cpu, 2), result, error);
+    Done(cpu, StackArgument(cpu, 3), result, error);
     return true;
 }
 
 bool GetHostByName(struct ArmCpu* cpu) {
-    const uint32_t nameP = cpuGetRegExternal(cpu, 0);
-    const uint32_t bufferP = cpuGetRegExternal(cpu, 1);
-    const uint32_t errorP = cpuGetRegExternal(cpu, 3);
+    const uint32_t nameP = cpuGetRegExternal(cpu, 1);
+    const uint32_t bufferP = cpuGetRegExternal(cpu, 2);
+    const uint32_t errorP = StackArgument(cpu, 0);
     const std::string name = ReadString(cpu, nameP);
     if (name.empty() || !bufferP) {
         Done(cpu, errorP, 0, netlib::kErrorParam);
@@ -328,7 +354,7 @@ bool netlibNativeHandle(struct ArmCpu* cpu, uint32_t address) {
     switch (entry) {
         case Entry::open:
         case Entry::openConfig: {
-            const uint32_t errorP = entry == Entry::open ? cpuGetRegExternal(cpu, 0)
+            const uint32_t errorP = entry == Entry::open ? cpuGetRegExternal(cpu, 1)
                                                         : cpuGetRegExternal(cpu, 3);
             const uint16_t noError = 0;
             if (errorP) Write(cpu, errorP, noError);
@@ -343,7 +369,7 @@ bool netlibNativeHandle(struct ArmCpu* cpu, uint32_t address) {
             return true;
 
         case Entry::openCount: {
-            const uint32_t countP = cpuGetRegExternal(cpu, 0);
+            const uint32_t countP = cpuGetRegExternal(cpu, 1);
             if (countP) Write(cpu, countP, openCount);
             Return(cpu, 0);
             return true;

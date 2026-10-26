@@ -366,23 +366,12 @@ namespace {
             soc->SdInsert();
         }
 
-        uint16_t netRefNum = 0xffff;
-        if (options.netNative &&
-            !syscall68k_SysLibFindByName(soc->GetSyscallDispatch(), "Net.lib", &netRefNum)) {
-            cerr << "could not locate Net.lib in the restored Palm OS session" << endl;
-            return false;
-        }
-        const uint32_t nativeNetlibCode =
-            options.netNative ? syscall68k_GetResourcePointer(soc->GetSyscallDispatch(), 0x6c696272,
-                                                              0x6e65746c, 0x616d6463, 0)
-                              : 0;
-        const bool nativeNetlibConfigured =
-            netlibConfigure(options.netNative, options.traceNetlib, netRefNum, soc->GetCpu(),
-                            nativeNetlibCode);
-        if (options.netNative)
-            cerr << "native NetLib redirection enabled for refnum " << netRefNum << endl;
-        if (options.netNative && !nativeNetlibConfigured)
-            cerr << "native ARM NetLib entry points were not discovered" << endl;
+        // Net.lib registration and native redirection are configured lazily:
+        // injected syscalls need the guest to be running, which only happens
+        // once the main loop starts. Retry until the guest reaches its event
+        // loop and the setup succeeds.
+        bool netlibPending = options.netNative;
+        uint64_t netlibNextTryUsec = 0;
 
         AudioQueue* audioQueue = audioQueueCreate(AUDIO_QUEUE_SIZE);
         soc->SetAudioQueue(audioQueue);
@@ -495,6 +484,26 @@ namespace {
                 if (newSystemOrientation != systemOrientation) {
                     systemOrientation = newSystemOrientation;
                     commandContext.rotation = systemOrientationToWindowRotation(systemOrientation);
+                }
+            }
+
+            if (netlibPending && now >= netlibNextTryUsec) {
+                uint16_t netRefNum = 0xffff;
+                if (syscall68k_NetLibEnsure(soc->GetSyscallDispatch(), &netRefNum)) {
+                    const uint32_t nativeNetlibCode = syscall68k_GetResourcePointer(
+                        soc->GetSyscallDispatch(), 0x6c696272, 0x6e65746c, 0x616d6463, 0);
+                    const bool configured = netlibConfigure(true, options.traceNetlib, netRefNum,
+                                                            soc->GetCpu(), nativeNetlibCode);
+                    if (options.traceNetlib) {
+                        if (configured)
+                            cerr << "native NetLib redirection enabled for refnum " << netRefNum
+                                 << endl;
+                        else
+                            cerr << "native ARM NetLib entry points were not discovered" << endl;
+                    }
+                    netlibPending = false;
+                } else {
+                    netlibNextTryUsec = now + 500000;
                 }
             }
 

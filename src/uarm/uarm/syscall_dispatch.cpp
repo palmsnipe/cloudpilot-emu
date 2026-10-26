@@ -494,29 +494,6 @@ uint16_t syscall68k_SysGetOrientation(struct SyscallDispatch* sd, uint32_t flags
                       []() { paceSetDreg(2, SYSCALL_68K_PINS_GET_ORIENTATION_SELECTOR); });
 }
 
-bool syscall68k_SysLibFindByName(struct SyscallDispatch* sd, const char* name, uint16_t* refNum) {
-    if (!name || !refNum || !syscallDispatchPrepare(sd)) return false;
-
-    const size_t nameLen = strlen(name) + 1;
-    const uint32_t scratch = syscall68k_MemPtrNew(sd, SC_EXECUTE_PURE, nameLen + 2);
-    if (!scratch) return false;
-
-    const uint32_t refP = scratch + nameLen;
-    bool ok = syscallDispatch_memcpy_fromHost(sd, scratch, name, nameLen);
-    if (ok) {
-        const uint16_t err = syscall68k(sd, SC_EXECUTE_FULL, SYSCALL_68K_SYS_LIB_FIND, false, [=]() {
-            pacePush32(refP);
-            pacePush32(scratch);
-        });
-        uint8_t bytes[2];
-        ok = err == 0 && syscallDispatch_memcpy_toHost(sd, bytes, refP, sizeof(bytes));
-        if (ok) *refNum = static_cast<uint16_t>((bytes[0] << 8) | bytes[1]);
-    }
-
-    syscall68k_MemPtrFree(sd, SC_EXECUTE_PURE, scratch);
-    return ok;
-}
-
 uint32_t syscall68k_GetResourcePointer(struct SyscallDispatch* sd, uint32_t databaseType,
                                        uint32_t databaseCreator, uint32_t resourceType,
                                        uint16_t resourceId) {
@@ -546,7 +523,7 @@ uint32_t syscall68k_GetResourcePointer(struct SyscallDispatch* sd, uint32_t data
               });
     const uint32_t pointer =
         resource ? syscall68k(sd, SC_EXECUTE_FULL, SYSCALL_68K_MEM_HANDLE_LOCK, true,
-                             [=]() { pacePush32(resource); })
+                              [=]() { pacePush32(resource); })
                  : 0;
 
     if (resource) {
@@ -562,4 +539,54 @@ uint32_t syscall68k_GetResourcePointer(struct SyscallDispatch* sd, uint32_t data
     // The caller uses this only as a short-lived address for inspecting a code
     // resource that Palm OS has already loaded.
     return pointer;
+}
+
+bool syscall68k_NetLibEnsure(struct SyscallDispatch* sd, uint16_t* refNum) {
+    if (!refNum || !syscallDispatchPrepare(sd)) return false;
+
+    // One prepare, many injections: try SysLibFind first, then SysLibLoad.
+    const char* name = "Net.lib";
+    const size_t nameLen = strlen(name) + 1;
+    const uint32_t scratch = syscall68k_MemPtrNew(sd, SC_EXECUTE_PURE, nameLen + 2);
+    if (!scratch) return false;
+
+    const uint32_t refP = scratch + nameLen;
+    const uint8_t initial[2] = {0xff, 0xff};
+    bool ok = syscallDispatch_memcpy_fromHost(sd, scratch, name, nameLen) &&
+              syscallDispatch_memcpy_fromHost(sd, refP, initial, sizeof(initial));
+
+    uint16_t err = 0xffff;
+    if (ok) {
+        err = static_cast<uint16_t>(
+            syscall68k(sd, SC_EXECUTE_FULL, SYSCALL_68K_SYS_LIB_FIND, false, [=]() {
+                pacePush32(refP);
+                pacePush32(scratch);
+            }));
+        uint8_t bytes[2] = {0xff, 0xff};
+        syscallDispatch_memcpy_toHost(sd, bytes, refP, sizeof(bytes));
+        const uint16_t found = static_cast<uint16_t>((bytes[0] << 8) | bytes[1]);
+        if (err == 0 && found != 0xffff) {
+            *refNum = found;
+            syscall68k_MemPtrFree(sd, SC_EXECUTE_PURE, scratch);
+            return true;
+        }
+
+        err = static_cast<uint16_t>(
+            syscall68k(sd, SC_EXECUTE_FULL, SYSCALL_68K_SYS_LIB_LOAD, false, [=]() {
+                pacePush32(refP);
+                pacePush32(0x6e65746c /* 'netlc' */);
+                pacePush32(0x6c696272 /* 'libr' */);
+            }));
+        uint8_t loaded[2] = {0xff, 0xff};
+        ok = syscallDispatch_memcpy_toHost(sd, loaded, refP, sizeof(loaded));
+        const uint16_t loadedRef = static_cast<uint16_t>((loaded[0] << 8) | loaded[1]);
+        if (ok && err == 0 && loadedRef != 0xffff) {
+            *refNum = loadedRef;
+            syscall68k_MemPtrFree(sd, SC_EXECUTE_PURE, scratch);
+            return true;
+        }
+    }
+
+    syscall68k_MemPtrFree(sd, SC_EXECUTE_PURE, scratch);
+    return false;
 }
