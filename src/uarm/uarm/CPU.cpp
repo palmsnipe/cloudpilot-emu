@@ -18,6 +18,7 @@
 #include "icache.h"
 #include "mem.h"
 #include "memcpy.h"
+#include "netlib.h"
 #include "pace.h"
 #include "patch68k.h"
 #include "patch_dispatch.h"
@@ -3532,6 +3533,9 @@ ATTR_EMCC_NOINLINE static uint32_t cpuCycleArm(struct ArmCpu *cpu, uint32_t cycl
 
     while (cycleAcc < cycles) {
         cpu->curInstrPC = cpu->regs[REG_NO_PC];  // needed for stub to get proper pc
+        if (unlikely(netlibNativeCallPossible(cpu->curInstrPC)) &&
+            netlibHandleNative(cpu, cpu->curInstrPC))
+            continue;
         gdbStubReportPc(cpu->debugStub, cpu->regs[REG_NO_PC],
                         true);  // early in case it changes PC
 

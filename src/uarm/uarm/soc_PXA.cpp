@@ -18,6 +18,7 @@
 #include "patch68k.h"
 #include "patch_dispatch.h"
 #include "patches.h"
+#include "netlib.h"
 #include "peephole.h"
 #include "pxa255_DSP.h"
 #include "pxa255_UDC.h"
@@ -329,6 +330,7 @@ void SocPXA::OnEngageKey(KeyId key, bool down) {
 }
 
 void SocPXA::OnReset() {
+    netlibReset();
     pxaLcdResetPaletteBuffer(lcd);
     nandResetPageBuffer(nand);
 }

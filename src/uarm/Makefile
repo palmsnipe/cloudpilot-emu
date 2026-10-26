@@ -74,6 +74,9 @@ SOURCE_CXX =		 					\
 	uarm/syscall.cpp					\
 	uarm/sdcard.cpp						\
 	uarm/patches.cpp					\
+	uarm/netlib.cpp					\
+	uarm/netlib_backend.cpp				\
+	uarm/netlib_native.cpp				\
 	MainLoop.cpp						\
 	uarm/patch_dispatch.cpp				\
 	uarm/icache.cpp						\
