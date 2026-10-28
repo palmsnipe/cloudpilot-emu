@@ -23,6 +23,7 @@ SdlAudioDriver::~SdlAudioDriver() {
 }
 
 void SdlAudioDriver::Start() {
+    audioBackpressure = false;
     if (initialized) {
         SDL_PauseAudioDevice(audioDevice, 0);
         soc->SetPcmOutputEnabled(true);
@@ -67,6 +68,7 @@ void SdlAudioDriver::Pause() {
 
     soc->SetPcmOutputEnabled(false);
     SDL_PauseAudioDevice(audioDevice, 1);
+    audioBackpressure = false;
 }
 
 bool SdlAudioDriver::GetAudioBackpressure() const { return audioBackpressure; }

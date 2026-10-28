@@ -474,9 +474,15 @@ namespace {
             uint64_t now = timestampUsec();
 
             if (micDriver) micDriver->Pump();
-            if (!options.disableAudio) soc->SetPcmSuspended(audioDriver.GetAudioBackpressure());
+            const bool pxa270Audio = soc->GetDeviceType() == deviceTypeTX ||
+                                      soc->GetDeviceType() == deviceTypeZire72;
+            if (!options.disableAudio && !pxa270Audio)
+                soc->SetPcmSuspended(audioDriver.GetAudioBackpressure());
 
-            mainLoop.Cycle(now);
+            if (pxa270Audio && !options.disableAudio && audioDriver.GetAudioBackpressure())
+                mainLoop.Pause(now);
+            else
+                mainLoop.Cycle(now);
             soc->SyncOrientation();
             if (soc->GetDeviceType() == deviceTypeTX) {
                 const uint16_t newSystemOrientation =

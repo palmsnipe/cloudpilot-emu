@@ -4,7 +4,11 @@
 #include "resource.h"
 
 #define REPORT_SIZE 192
+#ifdef PROBE_NATIVE_AUDIO
+#define REPORT_NAME "uARM Native Audio Results"
+#else
 #define REPORT_NAME "uARM Probe Results"
+#endif
 #define WAVES_NAME "uARM Probe Waves"
 #define REPORT_CREATOR 'CpT1'
 #define MAX_STROKES 8
@@ -18,10 +22,12 @@ typedef struct {
     Boolean alarmReported;
 } ProbeState;
 
+#ifndef PROBE_NATIVE_AUDIO
 static void Put16(UInt8 *p, UInt16 value) {
     p[0] = value >> 8;
     p[1] = value;
 }
+#endif
 
 static void Put32(UInt8 *p, UInt32 value) {
     p[0] = value >> 24;
@@ -147,7 +153,48 @@ static Err WriteReport(const ProbeState *state) {
     return err;
 }
 
-#ifndef PROBE_SD_ONLY
+#ifdef PROBE_NATIVE_AUDIO
+static void PlayNativeWave(ProbeState *state) {
+    // Four seconds of 500 Hz unsigned 8-bit PCM. Use the public resource API
+    // directly, without the emulator's SndPlaySystemSound compatibility path.
+    const UInt8 header[44] = {
+        'R','I','F','F',0x24,0x7d,0,0,'W','A','V','E',
+        'f','m','t',' ',16,0,0,0,1,0,1,0,
+        0x40,0x1f,0,0,0x40,0x1f,0,0,1,0,8,0,
+        'd','a','t','a',0,0x7d,0,0
+    };
+    UInt8 *wave = MemPtrNew(32000UL + sizeof(header));
+    ++state->strokeCount;
+    Put32(state->data + 8, state->strokeCount);
+    Put32(state->data + 12, 1); // entering native playback
+    Put32(state->data + 16, 0xffffffffUL);
+    Put32(state->data + 24, 0);
+    Put32(state->data + 28, SysTicksPerSecond());
+    FrmCopyTitle(FrmGetActiveForm(), "Native WAV playing");
+    FrmDrawForm(FrmGetActiveForm());
+    if (WriteReport(state) != errNone) {
+        if (wave) MemPtrFree(wave);
+        return;
+    }
+    Err err = memErrNotEnoughSpace;
+    UInt32 start = TimGetTicks();
+    if (wave) {
+        MemMove(wave, header, sizeof(header));
+        for (UInt32 i = 0; i < 32000; ++i) wave[44 + i] = (i & 8) ? 192 : 64;
+        err = SndPlayResource(wave, 1024, sndFlagSync);
+        MemPtrFree(wave);
+    }
+    Put32(state->data + 12, 2); // returned to the caller
+    Put32(state->data + 16, err);
+    Put32(state->data + 20, start);
+    Put32(state->data + 24, TimGetTicks() - start);
+    WriteReport(state);
+    FrmCopyTitle(FrmGetActiveForm(), "Native WAV complete");
+    FrmDrawForm(FrmGetActiveForm());
+}
+#endif
+
+#if !defined(PROBE_SD_ONLY) && !defined(PROBE_NATIVE_AUDIO)
 static Err ExportWaveResources(void) {
     LocalID id = DmFindDatabase(0, WAVES_NAME);
     Err err = id ? DmDeleteDatabase(0, id) : errNone;
@@ -268,6 +315,7 @@ static void ScheduleAlarm(ProbeState *state) {
 }
 #endif
 
+#ifndef PROBE_NATIVE_AUDIO
 static void RecordScheduledAlarm(ProbeState *state) {
     UInt32 elapsed, value;
     if (state->alarmReported || FtrGet(REPORT_CREATOR, 3, &elapsed) != errNone) return;
@@ -279,6 +327,7 @@ static void RecordScheduledAlarm(ProbeState *state) {
     state->alarmReported = true;
     WriteReport(state);
 }
+#endif
 
 static Boolean MainFormHandleEvent(EventPtr eventP) {
     if (eventP->eType == frmOpenEvent) {
@@ -304,6 +353,7 @@ static Boolean AppHandleEvent(EventPtr eventP) {
     return true;
 }
 
+#ifndef PROBE_NATIVE_AUDIO
 static void RecordPenEvent(ProbeState *state, const EventType *event) {
     if (event->eType == penDownEvent) {
         state->downX = event->screenX;
@@ -356,6 +406,7 @@ static void RecordPenEvent(ProbeState *state, const EventType *event) {
         }
     }
 }
+#endif
 
 UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags) {
     (void)commandPBP;
@@ -384,11 +435,16 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags) {
     if (command != sysAppLaunchCmdNormalLaunch) return errNone;
     ProbeState state;
     MemSet(&state, sizeof(state), 0);
+#ifdef PROBE_NATIVE_AUDIO
+    MemMove(state.data, "CPA1", 4);
+    Put32(state.data + 4, PROBE_NATIVE_AUDIO_NONCE);
+    Err err = errNone;
+#elif defined(PROBE_SD_ONLY)
     MemMove(state.data, "CPR1", 4);
-#ifdef PROBE_SD_ONLY
     Err err = RunSdChecks();
     if (err != errNone) return err;
 #else
+    MemMove(state.data, "CPR1", 4);
     Err err = ExportWaveResources();
     if (err != errNone) return err;
     RunSoundChecks(&state);
@@ -403,8 +459,13 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags) {
     UInt16 menuError = errNone;
     do {
         EvtGetEvent(&event, evtWaitForever);
+#ifdef PROBE_NATIVE_AUDIO
+        if (event.eType == penUpEvent && event.screenY >= 40 && event.screenY < 125)
+            PlayNativeWave(&state);
+#else
         RecordScheduledAlarm(&state);
         RecordPenEvent(&state, &event);
+#endif
         if (!SysHandleEvent(&event) && !MenuHandleEvent(0, &event, &menuError) &&
             !AppHandleEvent(&event))
             FrmDispatchEvent(&event);

@@ -11,8 +11,69 @@
 #include "pxa_PwrClk.h"
 #include "pxa_identity.h"
 #include "system_state.h"
+#include "audio_queue.h"
 
 namespace {
+    TEST(Pxa270SocTest, HostMuteAndSuspensionDoNotStopAc97Dma) {
+        for (unsigned hostMode : {0u, 1u, 2u}) {
+            SCOPED_TRACE(hostMode); // audible, muted, suspended
+            std::vector<uint32_t> rom(1024, 0xeafffffe);
+            SocPXA soc(deviceTypeZire72, 16u << 20, rom.data(), rom.size() * 4,
+                       nullptr, 0, -1, 2);
+            auto* cpu = soc.GetCpu();
+            auto* queue = audioQueueCreate(4096);
+            soc.SetAudioQueue(queue);
+            soc.SetPcmOutputEnabled(true);
+            auto write = [&](uint32_t address, uint32_t value) {
+                ASSERT_TRUE(cpuMemOpExternal(cpu, &value, address, 4, true));
+            };
+            auto read = [&](uint32_t address) {
+                uint32_t value = 0;
+                EXPECT_TRUE(cpuMemOpExternal(cpu, &value, address, 4, false));
+                return value;
+            };
+            write(0x4050000c, 2); // AC-link running, DMA enabled
+            write(0x40000130, 0x80); // AC97 TX request -> channel 0
+            write(0x40000204, 0xa0001000);
+            write(0x40000208, 0x40500040);
+            write(0x4000020c, 0x9023d000); // 4096 bytes, peripheral flow, end IRQ
+            write(0x40000000, 0xc0000000); // RUN, no descriptor
+            soc.Run(52000, 52000000);
+            ASSERT_TRUE(read(0x40000000) & 0x80000000u);
+            soc.SetPcmOutputEnabled(hostMode != 1);
+            soc.SetPcmSuspended(hostMode == 2);
+            audioQueueClear(queue);
+            std::vector<uint8_t> suspendedState;
+            if (hostMode == 2) {
+                ASSERT_TRUE(soc.Save());
+                const auto state = soc.GetSavestate();
+                const auto* data = static_cast<const uint8_t*>(state.data);
+                suspendedState.assign(data, data + state.size);
+            }
+            soc.Run(2500000, 52000000); // >1024 codec frames at the normal rate
+            EXPECT_EQ(read(0x40000000) & 0x8000000cu, 0xcu);
+            if (hostMode != 1)
+                EXPECT_GT(audioQueuePendingSamples(queue), 0u);
+            else
+                EXPECT_EQ(audioQueuePendingSamples(queue), 0u);
+            if (hostMode == 2) {
+                ASSERT_TRUE(soc.Load(suspendedState.size(), suspendedState.data()));
+                soc.Run(2500000, 52000000);
+                EXPECT_EQ(read(0x40000000) & 0x8000000cu, 0xcu);
+                EXPECT_GT(audioQueuePendingSamples(queue), 0u);
+                audioQueueClear(queue);
+                audioQueuePush(queue, 0x12345678); // backpressure must preserve queued PCM
+                soc.SetPcmSuspended(false);
+                uint32_t sample = 0;
+                ASSERT_EQ(audioQueuePopChunk(queue, &sample, 1), 1u);
+                EXPECT_EQ(sample, 0x12345678u);
+                soc.Run(260000, 52000000);
+                EXPECT_GT(audioQueuePendingSamples(queue), 0u);
+            }
+            soc.SetAudioQueue(nullptr);
+        }
+    }
+
     class KeyboardWakeSoc : public SocGeneric<KeyboardWakeSoc> {
        public:
         static constexpr auto MEMORY_SYSTEM_KIND = ARM_MEMORY_SYSTEM_MMU;

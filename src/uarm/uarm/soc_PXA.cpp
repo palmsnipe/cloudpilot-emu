@@ -489,7 +489,7 @@ uint32_t SocPXA::DispatchTicks(uint32_t clientType, uint32_t batchedTicks) {
 
         case SCHEDULER_TASK_PCM:
             if (!syscallDispatchInProgress(syscallDispatch)) devicePcmPeriodic(dev);
-            return (pcmSuspended && pcmEnabled && !pcmInputEnabled) ? 0 : 1;
+            return (socRev != 2 && pcmSuspended && pcmEnabled && !pcmInputEnabled) ? 0 : 1;
 
         case SCHEDULER_TASK_AUX_1:
             CycleBatch0();
@@ -576,7 +576,7 @@ void SocPXA::OnWakeup() {
 }
 
 void SocPXA::OnSetAudioQueue(struct AudioQueue *audioQueue) {
-    deviceSetAudioQueue(dev, audioQueue);
+    deviceSetAudioQueue(dev, socRev == 2 && !pcmEnabled ? nullptr : audioQueue);
 }
 
 uint32_t SocPXA::PlaySystemSound(uint16_t soundId) {
@@ -625,10 +625,17 @@ void SocPXA::OnSetPcmOutputEnabled() {
         deviceStopSystemSound(dev);
         deviceStopSimpleSound(dev);
     }
+    if (socRev == 2) OnSetAudioQueue(audioQueue);
     SchedulePcmTask();
 }
 
 void SocPXA::OnSetPcmSuspended() {
+    if (socRev == 2) {
+        // Backpressure is a host presentation hint, not an AC-link clock
+        // control. Keep guest DMA running and retain the bounded host queue.
+        UpdateSchedulePcm();
+        return;
+    }
     if (!pcmEnabled && !pcmInputEnabled) return;
 
     scheduler->RescheduleTask(SCHEDULER_TASK_PCM, (pcmSuspended && !pcmInputEnabled) ? 0 : 1);
@@ -867,7 +874,8 @@ void SocPXA::SetupScheduler() {
 
     // PCM -> run at 44.3 kHz (higher than 44.1 kHz to create backpressure and
     // avoid underruns)
-    scheduler->ScheduleTask(SCHEDULER_TASK_PCM, 1_sec / PCM_HZ_DISABLED, 1);
+    scheduler->ScheduleTask(SCHEDULER_TASK_PCM,
+                            1_sec / (socRev == 2 ? PCM_HZ_ENABLED : PCM_HZ_DISABLED), 1);
 
     if (deviceI2sConnected()) {
         // I2S -> run at 44.1 kHz
@@ -914,6 +922,12 @@ bool SocPXA::Batch0Required() {
 }
 
 void SocPXA::UpdateSchedulePcm() {
+    // PXA270 AC-link clocks belong to the guest hardware. Host mute and
+    // playback suspension affect output delivery, not FIFO/DMA progress.
+    if (socRev == 2) {
+        scheduler->EnsureTaskPeriod(SCHEDULER_TASK_PCM, 1_sec / PCM_HZ_ENABLED, 1);
+        return;
+    }
     const bool pcmActive = pcmEnabled || pcmInputEnabled;
     scheduler->ScheduleTask(SCHEDULER_TASK_PCM,
                             1_sec / (pcmActive ? PCM_HZ_ENABLED : PCM_HZ_DISABLED),

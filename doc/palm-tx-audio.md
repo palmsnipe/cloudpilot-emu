@@ -22,6 +22,24 @@ explanation of how its audio driver originally became stuck. See
 and `scripts/uarm-sd-regression.py`. The diagnostic silent sound bypass was
 discarded.
 
+`scripts/uarm-audio-transition-regression.py` exercises `SndPlayResource`
+directly using a synthetic four-second PCM WAV. It verifies actual native
+PCM and call completion across an active snapshot, a physical power request,
+Sleep/wake, a saved Sleep-state restore, and a reset during playback. The
+fresh Zire and TX controls pass after their ROM's setup/dialog screens are
+completed; both saved power-manager states confirm Sleep mode 3. The synchronous waveform
+finishes before the ROM honors power-off, so this does not test entry into
+Sleep with DMA still active. The legacy Zire session also stalls on this
+standalone waveform without inserting a card. See PXA-037 for exact commands,
+results and remaining limits.
+
+PXA270 host mute and audio backpressure now leave the guest codec/DMA clock
+running. The native frontend paces the whole emulator while its audio queue
+drains. This fixes a four-second native waveform taking about twelve guest
+seconds when muted, and prevents host backpressure from independently
+stopping DMA. The transition test checks muted native-call timing too; see
+PXA-043 for the regression and the scope of this clock repair.
+
 ## System sounds
 
 Zire 72 and TX `SndPlaySystemSound` calls are handled without entering the ROM sound routine that

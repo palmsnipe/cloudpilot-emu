@@ -13,6 +13,7 @@ class MainLoop {
     MainLoop(SoC* soc);
 
     double Cycle(uint64_t now);
+    void Pause(uint64_t now);
 
     uint64_t GetTimesliceSizeUsec() const;
 

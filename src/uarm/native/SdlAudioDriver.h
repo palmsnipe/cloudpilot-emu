@@ -27,7 +27,7 @@ class SdlAudioDriver {
     bool initialized{false};
 
     std::atomic<bool> audioBuffering{true};
-    bool audioBackpressure{false};
+    std::atomic<bool> audioBackpressure{false};
 
     uint32_t bufferThresholdStart{0};
     uint32_t bufferThresholdStop{0};

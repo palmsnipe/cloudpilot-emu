@@ -33,6 +33,14 @@ MainLoop::MainLoop(SoC* soc)
     cyclesPerSecondAverage.Add(cyclesPerSecondLimit);
 }
 
+void MainLoop::Pause(uint64_t now) {
+    // Hold all guest clocks together while the host audio consumer catches
+    // up; do not accumulate a burst of emulation for the next cycle.
+    realTimeUsec = virtualTimeUsec = now;
+    lastDeltaUsec = 0;
+    soc->ResetInjectedTimeNsec();
+}
+
 double MainLoop::Cycle(uint64_t now) {
     // virtualTimeUsec += static_cast<double>(socGetInjectedTimeNsec(soc)) / 1000;
     soc->ResetInjectedTimeNsec();

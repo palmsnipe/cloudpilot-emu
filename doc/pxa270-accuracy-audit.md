@@ -1300,6 +1300,88 @@ native-only application loops, other boot dialogs, and other SD scenarios
 remain outside these controls. PXA-037 remains open for the origin and safe
 automatic recovery of the older Zire saved audio-driver stall.
 
+**Fresh-boot native-audio transitions (2026-10-28):**
+`scripts/uarm-audio-transition-regression.py` adds a separate opt-in device
+probe mode. It constructs a four-second, 8 kHz, unsigned 8-bit mono PCM WAV
+containing a 500 Hz square wave, and calls `SndPlayResource` with unity gain
+and `sndFlagSync`. It does not use the emulator's system-sound or simple-tone
+hooks. Reports include a fresh nonce, playback count, entry/return phase,
+error and guest tick duration; captured native PCM must have sufficient
+duration and the expected pitch. Saving the emulator can temporarily drain
+SDL's host queue, so the pitch check uses cycle periods rather than treating
+host underrun silence as part of a tone cycle.
+
+The Zire control starts with a fresh ROM reset under the production emulator,
+completes the supplied ROM's calibration/setup, then tests native playback.
+It saves after PCM begins, restores that snapshot in a new process, and
+requires more than two seconds of the remaining native waveform and the
+original call's successful return. It then requests power-off during a new
+waveform, wakes, verifies a subsequent waveform, restores the saved powered-off
+state in another process and repeats, and finally resets during native
+playback and tests a new call after completing setup again.
+
+The fresh Zire passes these controls. Initial playback returns in 408 ticks
+at 100 Hz, active restore returns the same report and produces 160,780 active
+frames, and playback after wake, powered-off-state restore and reset returns
+success in 403, 402 and 410 ticks respectively. Pitch is approximately 500 Hz
+(the median-period estimator reports 501.1 Hz). The saved power-manager chunk
+reports **mode 3, Sleep**, and the SoC's sleeping flag is set; a dark LCD alone
+was not used as proof of entering Sleep. Evidence is in
+`/tmp/pxa270-zire-native-transitions-fresh/`.
+
+The production TX passes the same fresh-boot matrix. Initial playback and
+its active restore return in 407 ticks at 100 Hz; subsequent calls after
+wake, saved-Sleep restore and reset return in 408, 410 and 406 ticks.
+The active restore produces 161,876 active frames. Its saved CPU/power
+state also confirms mode 3, Sleep, and power-off is deferred about 4.46
+seconds. Evidence is in `/tmp/pxa270-tx-native-transitions-fresh/`.
+For that supplied TX session the corresponding invocation is:
+
+```sh
+python3 scripts/uarm-audio-transition-regression.py --device tx \
+  --session /path/to/private-tx.session --toolchain-root /path/to/palm-toolchain \
+  --initial-tap 35 306 --reset-first --post-reset-tap 35 306
+```
+
+The ROM defers the power-button shutdown until synchronous playback finishes:
+the Zire's display turns off about 4.47 seconds after the request. Therefore
+this establishes a power request during playback and native audio after a
+real Sleep/wake cycle, **not an AC97 DMA transfer interrupted by entering
+Sleep**. The active snapshot and reset cases do interrupt the native playback
+path. The reset test checks a new call after boot; it does not expect an
+aborted pre-reset call to resume.
+
+An earlier reset trial produced no PCM because calibration owned the pen
+input even after CLI application launch reported success. Screenshots showed
+the calibration target rather than the playback form. The test now accepts
+an explicit, repeatable post-reset tap sequence and verifies the new native
+call's nonce, completion and PCM. That trial is not evidence of an audio-driver
+failure. The supplied Zire ROM's tested post-reset sequence is:
+
+```sh
+python3 scripts/uarm-audio-transition-regression.py --device zire72 \
+  --session /path/to/private-zire.session --toolchain-root /path/to/palm-toolchain \
+  --initial-tap 35 345 --reset-first \
+  --post-reset-tap 292 292 --post-reset-tap 27 27 --post-reset-tap 160 160 \
+  --post-reset-tap 52 302 --post-reset-tap 267 305 --post-reset-tap 267 305 \
+  --post-reset-tap 43 305 --post-reset-tap 38 306
+```
+
+The unchanged legacy launcher session is an independent negative control:
+the same standalone native WAV call enters playback but produces no PCM,
+**without inserting any SD card**. The form remains at “Native WAV playing”
+and a failure snapshot is retained. This isolates the old guest audio state
+from FAT mounting and SD transport. Evidence is in
+`/tmp/pxa270-zire-native-legacy-negative/`. The current fresh-boot transition
+matrix did not recreate that stall; this does not prove every audio/power
+interleaving safe or identify the historical event that created the old
+state. Automatic migration of that old state remains unimplemented.
+
+The ordinary sound/touch probe's generated 68K machine code is byte-for-byte
+unchanged with native-audio mode disabled, and its PRC still builds and passes
+the packaging validator. All sessions, PCM and exported guest databases are
+private test outputs; no ROM or supplied session was modified or committed.
+
 ### PXA-038 — A held physical key is lost on sleep-exit reset
 
 **Priority: high. Evidence: reproduced.** When a queued physical power-key
@@ -1387,6 +1469,77 @@ was overwritten before the repair and remains intact afterward. This retains
 the existing halfword-access compatibility behavior; deciding the guest-visible
 response to every unsupported bus access remains a separate conformance task.
 
+### PXA-043 — Host mute and backpressure alter the guest AC97/DMA clock
+
+**Priority: high. Evidence: reproduced and repaired; native and optimized-module ROM checks passed.**
+The native waveform checks exposed a current defect independent of the old
+Zire snapshot. The four-second `SndPlayResource` call takes **1,182 guest ticks
+at 100 Hz** with host audio disabled, versus about 400 ticks with output
+enabled. `UpdateSchedulePcm` selected 14.7 kHz for host mute instead of the
+44.3 kHz used for enabled output. Host backpressure (`SetPcmSuspended`) could
+stop codec periodic work entirely while the guest CPU continued running,
+leaving FIFO/DMA completion dependent on the host audio consumer. This is
+not the guest's AC-link shutdown or a PXA power-mode transition.
+
+The PXA270 path now keeps its existing 44.3 kHz codec schedule running
+independently of host output enable/backpressure, preserving the task phase
+when those controls change. Mute detaches the host output sink; backpressure
+retains the existing bounded host queue without stopping hardware. In the
+native frontend, backpressure holds the complete emulation timeslice until
+the host consumer drains the queue, rather than stopping only the codec or
+discarding buffered waveforms. The SDL cross-thread backpressure flag is
+atomic and is cleared when audio is paused/restarted. Guest codec/FIFO
+and DMA progress continues, while actual PXA Sleep/Standby gating remains
+in effect. The other PXA revisions retain their existing scheduling policy.
+This repair retains the existing approximate rate; it does not validate
+every AC-link/codec rate, clock-enable register or power domain.
+
+A new SoC regression starts a 4,096-byte AC97 TX DMA transfer, changes host
+output/backpressure while it is active, then requires
+completion and its end interrupt within the same guest-time interval with
+host output enabled, muted, or suspended. Before repair the muted and suspended
+cases retain RUN without completing. Muted output also filled a host queue
+that was not being consumed. The new cases pass after repair, with output
+suppressed when muted and existing queued PCM preserved across backpressure
+changes. DMA completion is also checked after restoring a snapshot while
+the host backpressure flag remains set.
+Private before/after build evidence is in
+`/tmp/pxa270-native-clock-red.log` and
+`/tmp/pxa270-native-clock-pacing-build.log`. The final suite, including the
+active-transfer and suspended-snapshot cases, is recorded in
+`/tmp/pxa270-native-clock-final-test.log`. The full repaired suite
+passes **141 tests in 14 suites** with AddressSanitizer/UndefinedBehaviorSanitizer,
+and native and optimized WebAssembly builds complete.
+
+The transition harness now also checks native WAV completion with host audio
+disabled and requires the four-second operation to finish within six guest
+seconds, with no host PCM capture. The before-repair mute timing is retained
+in `/tmp/pxa270-native-muted-duration/`. With the final repair, both ROMs
+pass the complete native transition matrix and the muted case: the four-second
+resource call returns in **396 ticks at 100 Hz** with output enabled and
+disabled. Evidence is in `/tmp/pxa270-clock-qa-native-zire/` and
+`/tmp/pxa270-clock-qa-native-tx/`. The existing native TX regression also
+passes exact ROM waveform comparisons, preferences, scheduled alarms, MIDI,
+touch, power cycle, restore and host mute; evidence is in
+`/tmp/pxa270-clock-paced-tx-regression/`.
+Both optimized Node/WebAssembly ROM regressions also pass power cycling,
+ROM audio, preferences, alarms, MIDI and touch; evidence is in
+`/tmp/pxa270-clock-qa-wasm-zire/` and `/tmp/pxa270-clock-qa-wasm-tx/`.
+This does not certify browser AudioWorklet behavior under heavy backpressure
+or all physical codec rates and clock/power transitions.
+Both devices also pass the final SD VFS test: 16,401 patterned bytes are
+written, closed, reopened and verified, then read from the exported card in
+a new process. The original images are unchanged, and the TX's exported
+guest-formatted FAT16 image passes read-only fsck. Evidence is in
+`/tmp/pxa270-clock-qa-sd-zire/` and `/tmp/pxa270-clock-qa-sd-tx/`; the
+sequential validation summary is `/tmp/pxa270-clock-final-qa.log`.
+
+The unchanged legacy Zire snapshot still fails the standalone native WAV
+negative control with the final repair, before card insertion; evidence is
+in `/tmp/pxa270-clock-final-legacy-negative/`. This is a demonstrated clock-coupling
+bug; it has **not** been established as the event that created the older
+Zire driver's persistent semaphore stall.
+
 ## Coverage ledger and remaining work
 
 This ledger is the boundary of the present check, not a list of areas certified as
@@ -1422,7 +1575,7 @@ The highest-priority remaining implementation work is:
 | Interrupt controller, chapter 25 | Source and CP6/MMIO entry points reviewed | Priority ordering, masks, IRQ/FIQ routing, all 40 sources, CP6 access, sleep/wake and restored pending levels |
 | GPIO/keypad/PWM, chapters 18, 23 and 24 | PWM restore, GPIO/keypad wake, both Palm matrix inputs and scan control; PXA-020–022/028/029/032 | Complete GPIO masks and alternate functions, PWM waveforms, keypad debounce/rotary timing and interrupts |
 | SSP/UART/I2C, chapters 8–10 | SSP widths and trailing DMA, request routing and ROR; UART DMA and receiver timeouts; PXA-011–014 | All register bits, enable/disable, clocking, FIFO levels, error/interrupt and DMA modes; all three ports and power-I2C; attached Palm peripherals |
-| AC97/I2S, chapters 13–14 | I2S TX threshold PXA-015; AC97 request gating, receive EOC, status and restore PXA-041/042 | Complete reset/shutdown and FIFO/status/interrupt/DMA behavior, rates, sample ordering, AC97 codec link, audio and mic paths |
+| AC97/I2S, chapters 13–14 | I2S TX threshold PXA-015; AC97 request gating, receive EOC, status and restore PXA-041/042; both ROMs' native WAV playback, active restore, Sleep/wake, saved-Sleep restore and reset; host mute/backpressure clock repair PXA-043 | Old Zire audio-state origin; browser host-pacing stress, asynchronous/concurrent audio and entry into sleep with active DMA, complete reset/shutdown and FIFO/status/interrupt/DMA behavior, rates, sample ordering, codec link and microphone |
 | LCD controller, chapter 7 | Integration and state path reviewed | Pixel formats, palette, overlays, DMA descriptors/branching, interrupts, timing, frame buffer and snapshot |
 | MMC/SDIO, chapter 15 | DMA request deassertion and stale snapshot repair; SDSC CSD/OCR/addressing; recovered Zire FAT12/16 VFS writes, reads and remount, FAT16 with host audio on/off; TX FAT16 VFS write/read and remount after readiness/dialog handling; PXA-035/037 | Origin/recovery of old saved audio stall; native-only UI injection, other command/response and data paths, FIFO/DMA behavior, card states/errors, SDIO, formats/capacities, browser hotplug and restore |
 | USB client/host and OTG, chapters 12 and 20 | UDC register snapshots and guest-safe FIFO fallback; host model absent; PXA-024/026 | Endpoint control/data, setup/packets, interrupts, DMA and transport; USB host/OTG functionality and policy |
