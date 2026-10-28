@@ -274,14 +274,23 @@ can be done with
 
 ### Emulator
 
-The emulator is written in C++ and compiled to Web Assembly using emscripten. In
-order to build the WASM binary you need to install a recent version of the
-emscripten toolchain. CloudpilotEmu currently builds with 4.0.10.
+The emulator is written in C++ and compiled to WebAssembly using Emscripten.
+The build has been used with Emscripten 4.0.10 and tested with 6.0.12. Put
+`emcc`, `em++`, and `em-config` on `PATH`, and install a Python version compatible
+with the SDK's WebIDL binder. The build also uses Node.js and Yarn to install
+the uARM jump-table tools. A separate `wasm-strip` installation is optional;
+the build can use Emscripten's Binaryen tools instead.
 
 With the SDK properly set up you can build the source via
 
 ```
     $ make emscripten
+```
+
+To test the uARM jump-table optimizer after its dependencies have been installed:
+
+```
+    $ npm test --prefix src/uarm/tools/build-jump-table
 ```
 
 ### Javascript

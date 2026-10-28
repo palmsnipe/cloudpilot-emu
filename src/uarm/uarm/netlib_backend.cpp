@@ -1,6 +1,6 @@
 #include "netlib_backend.h"
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
 
 namespace netlib {
 
@@ -484,4 +484,4 @@ bool GetHostByName(const std::string& name, uint32_t& address, uint16_t& error) 
 
 }  // namespace netlib
 
-#endif  // _WIN32
+#endif  // _WIN32 || __EMSCRIPTEN__

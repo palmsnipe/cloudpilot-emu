@@ -272,7 +272,7 @@ bool GetHostByName(uint16_t trap) {
 
 extern "C" bool netlibConfigure(bool enable, bool trace, uint16_t reference,
                                  struct ArmCpu* cpu, uint32_t nativeCodeBase) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
     (void)enable;
     (void)trace;
     (void)reference;
@@ -282,9 +282,7 @@ extern "C" bool netlibConfigure(bool enable, bool trace, uint16_t reference,
     return false;
 #else
     netlibReset();
-#ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
-#endif
     enabled = enable;
     tracing = trace;
     refNum = reference;

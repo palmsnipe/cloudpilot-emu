@@ -29,12 +29,15 @@ INCLUDE = -I./uarm -I. -I../common -I../common/zip -I../argparse
 
 STD_C ?= -std=gnu11
 
-WASMOPT ?= $${EMSDK}/upstream/bin/wasm-opt
-WASMOPT_FLAGS = --enable-bulk-memory --enable-bulk-memory-opt  --enable-sign-ext --enable-nontrapping-float-to-int  --inlining-optimizing \
+WASMOPT ?= $(if $(strip $(BINARYEN_ROOT)),$(BINARYEN_ROOT)/bin/wasm-opt,$${EMSDK}/upstream/bin/wasm-opt)
+WASM_FEATURE_FLAGS = --enable-bulk-memory --enable-bulk-memory-opt --enable-sign-ext --enable-nontrapping-float-to-int
+WASMOPT_FLAGS = $(WASM_FEATURE_FLAGS) --inlining-optimizing \
 	-fimfs 1000 -ifwl -pii 1000  -aimfs 10 -tnh -lmu -O4
 
 WASMSTRIP ?= wasm-strip
-YARN = yarn
+YARN ?= yarn
+JUMP_TABLE_DIR = ./tools/build-jump-table
+JUMP_TABLE_RUNNER = $(JUMP_TABLE_DIR)/node_modules/.bin/tsx
 
 SOURCE_C = 								\
 	cputil.c							\
@@ -190,11 +193,21 @@ test: $(BINARY_TEST)
 
 emscripten: $(OPTIMIZED_BINARY_WASM)
 
-$(PROCESSED_BINARY_WASM): $(BINARY_EMCC)
-	if test -z "$(DEVELOP)"; then $(YARN) --cwd ./tools/build-jump-table && $(YARN) --cwd ./tools/build-jump-table build-jump-table "$$(pwd)/$^" "$$(pwd)/$@"; else cp $^ $@; fi
+$(PROCESSED_BINARY_WASM): $(BINARY_EMCC) $(JUMP_TABLE_DIR)/main.ts $(JUMP_TABLE_DIR)/dispatcher.ts \
+	$(JUMP_TABLE_DIR)/remap.ts $(JUMP_TABLE_DIR)/package.json $(JUMP_TABLE_DIR)/yarn.lock
+	if test -z "$(DEVELOP)"; then \
+		if command -v "$(YARN)" >/dev/null 2>&1; then $(YARN) --cwd "$(JUMP_TABLE_DIR)" install --frozen-lockfile || exit 1; \
+		elif test ! -x "$(JUMP_TABLE_RUNNER)"; then echo "Install Yarn to set up the jump-table dependencies" >&2; exit 1; fi; \
+		"$(JUMP_TABLE_RUNNER)" "$(JUMP_TABLE_DIR)/main.ts" "$$(pwd)/$<" "$$(pwd)/$@"; \
+	else cp $< $@; fi
 
 $(OPTIMIZED_BINARY_WASM): $(PROCESSED_BINARY_WASM)
-	if test -n "$(DEVELOP)"; then cp $^ $@; else $(WASMOPT) $(WASMOPT_FLAGS) -o $@ $^; fi
-	if test -z "$(DEVELOP)"; then $(WASMSTRIP) $@; fi
+	if test -n "$(DEVELOP)"; then cp $^ $@; else "$(WASMOPT)" $(WASMOPT_FLAGS) -o $@ $^; fi
+	if test -z "$(DEVELOP)"; then \
+		if command -v "$(WASMSTRIP)" >/dev/null 2>&1; then "$(WASMSTRIP)" $@; \
+		else "$(WASMOPT)" $(WASM_FEATURE_FLAGS) --strip-debug --strip-dwarf --strip-producers -o $@ $@; fi; \
+	fi
+
+.DELETE_ON_ERROR:
 
 .PHONY: bin emscripten clean test

@@ -53,6 +53,20 @@ installing the probe. The session is not overwritten. The private output directo
 script contains a snapshot with the supplied ROM and RAM, plus exported guest databases; it must
 not be committed or shared.
 
+After building the WebAssembly module, a Zire 72 session can also be checked against the optimized
+browser module using the same probe:
+
+```sh
+python3 scripts/uarm-wasm-regression.py --session /path/to/initialized-zire72.session \
+  --toolchain-root /path/to/palm-toolchain --initial-tap 55 282
+```
+
+Omit `--initial-tap` if no dialog needs to be dismissed. This test runs the browser module in a
+browser-like JavaScript environment, then compares the captured audio to the ROM resources and
+checks preferences, alarm timing, MIDI, and a touch. Its output contains private guest databases
+and ROM audio. The web frontend does not currently expose Zire 72 or TX as selectable devices;
+the TX session regression above exercises the native emulator.
+
 ## Verified stream path
 
 Tracing the Palm OS sound calls and the 68K callback bridge established the following:

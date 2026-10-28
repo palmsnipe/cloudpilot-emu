@@ -1,3 +1,5 @@
+COMMON_MAKEFILE_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
+
 # The variables below most likely have to be defined
 
 SOURCE_C_NATIVE ?= 
@@ -60,8 +62,8 @@ AR_NATIVE ?= ar
 RANLIB_NATIVE ?= ranlib
 
 CC_EMCC ?= emcc
-CXX_EMCC ?= emcc
-LD_EMCC ?= emcc
+CXX_EMCC ?= em++
+LD_EMCC ?= em++
 AR_EMCC ?= emar
 RANLIB_EMCC = emranlib
 
@@ -93,7 +95,9 @@ LDFLAGS_TEST ?= -fsanitize=address,undefined -fsanitize-blacklist=clang_blacklis
 
 PYTHON ?= python3
 
-WEBIDL_BINDER ?= $(PYTHON) $${EMSDK}/upstream/emscripten/tools/webidl_binder.py
+EMSCRIPTEN_ROOT ?= $(or $(shell em-config EMSCRIPTEN_ROOT 2>/dev/null),$(if $(EMSDK),$(EMSDK)/upstream/emscripten))
+BINARYEN_ROOT ?= $(shell em-config BINARYEN_ROOT 2>/dev/null)
+WEBIDL_BINDER ?= PYTHON="$(PYTHON)" sh "$(COMMON_MAKEFILE_DIR)webidl-binder.sh" "$(EMSCRIPTEN_ROOT)/tools/webidl_binder.py"
 WEBIDL_BINDING_DIR ?= web/binding
 WEBIDL_BINDING_JS ?= $(WEBIDL_BINDING_DIR)/binding.js
 WEBIDL_BINDING_IDL ?= $(WEBIDL_BINDING_DIR)/binding.idl

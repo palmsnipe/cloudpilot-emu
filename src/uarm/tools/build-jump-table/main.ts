@@ -1,6 +1,9 @@
 import binaryen from 'binaryen';
 import { readFile, writeFile } from 'fs/promises';
 
+import { buildDispatcher } from './dispatcher.js';
+import { remapExecFunctions } from './remap.js';
+
 function unmangleName(name: string): string {
     return name.replace(/(\\[0-9a-f]{2})/gi, (code) => String.fromCharCode(parseInt(code.substring(1), 16)));
 }
@@ -20,152 +23,14 @@ function getFunctionLike(module: binaryen.Module, fragment: string): Array<binar
     return refs;
 }
 
-function getFunctionLikeOne(module: binaryen.Module, fragment: string): binaryen.FunctionRef {
+function getRequiredFunctions(module: binaryen.Module, fragment: string): Array<binaryen.FunctionRef> {
     const refs = getFunctionLike(module, fragment);
-
-    return refs.length === 1 ? refs[0] : 0;
-}
-
-function buildDispatcher(module: binaryen.Module, execFnHandles: Array<[string, number]>): binaryen.ExpressionRef {
-    const sortedHandles = execFnHandles.slice().sort(([, h1], [, h2]) => h1 - h2);
-
-    if (sortedHandles.length - 1 !== sortedHandles[sortedHandles.length - 1][1]) {
-        throw new Error('handle list has gaps!');
-    }
-
-    let block = module.block(
-        'invalid',
-        [
-            module.switch(
-                sortedHandles.map(([, handle]) => `op${handle}`),
-                'invalid',
-                module.local.get(0, binaryen.i32),
-                undefined,
-            ),
-        ],
-        undefined,
-    );
-
-    block = module.block('op0', [block, module.call('abort', [], binaryen.none), module.return()], undefined);
-
-    for (let i = 0; i < sortedHandles.length; i++) {
-        block = module.block(
-            i < sortedHandles.length - 1 ? `op${sortedHandles[i + 1][1]}` : null,
-            [
-                block,
-                module.call(
-                    sortedHandles[i][0],
-                    [module.local.get(1, binaryen.i32), module.local.get(2, binaryen.i32)],
-                    binaryen.none,
-                ),
-                module.return(),
-            ],
-            undefined,
-        );
-    }
-
-    return block;
-}
-
-function remapExecFunctions(
-    module: binaryen.Module,
-    fn: binaryen.FunctionRef,
-    execFnTableEntryToNameMap: Map<number, string>,
-    execFnNameToHandleMap: Map<string, number>,
-    usedFunctions: Set<string>,
-): void {
-    const fnInfo = binaryen.getFunctionInfo(fn);
-
-    console.log(`remapping opcodes in ${unmangleName(fnInfo.name)}`);
-
-    const mapExpression = (e: binaryen.ExpressionRef): binaryen.ExpressionRef => {
-        if (e === 0) return e;
-
-        const info = binaryen.getExpressionInfo(e);
-
-        switch (info.id) {
-            case binaryen.ExpressionIds.Block: {
-                const blockInfo = info as binaryen.BlockInfo;
-
-                return module.block(blockInfo.name, blockInfo.children.map(mapExpression), blockInfo.type);
-            }
-
-            case binaryen.ExpressionIds.Return: {
-                const returnInfo = info as binaryen.ReturnInfo;
-
-                return module.return(mapExpression(returnInfo.value));
-            }
-
-            case binaryen.ExpressionIds.Const: {
-                const constInfo = info as binaryen.ConstInfo;
-
-                if (
-                    typeof constInfo.value === 'number' &&
-                    constInfo.value >>> 16 === 0x53ae &&
-                    execFnTableEntryToNameMap.has(constInfo.value & 0xffff)
-                ) {
-                    const execFnTableEntry = constInfo.value & 0xffff;
-
-                    const execFnName = execFnTableEntryToNameMap.get(execFnTableEntry);
-                    if (execFnName === undefined) {
-                        throw new Error(`no execFn for table entry ${execFnTableEntry}`);
-                    }
-
-                    const execFnHandle = execFnNameToHandleMap.get(execFnName);
-                    if (execFnHandle === undefined) {
-                        throw new Error(`no execFn handle for ${execFnName}`);
-                    }
-
-                    usedFunctions.add(execFnName);
-
-                    return module.i32.const(execFnHandle);
-                }
-
-                return e;
-            }
-
-            case binaryen.ExpressionIds.Select: {
-                const selectInfo = info as binaryen.SelectInfo;
-
-                return module.select(
-                    selectInfo.condition,
-                    mapExpression(selectInfo.ifTrue),
-                    mapExpression(selectInfo.ifFalse),
-                    selectInfo.type,
-                );
-            }
-
-            case binaryen.ExpressionIds.If: {
-                const ifInfo = info as binaryen.IfInfo;
-
-                return module.if(ifInfo.condition, mapExpression(ifInfo.ifTrue), mapExpression(ifInfo.ifFalse));
-            }
-
-            case binaryen.ExpressionIds.LocalSet: {
-                const localSetInfo = info as binaryen.LocalSetInfo;
-
-                return localSetInfo.isTee
-                    ? module.local.tee(localSetInfo.index, mapExpression(localSetInfo.value), localSetInfo.type)
-                    : module.local.set(localSetInfo.index, mapExpression(localSetInfo.value));
-            }
-
-            case binaryen.ExpressionIds.Loop: {
-                const loopInfo = info as binaryen.LoopInfo;
-
-                return module.loop(loopInfo.name, mapExpression(loopInfo.body));
-            }
-
-            default:
-                return e;
-        }
-    };
-
-    module.removeFunction(fnInfo.name);
-    module.addFunction(fnInfo.name, fnInfo.params, fnInfo.results, fnInfo.vars, mapExpression(fnInfo.body));
+    if (!refs.length) throw new Error(`missing required function: ${fragment}`);
+    return refs;
 }
 
 function replaceDispatcher(module: binaryen.Module, name: string, implementation: binaryen.ExportRef): void {
-    for (const fn of getFunctionLike(module, name)) {
+    for (const fn of getRequiredFunctions(module, name)) {
         const info = binaryen.getFunctionInfo(fn);
 
         console.log(`replacing ${unmangleName(info.name)}`);
@@ -209,12 +74,24 @@ async function main(input: string, output: string): Promise<void> {
     );
     binaryen.setDebugInfo(true);
 
-    const elementsSegment = module.getElementSegmentByIndex(0);
-
-    const execFnTableEntries = binaryen
-        .getElementSegmentInfo(elementsSegment)
-        .data.map((name, i): [number, string] => [i + 1, name])
-        .filter(([, name]) => name.includes('execFn_'));
+    const execFnTableEntries: Array<[number, string]> = [];
+    for (let i = 0; i < module.getNumElementSegments(); i++) {
+        const segment = binaryen.getElementSegmentInfo(module.getElementSegmentByIndex(i));
+        if (!segment.data.some((name) => name.includes('execFn_'))) continue;
+        if (!segment.offset) throw new Error('execFn table segment has no static offset');
+        const offset = binaryen.getExpressionInfo(segment.offset);
+        if (offset.id !== binaryen.ExpressionIds.Const || typeof (offset as binaryen.ConstInfo).value !== 'number') {
+            throw new Error('execFn table segment has a nonconstant offset');
+        }
+        const start = (offset as binaryen.ConstInfo).value as number;
+        segment.data.forEach((name, index) => {
+            if (!name.includes('execFn_')) return;
+            const entry = start + index;
+            if (entry < 0 || entry > 0xffff) throw new Error(`execFn table entry out of range: ${entry}`);
+            execFnTableEntries.push([entry, name]);
+        });
+    }
+    if (!execFnTableEntries.length) throw new Error('no execFn table entries found');
 
     const execFnTableEntryToNameMap = new Map(execFnTableEntries);
 
@@ -240,19 +117,19 @@ async function main(input: string, output: string): Promise<void> {
     const usedFunctionsMmu = new Set<string>();
     const usedFunctionsMpu = new Set<string>();
 
-    getFunctionLike(module, 'cpuPrvDecoderArm<0').forEach((fnInfo) =>
+    getRequiredFunctions(module, 'cpuPrvDecoderArm<0').forEach((fnInfo) =>
         remapExecFunctions(module, fnInfo, execFnTableEntryToNameMap, execFnNameToHandleMapMmu, usedFunctionsMmu),
     );
 
-    getFunctionLike(module, 'cpuPrvDecoderArm<1').forEach((fnInfo) =>
+    getRequiredFunctions(module, 'cpuPrvDecoderArm<1').forEach((fnInfo) =>
         remapExecFunctions(module, fnInfo, execFnTableEntryToNameMap, execFnNameToHandleMapMpu, usedFunctionsMpu),
     );
 
-    getFunctionLike(module, 'cpuPrvDecoderThumb<0').forEach((fnInfo) =>
+    getRequiredFunctions(module, 'cpuPrvDecoderThumb<0').forEach((fnInfo) =>
         remapExecFunctions(module, fnInfo, execFnTableEntryToNameMap, execFnNameToHandleMapMmu, usedFunctionsMmu),
     );
 
-    getFunctionLike(module, 'cpuPrvDecoderThumb<1').forEach((fnInfo) =>
+    getRequiredFunctions(module, 'cpuPrvDecoderThumb<1').forEach((fnInfo) =>
         remapExecFunctions(module, fnInfo, execFnTableEntryToNameMap, execFnNameToHandleMapMpu, usedFunctionsMpu),
     );
 
@@ -289,10 +166,9 @@ async function main(input: string, output: string): Promise<void> {
     replaceDispatcher(module, 'cpuPrvDispatchExecFnThumb<0', dispatcherThumbMmu);
     replaceDispatcher(module, 'cpuPrvDispatchExecFnThumb<1', dispatcherThumbMpu);
 
-    if (module.validate()) {
-        await writeFile(output, module.emitBinary());
-        await writeFile(`${output}.s`, module.emitText());
-    }
+    if (!module.validate()) throw new Error('jump-table module validation failed');
+    await writeFile(output, module.emitBinary());
+    await writeFile(`${output}.s`, module.emitText());
 }
 
 if (process.argv.length < 4) {

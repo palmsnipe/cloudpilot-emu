@@ -10,6 +10,7 @@
     },
     "type": "module",
     "scripts": {
-        "build-jump-table": "tsx main.ts"
+        "build-jump-table": "tsx main.ts",
+        "test": "tsx --test dispatcher.test.ts remap.test.ts"
     }
 }
