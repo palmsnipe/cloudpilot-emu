@@ -1,0 +1,14 @@
+#include "resource.h"
+
+DATA "code" ID 1 "code0001.bin"
+
+FORM ID MainForm AT (0 0 160 160)
+BEGIN
+    TITLE "uARM Device Probe"
+    LABEL "Tap and drag in the blank area" ID 1010 AT (5 20)
+    BUTTON "Done" ID DoneButton AT (55 135 50 14)
+END
+
+APPLICATIONICONNAME ID AppName "uARM Device Probe"
+VERSION ID AppVersion "1.0.0"
+STRING ID AppVersion "1.0.0"

@@ -106,6 +106,9 @@ class SoC {
         return false;
     }
     virtual void SyncOrientation() {}
+    virtual uint32_t PlaySystemSound(uint16_t soundId) { return 0; }
+    virtual void PlaySimpleSound(uint32_t frequency, uint16_t amplitude, int32_t durationMs) {}
+    virtual void StopSimpleSound() {}
     virtual bool PatchPaceFromRam() { return false; }
     virtual void TryPatchPaceAfterRamWrite(uint32_t address, uint32_t size) {}
 
@@ -167,7 +170,7 @@ class SoC {
 
     std::unique_ptr<Queue<PenEvent>> penEventQueue;
     std::unique_ptr<Queue<KeyEvent>> keyEventQueue;
-    struct AudioQueue *audioQueue;
+    struct AudioQueue *audioQueue{nullptr};
 
     bool sleeping{false};
     bool framebufferDirty{true};
@@ -179,13 +182,14 @@ class SoC {
     DisplayConfiguration displayConfiguration{};
 
     uint64_t eventQueueTicks{0};
-    uint64_t eventQueueTicksAtPenDown{0};
+    uint64_t eventQueueTicksAtPenUpdate{0};
     uint64_t eventQueueTicksAtPenUp{0};
     int penX{0};
     int penY{0};
     KeyId jammedKey{keyInvalid};
     uint64_t releaseJammedKeyAt{0};
     bool penDown{false};
+    bool penMovedDuringStroke{false};
 
     bool cardInserted{false};
     char cardId[SD_CARD_ID_MAX_LEN + 1]{};

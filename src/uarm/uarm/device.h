@@ -77,6 +77,11 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
 void deviceKey(struct Device *dev, uint32_t key, bool down);
 void devicePeriodic(struct Device *dev, uint32_t tier);
 void devicePcmPeriodic(struct Device *dev);
+void devicePlaySystemSound(struct Device *dev, uint16_t soundId, uint16_t volume);
+void deviceStopSystemSound(struct Device *dev);
+void devicePlaySimpleSound(struct Device *dev, uint32_t frequency, uint16_t amplitude,
+                           int32_t durationMs);
+void deviceStopSimpleSound(struct Device *dev);
 void deviceTouch(struct Device *dev, int x, int y);
 
 bool deviceTaskRequired(struct Device *dev, uint32_t tier);

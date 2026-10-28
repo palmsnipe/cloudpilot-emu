@@ -147,7 +147,10 @@ SOURCE_CXX_TEST =						\
 	$(SOURCE_CXX)						\
 	test/scheduler.cpp 					\
 	test/queue.cpp						\
-	test/vsd.cpp
+	test/vsd.cpp \
+	test/palm_pxa_touch.cpp \
+	test/palm_system_sound.cpp \
+	test/pen_queue.cpp
 
 OBJECTS_EXTRA_NATIVE = ../common/libcommon.a
 OBJECTS_EXTRA_TEST = ../common/libcommon.a

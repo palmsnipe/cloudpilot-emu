@@ -6,13 +6,12 @@
 
 #include "CPCrc.h"
 #include "Defer.h"
+#include "device_type5.h"
 #include "rle.h"
 #include "rom_info5.h"
 #include "zip/miniz.h"
 
 using namespace std;
-
-#define DEVICE_TYPE_E3 1
 
 #define DISPLAY_MODE_320x320 5
 #define DISPLAY_MODE_320x480 6
@@ -36,8 +35,10 @@ namespace {
     constexpr size_t BUFFER_MIN_SIZE = 1024;
 
     int32_t fallbackDisplayMode(int32_t deviceType) {
-        // E3 = 320x480, and everything else is 320x320
-        return deviceType == DEVICE_TYPE_E3 ? DISPLAY_MODE_320x320 : DISPLAY_MODE_320x480;
+        return deviceType == deviceTypeFrankenE2 || deviceType == deviceTypeTX ||
+                       deviceType == deviceTypePV
+                   ? DISPLAY_MODE_320x480
+                   : DISPLAY_MODE_320x320;
     }
 }  // namespace
 

@@ -38,6 +38,8 @@ class SocGeneric : public SoC {
    private:
     static constexpr unsigned int SOC_GENERIC_SAVESTATE_VERSION = 2;
     static constexpr unsigned int MIN_EVENT_QUEUE_TICKS_BEFORE_PEN_UP = 2;
+    static constexpr unsigned int MIN_EVENT_QUEUE_TICKS_AFTER_PEN_DOWN = 3;
+    static constexpr unsigned int MIN_EVENT_QUEUE_TICKS_AFTER_PEN_MOVE = 4;
 
    private:
     template <unsigned int breakReason, bool injected>

@@ -209,14 +209,24 @@ template <class T>
 void SocGeneric<T>::PumpPenEventQueue() {
     if (penEventQueue->GetSize() == 0) return;
 
+    const unsigned minPenHoldTicks = penMovedDuringStroke ? MIN_EVENT_QUEUE_TICKS_AFTER_PEN_MOVE
+                                                          : MIN_EVENT_QUEUE_TICKS_BEFORE_PEN_UP;
     if (penDown && !penEventQueue->Peek().penDown &&
-        eventQueueTicks - eventQueueTicksAtPenDown < MIN_EVENT_QUEUE_TICKS_BEFORE_PEN_UP) {
+        eventQueueTicks - eventQueueTicksAtPenUpdate < minPenHoldTicks) {
+        return;
+    }
+    // Give the guest time to sample initial contact before a quick drag
+    // replaces it with the next position.
+    if (penDown && !penMovedDuringStroke && penEventQueue->Peek().penDown &&
+        eventQueueTicks - eventQueueTicksAtPenUpdate < MIN_EVENT_QUEUE_TICKS_AFTER_PEN_DOWN) {
         return;
     }
 
     PenEvent evt(penEventQueue->Pop());
 
-    if (evt.penDown) {
+    // Keep the first contact point; coalescing it with queued motion can
+    // cause a quick drag to start on the wrong control.
+    if (evt.penDown && penDown) {
         while (penEventQueue->GetSize() > 0 && penEventQueue->Peek().penDown) {
             evt = penEventQueue->Pop();
         }
@@ -225,7 +235,14 @@ void SocGeneric<T>::PumpPenEventQueue() {
     if (evt.penDown || penDown) {
         const bool wasPenDown = penDown;
 
-        if (evt.penDown && !penDown) eventQueueTicksAtPenDown = eventQueueTicks;
+        // Keep the final position stable long enough for the guest to sample
+        // it before releasing the pen, including after a drag.
+        if (evt.penDown) {
+            eventQueueTicksAtPenUpdate = eventQueueTicks;
+            if (wasPenDown) penMovedDuringStroke = true;
+        } else {
+            penMovedDuringStroke = false;
+        }
         penDown = evt.penDown;
 
         if (wasPenDown && !penDown) {

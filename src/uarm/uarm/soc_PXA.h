@@ -56,6 +56,9 @@ class SocPXA : public SocGeneric<SocPXA> {
     bool SetCameraImage(const uint8_t *pixels, uint32_t width, uint32_t height,
                         uint32_t pitch) override;
     void SyncOrientation() override;
+    uint32_t PlaySystemSound(uint16_t soundId) override;
+    void PlaySimpleSound(uint32_t frequency, uint16_t amplitude, int32_t durationMs) override;
+    void StopSimpleSound() override;
     bool PatchPaceFromRam() override;
     void TryPatchPaceAfterRamWrite(uint32_t address, uint32_t size) override;
 

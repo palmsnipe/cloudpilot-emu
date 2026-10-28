@@ -252,6 +252,25 @@ static ScratchState::Type nativeCallPushType(uint32_t flags) {
     return (flags & SC_EXECUTE_FULL) ? ScratchState::Type::full : ScratchState::Type::minimal;
 }
 
+uint32_t syscall_PrefGetPreference(struct SyscallDispatch* sd, uint32_t choice) {
+    const size_t nestLevel = pushState(sd, ScratchState::Type::full);
+    uint32_t* registers = cpuGetRegisters(sd->soc->GetCpu());
+    registers[0] = choice;
+    executeInjectedSyscall(sd, SC_EXECUTE_PURE, SYSCALL_PREF_GET_PREFERENCE);
+    const uint32_t result = registers[0];
+    popState(sd, nestLevel);
+    return result;
+}
+
+uint32_t syscall_SysTicksPerSecond(struct SyscallDispatch* sd) {
+    const size_t nestLevel = pushState(sd, ScratchState::Type::full);
+    uint32_t* registers = cpuGetRegisters(sd->soc->GetCpu());
+    executeInjectedSyscall(sd, SC_EXECUTE_PURE, SYSCALL_SYS_TICKS_PER_SECOND);
+    const uint32_t result = registers[0];
+    popState(sd, nestLevel);
+    return result;
+}
+
 uint16_t syscall_SysSetAutoOffTime(struct SyscallDispatch* sd, uint32_t flags, uint32_t timeout) {
     const size_t nestLevel = pushState(sd, nativeCallPushType(flags));
     uint32_t* registers = cpuGetRegisters(sd->soc->GetCpu());

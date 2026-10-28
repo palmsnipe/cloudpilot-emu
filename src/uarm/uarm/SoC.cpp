@@ -40,9 +40,9 @@ void SoC::KeyDown(enum KeyId key) { keyEventQueue->Push(KeyEvent::KeyDown(key));
 void SoC::KeyUp(enum KeyId key) { keyEventQueue->Push(KeyEvent::KeyUp(key)); }
 
 void SoC::PenDown(int x, int y) {
-    penX = std::min<int>(std::max<int>(x, 0), displayConfiguration.width);
+    penX = std::min<int>(std::max<int>(x, 0), displayConfiguration.width - 1);
     penY = std::min<int>(std::max<int>(y, 0),
-                         displayConfiguration.height + displayConfiguration.graffitiHeight);
+                         displayConfiguration.height + displayConfiguration.graffitiHeight - 1);
     penEventQueue->Push(PenEvent::PenDown(penX, penY));
 }
 
@@ -67,7 +67,8 @@ void SoC::SetFramebufferDirty(uint32_t pa, uint32_t size) {
 }
 
 bool SoC::SetFramebuffer(uint32_t start, uint32_t size) {
-    if (start < ramBase || start - ramBase + size > ramSize) {
+    if (size && (start < ramBase || start - ramBase > ramSize ||
+                 size > ramSize - (start - ramBase))) {
         fprintf(stderr, "framebuffer not in RAM\n");
         size = 0;
     }

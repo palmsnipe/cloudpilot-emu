@@ -5,12 +5,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 
 #include "audio_queue.h"
 #include "cputil.h"
 #include "savestate/savestateAll.h"
 
-#define SAVESTATE_VERSION 0
+#define SAVESTATE_VERSION 2
 #define HOST_MIC_SAMPLE_RATE 44100
 #define PCM_PERIODIC_RATE 44300
 
@@ -105,8 +106,20 @@ struct WM9712L {
     uint32_t micOutputPhase;
     int16_t micSample;
 
+    struct ToneSegment {
+        uint16_t frequency;
+        uint16_t durationMs;
+    } toneSegments[8];
+    uint8_t toneCount, toneIndex, toneSoundId;
+    uint16_t toneAmplitude;
+    uint32_t tonePhase, toneSamplesRemaining;
+
+    uint16_t simpleFrequency, simpleAmplitude;
+    uint32_t simplePhase;
+    uint64_t simpleSamplesRemaining;
+
     template <typename T>
-    void DoSaveLoad(T &chunkHelper) {
+    void DoSaveLoad(T &chunkHelper, uint32_t version) {
         chunkHelper.DoBuffer16(digiRegs, sizeof(digiRegs) >> 1)
             .Do(typename T::Pack16() << addFunc1 << vendorTest)
             .Do(typename T::Pack16() << addFunc2 << pdown1)
@@ -125,6 +138,19 @@ struct WM9712L {
             .DoBool(haveUnreadPenData)
             .Do(typename T::Pack8() << cooIdx << numUnreadDatas)
             .Do(typename T::Pack16() << otherTwo[0] << otherTwo[1]);
+        if (version >= 1) {
+            for (auto &segment : toneSegments)
+                chunkHelper.Do(typename T::Pack16() << segment.frequency << segment.durationMs);
+            chunkHelper.Do(typename T::Pack8() << toneCount << toneIndex << toneSoundId)
+                .Do16(toneAmplitude)
+                .Do32(tonePhase)
+                .Do32(toneSamplesRemaining);
+        }
+        if (version >= 2) {
+            chunkHelper.Do(typename T::Pack16() << simpleFrequency << simpleAmplitude)
+                .Do32(simplePhase)
+                .Do64(simpleSamplesRemaining);
+        }
     }
 };
 
@@ -533,7 +559,38 @@ struct WM9712L *wm9712LInit(struct PxaAC97 *ac97, struct PxaGpio *gpio, int8_t p
     return wm;
 }
 
+static void wm9712LprvStartToneSegment(struct WM9712L *wm) {
+    if (wm->toneIndex >= wm->toneCount) return;
+    wm->tonePhase = 0;
+    wm->toneSamplesRemaining = 44100 * wm->toneSegments[wm->toneIndex].durationMs / 1000;
+}
+
 static void wm9712LprvNewAudioPlaybackSample(struct WM9712L *wm, uint32_t samp) {
+    int32_t tone = 0;
+    if (wm->toneIndex < wm->toneCount) {
+        const uint16_t frequency = wm->toneSegments[wm->toneIndex].frequency;
+        if (frequency) {
+            wm->tonePhase = (wm->tonePhase + frequency) % 44100;
+            tone = wm->tonePhase < 22050 ? wm->toneAmplitude : -wm->toneAmplitude;
+        }
+        if (--wm->toneSamplesRemaining == 0) {
+            ++wm->toneIndex;
+            wm9712LprvStartToneSegment(wm);
+        }
+    }
+    if (wm->simpleSamplesRemaining) {
+        wm->simplePhase = (wm->simplePhase + wm->simpleFrequency) % 44100;
+        tone += wm->simplePhase < 22050 ? wm->simpleAmplitude : -wm->simpleAmplitude;
+        if (wm->simpleSamplesRemaining != UINT64_MAX) --wm->simpleSamplesRemaining;
+    }
+    if (tone) {
+        const int16_t left = static_cast<int16_t>(
+            std::clamp(static_cast<int32_t>(static_cast<int16_t>(samp)) + tone, -32768, 32767));
+        const int16_t right = static_cast<int16_t>(std::clamp(
+            static_cast<int32_t>(static_cast<int16_t>(samp >> 16)) + tone, -32768, 32767));
+        samp = static_cast<uint16_t>(left) |
+               (static_cast<uint32_t>(static_cast<uint16_t>(right)) << 16);
+    }
     if (wm->audioQueue) audioQueuePush(wm->audioQueue, samp);
 }
 
@@ -628,6 +685,9 @@ static bool wm9712LprvHaveModemOutSample(struct WM9712L *wm, uint32_t *sampP) {
     if ((wm->digiRegs[0] & 0x08) && (wm->digiRegs[0] & 0x07)) return false;
 
     if ((wm->digiRegs[1] & 0xc000) != 0xc000) return false;
+    // PDEN delays polling conversions until contact and stops continuous
+    // conversions on pen-up, including the remaining coordinate samples.
+    if ((wm->digiRegs[1] & 0x0800) && !wm->penDown) return false;
 
     // if we have unread data, send it and do nothing else
     if (wm->numUnreadDatas) retVal = wm->otherTwo[2 - wm->numUnreadDatas--];
@@ -637,8 +697,9 @@ static bool wm9712LprvHaveModemOutSample(struct WM9712L *wm, uint32_t *sampP) {
              ((wm->digiRegs[0] & 0x0400) && (wm->penDown || !(wm->digiRegs[1] & 0x0800)))) {
         enum WM9712LsampleIdx addrIdx = (enum WM9712LsampleIdx)((wm->digiRegs[0] >> 12) & 7);
 
-        // clear poll immediately
-        wm->digiRegs[0] &= ~0x8000;
+        // A single conversion finishes immediately. A coordinate poll stays
+        // active until its last result has been produced.
+        if (!(wm->digiRegs[0] & 0x0800)) wm->digiRegs[0] &= ~0x8000;
 
         // see if we need a set
         if (wm->digiRegs[0] & 0x0800) {
@@ -669,9 +730,12 @@ static bool wm9712LprvHaveModemOutSample(struct WM9712L *wm, uint32_t *sampP) {
     else
         return false;
 
+    if (!wm->numUnreadDatas) wm->digiRegs[0] &= ~0x8000;
+
     // The conversion result is always stored in DIGI_RES. Slot mode additionally
     // exposes the same word on the selected AC-Link slot.
     wm->digiRegs[2] = retVal;
+    wm->haveUnreadPenData = true;
 
     // provide ret val (not necessarily in the slot)
     if (wm->digiRegs[0] & 0x08) {
@@ -713,9 +777,16 @@ void wm9712LsetPen(struct WM9712L *wm, int16_t x, int16_t y,
                    int16_t press)  // raw ADC values, negative for pen up
 {
     const bool oldPenDown = wm->penDown;
-    wm->numUnreadDatas = 0;
-    wm->haveUnreadPenData = false;
-    if (x >= 0 && y >= 0 && press >= 0) {
+    const bool newPenDown = x >= 0 && y >= 0 && press >= 0;
+    // Rearm between strokes, but do not discard a coordinate pair or an
+    // unread register result just because the stylus moved during a stroke.
+    if (oldPenDown != newPenDown &&
+        ((wm->digiRegs[0] & 0x08) || !(wm->digiRegs[1] & 0x0200) ||
+         !wm->haveUnreadPenData)) {
+        wm->numUnreadDatas = 0;
+        wm->haveUnreadPenData = false;
+    }
+    if (newPenDown) {
         wm->penX = x;
         wm->penY = y;
         wm->penZ = press;
@@ -739,6 +810,60 @@ void wm9712LsetAudioQueue(struct WM9712L *wm, struct AudioQueue *audioQueue) {
     wm->audioQueue = audioQueue;
 }
 
+void wm9712LplaySystemSound(struct WM9712L *wm, uint16_t soundId, uint16_t volume) {
+    // These are the tone parameters recovered from the Palm ROM sound path.
+    const uint16_t amplitude = 6000 * std::min<uint16_t>(volume, 64) / 64;
+    if (!amplitude) return;
+    // A background click must not truncate a synchronous alarm.
+    if (wm->toneIndex < wm->toneCount && wm->toneSoundId == 5 && soundId != 5) return;
+    wm->toneAmplitude = amplitude;
+    wm->toneSoundId = soundId;
+    wm->toneCount = 1;
+    wm->toneIndex = 0;
+    wm->toneSegments[0] = {500, 70};
+    if (soundId == 4) {
+        wm->toneSegments[0] = {1000, 70};
+    } else if (soundId == 7) {
+        wm->toneSegments[0] = {200, 9};
+    } else if (soundId == 5) {
+        const WM9712L::ToneSegment alarm[] = {{2400, 100}, {2000, 400}, {0, 150},
+                                              {2400, 100}, {2000, 400}, {0, 150},
+                                              {2400, 100}, {2000, 400}};
+        memcpy(wm->toneSegments, alarm, sizeof(alarm));
+        wm->toneCount = 8;
+    }
+    wm9712LprvStartToneSegment(wm);
+}
+
+void wm9712LstopSystemSound(struct WM9712L *wm) {
+    wm->toneCount = 0;
+    wm->toneIndex = 0;
+    wm->toneSoundId = 0;
+    wm->toneSamplesRemaining = 0;
+}
+
+void wm9712LplaySimpleSound(struct WM9712L *wm, uint32_t frequency, uint16_t amplitude,
+                            int32_t durationMs) {
+    wm9712LstopSimpleSound(wm);
+    const uint16_t phaseStep = frequency % 44100;
+    const uint16_t scaledAmplitude = 6000 * std::min<uint16_t>(amplitude, 64) / 64;
+    if (!phaseStep || !scaledAmplitude || !durationMs) return;
+
+    wm->simpleFrequency = phaseStep;
+    wm->simpleAmplitude = scaledAmplitude;
+    wm->simplePhase = 0;
+    wm->simpleSamplesRemaining = durationMs < 0
+                                     ? UINT64_MAX
+                                     : static_cast<uint64_t>(durationMs) * 44100 / 1000;
+}
+
+void wm9712LstopSimpleSound(struct WM9712L *wm) {
+    wm->simpleFrequency = 0;
+    wm->simpleAmplitude = 0;
+    wm->simplePhase = 0;
+    wm->simpleSamplesRemaining = 0;
+}
+
 void wm9712LsetMicQueue(struct WM9712L *wm, struct AudioQueue *micQueue) {
     wm->micQueue = micQueue;
 }
@@ -749,17 +874,28 @@ void wm9712Lsave(struct WM9712L *wm, T &savestate) {
     if (!chunk) ERR("unable to allocate chunk");
 
     SaveChunkHelper helper(*chunk);
-    wm->DoSaveLoad(helper);
+    wm->DoSaveLoad(helper, SAVESTATE_VERSION);
 }
 
 template <typename T>
 void wm9712Load(struct WM9712L *wm, T &loader) {
-    auto chunk = loader.GetChunkOrFail(ChunkType::wm9712L, SAVESTATE_VERSION, "wm9712L");
+    uint32_t version;
+    auto chunk = loader.GetChunkOrFail(ChunkType::wm9712L, SAVESTATE_VERSION, "wm9712L", version);
     if (!chunk) return;
 
     LoadChunkHelper helper(*chunk);
-    wm->DoSaveLoad(helper);
+    wm->DoSaveLoad(helper, version);
 
+    wm->numUnreadDatas = 0;
+    wm->haveUnreadPenData = false;
+    if (version == 0 || wm->toneCount > 8 || wm->toneIndex > wm->toneCount ||
+        wm->toneAmplitude > 6000 || wm->tonePhase >= 44100 ||
+        (wm->toneIndex < wm->toneCount && !wm->toneSamplesRemaining))
+        wm9712LstopSystemSound(wm);
+    if (version < 2 || wm->simpleFrequency >= 44100 || wm->simpleAmplitude > 6000 ||
+        wm->simplePhase >= 44100 ||
+        (wm->simpleSamplesRemaining && (!wm->simpleFrequency || !wm->simpleAmplitude)))
+        wm9712LstopSimpleSound(wm);
     wm9712LsetPen(wm, 0, 0, -1);
 }
 

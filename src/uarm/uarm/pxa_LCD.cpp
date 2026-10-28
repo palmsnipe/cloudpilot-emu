@@ -734,6 +734,9 @@ void pxaLcdLoad(struct PxaLcd *lcd, T &loader) {
     lcd->DoSaveLoad(helper);
 
     pxaLcdUpdatePalette(lcd, PALETTE_SIZE);
+    // The host-side front and back buffers are not in the savestate. Redraw
+    // the restored framebuffer even if the guest has not written to it yet.
+    lcd->framebufferDirty = true;
 
     if (lcd->framebufferTrackingActive) {
         lcd->framebufferTrackingActive =

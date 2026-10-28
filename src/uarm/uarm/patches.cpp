@@ -4,6 +4,8 @@
 #include <cstdlib>
 
 #include "CPU.h"
+#include "SoC.h"
+#include "palm_pxa_touch.h"
 #include "syscall.h"
 #include "syscall_dispatch.h"
 #include "system_state.h"
@@ -15,6 +17,7 @@ struct PatchContext {
     struct SyscallDispatch* sd;
     struct SystemState* systemState;
     enum DeviceType5 deviceType;
+    SoC* soc;
 };
 
 enum {
@@ -89,6 +92,61 @@ static bool headpatch_SysSetAutoOffTime(void* ctx, uint32_t syscall, uint32_t* r
     return true;
 }
 
+// The ROM's system-sound path can stall control tracking after a pen release.
+// Play through the codec and delay only the calling task for alarms.
+static bool headpatch_SndPlaySystemSound(void* ctx, uint32_t syscall, uint32_t* registers) {
+    const auto* patchContext = reinterpret_cast<PatchContext*>(ctx);
+    if (patchContext->deviceType != deviceTypeZire72 && patchContext->deviceType != deviceTypeTX)
+        return true;
+
+    const uint32_t delayTicks = patchContext->soc->PlaySystemSound(registers[0]);
+    if (delayTicks) {
+        // Run the guest's task delay with the original return address. This
+        // suspends only the calling Palm OS task while the emulator and other
+        // tasks continue to service audio and touch.
+        uint32_t table = 0, entry = 0;
+        if (cpuMemOpExternal(patchContext->cpu, &table,
+                             registers[9] - (SYSCALL_SYS_TASK_DELAY >> 12), 4, false) &&
+            cpuMemOpExternal(patchContext->cpu, &entry,
+                             table + (SYSCALL_SYS_TASK_DELAY & 0xfff), 4, false) && entry) {
+            registers[0] = delayTicks;
+            cpuSetReg(patchContext->cpu, 15, entry);
+            return true;
+        }
+        fprintf(stderr, "unable to find Palm OS task delay for system alarm\n");
+    }
+    registers[0] = 0;
+    return false;
+}
+
+// Palm's MIDI fallback and simple sound commands drive these HAL calls with a
+// frequency, 0..64 amplitude and duration in milliseconds. A negative duration
+// plays until HALSoundOff; the guest remains responsible for MIDI sequencing.
+static bool headpatch_HALSoundPlay(void* ctx, uint32_t syscall, uint32_t* registers) {
+    const auto* patchContext = reinterpret_cast<PatchContext*>(ctx);
+    if (patchContext->deviceType != deviceTypeZire72 && patchContext->deviceType != deviceTypeTX)
+        return true;
+
+    const int32_t durationMs = static_cast<int32_t>(registers[2]);
+    if (!durationMs) {
+        registers[0] = 0x0801;  // sndErrBadParam
+    } else {
+        patchContext->soc->PlaySimpleSound(registers[0], registers[1], durationMs);
+        registers[0] = 0;
+    }
+    return false;
+}
+
+static bool headpatch_HALSoundOff(void* ctx, uint32_t syscall, uint32_t* registers) {
+    const auto* patchContext = reinterpret_cast<PatchContext*>(ctx);
+    if (patchContext->deviceType != deviceTypeZire72 && patchContext->deviceType != deviceTypeTX)
+        return true;
+
+    patchContext->soc->StopSimpleSound();
+    registers[0] = 0;
+    return false;
+}
+
 static bool headpatch_PenRawToScreen(void* ctx, uint32_t syscall, uint32_t* registers) {
     struct PatchContext* patchContext = reinterpret_cast<PatchContext*>(ctx);
     const uint32_t pointP = registers[0];
@@ -99,7 +157,7 @@ static bool headpatch_PenRawToScreen(void* ctx, uint32_t syscall, uint32_t* regi
     if (patchContext->deviceType == deviceTypeZire72 ||
         patchContext->deviceType == deviceTypeTX) {
         if (x != -1 && x != 0x3fff) x = (3775 - x) / 9;
-        if (y != -1 && y != 0x3fff) y = (y - 295) / 8;
+        if (y != -1 && y != 0x3fff) y = palmPxaTouchRawToScreenY(patchContext->deviceType, y);
     } else {
         if (x != -1 && x != 0x3fff) x = (x - 280) / 10;
         if (y != -1 && y != 0x3fff) y = (y - 210) / 7;
@@ -127,7 +185,7 @@ static bool headpatch_PenScreenToRaw(void* ctx, uint32_t syscall, uint32_t* regi
     if (patchContext->deviceType == deviceTypeZire72 ||
         patchContext->deviceType == deviceTypeTX) {
         if (x != -1 && x != 0x3fff) x = 3775 - x * 9;
-        if (y != -1 && y != 0x3fff) y = 295 + y * 8;
+        if (y != -1 && y != 0x3fff) y = palmPxaTouchScreenToRawY(patchContext->deviceType, y);
     } else {
         if (x != -1 && x != 0x3fff) x = 280 + x * 10;
         if (y != -1 && y != 0x3fff) y = 210 + y * 7;
@@ -232,12 +290,13 @@ static void tailpatch_uiInitialize(void* ctx, uint32_t syscall,
 struct PatchContext* registerPatches(struct PatchDispatch* patchDispatch,
                                      struct SyscallDispatch* syscallDispatch, struct ArmCpu* cpu,
                                      struct SystemState* systemState,
-                                     enum DeviceType5 deviceType, uint32_t features) {
+                                     enum DeviceType5 deviceType, SoC* soc, uint32_t features) {
     struct PatchContext* ctx = (struct PatchContext*)malloc(sizeof(struct PatchContext));
     ctx->cpu = cpu;
     ctx->sd = syscallDispatch;
     ctx->systemState = systemState;
     ctx->deviceType = deviceType;
+    ctx->soc = soc;
 
     if (features & PATCH_FEATURE_NO_SLEEP) {
         patchDispatchAddPatch(patchDispatch, SYSCALL_SYS_SET_AUTO_OFF_TIME,
@@ -253,6 +312,11 @@ struct PatchContext* registerPatches(struct PatchDispatch* patchDispatch,
         patchDispatchAddPatch(patchDispatch, SYSCALL_HAL_PEN_SCREEN_TO_RAW,
                               headpatch_PenScreenToRaw, NULL, ctx);
     }
+
+    patchDispatchAddPatch(patchDispatch, SYSCALL_SND_PLAY_SYSTEM_SOUND,
+                          headpatch_SndPlaySystemSound, NULL, ctx);
+    patchDispatchAddPatch(patchDispatch, SYSCALL_HAL_SOUND_PLAY, headpatch_HALSoundPlay, NULL, ctx);
+    patchDispatchAddPatch(patchDispatch, SYSCALL_HAL_SOUND_OFF, headpatch_HALSoundOff, NULL, ctx);
 
     patchDispatchAddPatch(patchDispatch, SYSCALL_SYS_GET_ORIENTATION, NULL,
                           tailpatch_SysGetOrientation, ctx);

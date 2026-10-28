@@ -7,6 +7,7 @@
 #include "cputil.h"
 #include "device.h"
 #include "device_type5.h"
+#include "palm_pxa_touch.h"
 #include "memory_buffer.h"
 #include "mmiodev_DirectNAND.h"
 #include "pxa270_KPC.h"
@@ -327,10 +328,23 @@ void devicePeriodic(struct Device *dev, uint32_t tier) {
 
 void devicePcmPeriodic(struct Device *dev) { wm9712Lperiodic(dev->wm9712L); }
 
+void devicePlaySystemSound(struct Device *dev, uint16_t soundId, uint16_t volume) {
+    wm9712LplaySystemSound(dev->wm9712L, soundId, volume);
+}
+
+void deviceStopSystemSound(struct Device *dev) { wm9712LstopSystemSound(dev->wm9712L); }
+
+void devicePlaySimpleSound(struct Device *dev, uint32_t frequency, uint16_t amplitude,
+                           int32_t durationMs) {
+    wm9712LplaySimpleSound(dev->wm9712L, frequency, amplitude, durationMs);
+}
+
+void deviceStopSimpleSound(struct Device *dev) { wm9712LstopSimpleSound(dev->wm9712L); }
+
 void deviceTouch(struct Device *dev, int x, int y) {
     if (dev->type == deviceTypeZire72 || dev->type == deviceTypeTX) {
-        wm9712LsetPen(dev->wm9712L, x >= 0 ? 320 + 9 * x : -1,
-                      y >= 0 ? 3800 - 8 * y : -1, 100);
+        wm9712LsetPen(dev->wm9712L, x >= 0 ? palmPxaTouchAdcX(x) : -1,
+                      y >= 0 ? palmPxaTouchAdcY(dev->type, y) : -1, 100);
     } else {
         wm9712LsetPen(dev->wm9712L, (x >= 0 && y >= 0) ? 280 + 10 * x : -1,
                       (x >= 0 && y >= 0) ? 210 + 7 * y : -1, 1000);

@@ -79,7 +79,7 @@ SocPV::SocPV(uint32_t ramSize, void *romData, const uint32_t romSize, DisplayMod
 
     syscallDispatch = initSyscallDispatch(this);
     patchContext = registerPatches(patchDispatch, syscallDispatch, cpu, systemState,
-                                   DeviceType5::deviceTypePV,
+                                   DeviceType5::deviceTypePV, this,
                                    PATCH_FEATURE_ALL & ~PATCH_FEATURE_TOUCH_TRANSLATION);
 
     ram = ramInit(mem, this, RAM_BASE, ramSize, &bufferMemory, true);

@@ -10,6 +10,44 @@ Sessions saved before working codec completion may contain a stopped audio drive
 once after loading such a session so Palm OS initializes the codec and DMA with the corrected
 hardware state.
 
+## System sounds
+
+Zire 72 and TX `SndPlaySystemSound` calls are handled without entering the ROM sound routine that
+can block pen tracking. Both native ARM calls and 68K calls routed through Palm OS use the same
+WM9712 sequencer. It mixes the recovered click, startup, beep and alarm tones with application PCM,
+and scales them using Palm OS's separate system and alarm volume preferences. A zero preference
+mutes the corresponding sound. Ordinary sounds return immediately; `sndAlarm` delays the calling
+Palm OS task for the alarm's duration while the emulator continues to run. Turning host audio off
+stops a pending tone without changing the guest's alarm timing. An in-progress tone is included in
+new savestates; older WM9712 savestates remain loadable.
+
+The sequencer is an approximation of system beeps, not a complete emulation of the ROM sound
+driver. Palm's low-level `HALSoundPlay` and `HALSoundOff` calls are also mixed into the codec
+output. This restores simple tone commands and the monophonic MIDI fallback used by Palm OS for
+alarm melodies; Palm OS continues to sequence the notes and select their amplitude. The low-level
+path is independent of the system-alarm sequencer and of streamed PCM. The
+[rePalm audio notes](https://dmitry.gr/?proj=27.+rePalm&r=05.Projects) describe the low-level tone
+interface and Palm OS's MIDI fallback.
+
+## Repeatable device regression
+
+`scripts/uarm-device-regression.py` builds a small 68K probe with Palm Toolchain and runs it against
+an initialized, user-supplied Zire 72 or TX session. It checks the two Palm volume preferences,
+mute, synchronous and muted alarm timing, delivery and playback of a scheduled Palm OS alarm,
+both pitches of a MIDI melody, tap and drag coordinates (including live movement and a tap during
+the alarm), TX landscape input, an alarm saved and restored mid-playback, and execution with host
+audio disabled. For example:
+
+```sh
+python3 scripts/uarm-device-regression.py --device tx --session /path/to/initialized.session \
+  --toolchain-root /path/to/palm-toolchain
+```
+
+Use `--initial-tap X Y` if the supplied session starts in a dialog that must be dismissed before
+installing the probe. The session is not overwritten. The private output directory printed by the
+script contains a snapshot with the supplied ROM and RAM, plus exported guest databases; it must
+not be committed or shared.
+
 ## Verified stream path
 
 Tracing the Palm OS sound calls and the 68K callback bridge established the following:

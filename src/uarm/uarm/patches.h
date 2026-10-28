@@ -8,6 +8,7 @@
 struct ArmCpu;
 struct PatchContext;
 struct SystemState;
+class SoC;
 
 #define PATCH_FEATURE_TOUCH_TRANSLATION 0x01
 #define PATCH_FEATURE_NO_SLEEP 0x02
@@ -16,7 +17,7 @@ struct SystemState;
 struct PatchContext* registerPatches(struct PatchDispatch* patchDispatch,
                                      struct SyscallDispatch* syscallDispatch, struct ArmCpu* cpu,
                                      struct SystemState* systemState,
-                                     enum DeviceType5 deviceType,
+                                     enum DeviceType5 deviceType, SoC* soc,
                                      uint32_t features = PATCH_FEATURE_ALL);
 
 #endif  // _PATCHES_H_

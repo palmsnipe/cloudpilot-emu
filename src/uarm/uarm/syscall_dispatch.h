@@ -28,6 +28,8 @@ bool syscallDispatch_memcpy_toHost(struct SyscallDispatch* sd, void* dest, uint3
                                    size_t size);
 
 uint16_t syscall_SysSetAutoOffTime(struct SyscallDispatch* sd, uint32_t flags, uint32_t timeout);
+uint32_t syscall_PrefGetPreference(struct SyscallDispatch* sd, uint32_t choice);
+uint32_t syscall_SysTicksPerSecond(struct SyscallDispatch* sd);
 
 uint16_t syscall_MemPtrNew(struct SyscallDispatch* sd, uint32_t flags, uint32_t size);
 
