@@ -1,7 +1,9 @@
 # PXA270 C0 emulation accuracy audit
 
-Audit date: 2026-10-28  
-Code examined: `f51dd9a70abe21bf26132ad46ea082a393d044f0`  
+Audit date: 2026-10-28
+
+Code examined: `f51dd9a70abe21bf26132ad46ea082a393d044f0`
+
 Status: **repairs in progress; the implementation is not yet processor-conformant.**
 
 This is a repair and verification inventory, not a claim that every instruction and
@@ -168,6 +170,26 @@ so the touch issue remains open. Passing runs do not supersede that failure.
 The Zire SD UI symptom was also repeated after the cache repair from the saved
 launcher session: tapping Card Info after insertion left the launcher visible.
 PXA-037 therefore remains open.
+
+### Continuation after verification (2026-10-28)
+
+The verified repair batch was committed as `a2d58aa0`. A full pre-audit build
+then confirmed that the Zire SD UI failure predates that batch (PXA-037).
+Further DMA review against the PXA27x AC97 chapter reproduced ignored DMA
+disable and missing EOC behavior, plus a host-buffer overwrite on accepted
+halfword FIFO reads (PXA-041/042). Three new regressions failed before their
+repairs; all **139 tests in 14 suites** pass afterward under AddressSanitizer
+and UndefinedBehaviorSanitizer, including additional descriptor and snapshot
+boundary tests. The optimized native and WebAssembly builds also pass, and
+all five original hazard probes exit successfully.
+Both supplied ROM sessions passed a fresh full native regression after a power
+cycle: audio, preferences, scheduled alarm, MIDI, touch, snapshot restore and
+host mute. Both also passed fresh optimized WebAssembly power-cycle, audio,
+preferences, alarm, MIDI and touch checks in the browser-like Node environment.
+These ROM runs were sequential and had no concurrent builds. PXA-039 remains
+open despite these passing touch runs. A fresh Zire SD insertion check after
+the AC97 repairs still left the launcher visible after tapping Card Info, so
+PXA-037 also remains open.
 
 ## Prioritized repair inventory
 
@@ -993,8 +1015,15 @@ Both failures also occur in an isolated comparison build using the preceding MMC
 implementation, so they were not introduced by PXA-035 alone.
 Using the same newly saved Zire launcher session, the manual card screen also
 failed to open in a comparison build with the repository's original DMA and
-MMC implementations. That comparison used the rest of the repaired core, so
-it does not identify whether another change or an older defect is responsible.
+MMC implementations. Because it used the rest of the repaired core, that
+comparison alone did not distinguish a repair regression from an older problem. A subsequent **full build of the pre-audit revision**
+`f51dd9a70abe21bf26132ad46ea082a393d044f0`, using the original initialized
+Zire session and the same copied SD image, reproduced the UI failure. Card Info
+opened before insertion; after insertion, both short taps and longer stationary
+strokes left the launcher visible. Ejecting the card did not restore application
+launch in that run. The repaired build repeated the same sequence. This
+establishes that this Zire UI symptom predates the audit repairs; it does not
+establish the cause or baseline behavior of the separate TX injection failure.
 With the cards supplied at startup, the Zire again could not prepare the Card
 Info launch, while the TX did not become automation-ready before the timeout.
 An instrumented Zire run proceeded past SDIO detection and issued repeated
@@ -1060,6 +1089,53 @@ cacheable virtual sections 1 GiB apart with distinct instruction words; it
 failed before the repair and passes afterward. This defect predates the repair
 pass and was exposed while reviewing the modified instruction-cache path.
 
+### PXA-041 — AC97 ignores DMA disable, end-of-chain and restored request levels
+
+**Priority: high. Evidence: reproduced.** The PXA27x manual §13.6 and
+Tables 13-8/9/13/17/21 specify GCR.nDMAEN, FIFO service requests, receive
+end-of-chain interrupts and their status clearing. The model masked nDMAEN
+out of GCR writes and always issued DMA requests at the FIFO threshold. It
+never received DMA end-of-chain callbacks, did not set receive EOC, and
+omitted the raw FIFO summaries in GSR. Loading an AC97 snapshot did not
+recompute request lines or its interrupt. These are additional handshake and
+persistence gaps beyond the UART/SSP/MMC cases already repaired.
+
+**Repair status (2026-10-28):** All five FIFO request lines respect nDMAEN and
+are recomputed on GCR writes and snapshot load, while FIFO service status
+remains independent of DMA enable. The three receive FIFOs register word-wide
+DMA endpoints. A final descriptor or no-descriptor completion with unread
+FIFO data sets EOC and raises its interrupt independently of the AC97 FIFO
+interrupt-enable bits; an empty FIFO suppresses EOC.
+The interrupt remains latched until the dedicated status clear described in
+the register tables. A combined FIFOE/EOC clear preserves EOC. GSR now reports
+the five raw FIFO summaries. No snapshot format change is required because
+these are derived lines and the existing snapshot already stores GCR, status
+and FIFO contents.
+
+Five focused tests cover all request lines, enable/disable and stale snapshot
+repair, actual transmit and receive bursts, all three receive EOC sources,
+empty-tail suppression, dedicated clearing, a two-descriptor chain and
+restoration before and after its final completion. The original enable/disable
+and EOC regressions failed before the repair and pass afterward. Complete
+AC-link reset, cold/warm reset, shutdown, frame timing, invalid DMA configurations
+and physical-hardware comparison remain open; this does not certify the whole
+AC97 model.
+
+### PXA-042 — AC97 halfword FIFO reads overwrite the host buffer
+
+**Priority: high. Evidence: reproduced.** The AC97 MMIO callback accepts a
+two-byte read but passed the caller's buffer to a FIFO routine that writes a
+four-byte word. PCM, microphone and modem reads could overwrite two bytes
+beyond the requested buffer. The PXA27x reference specifies word-oriented FIFO
+transactions; handling an unsupported access must still remain safe for the host.
+
+**Repair status (2026-10-28):** FIFO reads now use a local word and copy only
+the requested width into the caller's buffer. The regression checks the
+returned low halfword and an adjacent sentinel for all three FIFOs; the sentinel
+was overwritten before the repair and remains intact afterward. This retains
+the existing halfword-access compatibility behavior; deciding the guest-visible
+response to every unsupported bus access remains a separate conformance task.
+
 ## Coverage ledger and remaining work
 
 This ledger is the boundary of the present check, not a list of areas certified as
@@ -1070,7 +1146,7 @@ open for a complete processor verification.
 The highest-priority remaining implementation work is:
 
 1. Extend DMA handshake and end-of-receive validation to the remaining peripherals,
-   descriptor modes and hardware timing (PXA-003, PXA-011–013 and PXA-035).
+   descriptor modes and hardware timing (PXA-003, PXA-011–013, PXA-035 and PXA-041).
 2. Finish standby/sleep/reset power domains, GPIO holds, all wake sources and
    clock/voltage transitions (PXA-016–018, PXA-022 and PXA-030).
 3. Investigate the SD-insertion failure, then implement USB client endpoint
@@ -1086,14 +1162,14 @@ The highest-priority remaining implementation work is:
 | XScale CP14/CP15, caches and TLB | ID, cache-type fields, A, PID, PMU and fetched instructions during MMU transitions; PXA-005–009/025/034 | All register encodings and privilege/CPAR, CPWAIT, TLB maintenance/lockdown, cache operations and self-modifying code, debugger/PMU, actual C0 identity and cache word |
 | MMU and memory aborts | Permission modes, warm-cache fetches, domain and coprocessor aborts; PXA-001/002 | Exhaust all section/large/small/tiny page formats, coarse/fine tables and AP subpages; translation/external abort timing, TLB invalidation and fault registers |
 | Wireless MMX CP0/CP1 | WOR, byte arithmetic, coprocessor aborts and snapshot/injected-call round trips; PXA-002/019 | Obtain Intel guide; validate **every** instruction form, signed/unsigned/saturating lanes, shifts, alignment, flags, control registers, CPAR, load/store aborts and context switching against hardware or a validated oracle |
-| DMA, chapter 5 | Memory copies and faults, compare/branch descriptors, UART and SSP requests and trailing-byte handling; PXA-003/010–013/031 | Exhaust all channels, descriptor combinations, widths and burst sizes, DALGN, request mapping, priority and bus errors; extend end-of-receive, save/restore and peripheral integrations and verify timing |
+| DMA, chapter 5 | Memory copies and faults, compare/branch descriptors, UART/SSP trailing transfers and AC97 requests/EOC; PXA-003/010–013/031/041 | Exhaust all channels, descriptor combinations, widths and burst sizes, DALGN, request mapping, priority and bus errors; extend end-of-receive, save/restore and peripheral integrations and verify timing |
 | Timers/watchdog, chapter 22 | Base and extended matches, clocks, GPIO synchronization/output, SSP frame events, watchdog and snapshots; PXA-016–018 | Exhaust modes and rollover; validate frame timing and sync, add USB frame source, low-power clock behavior and real hardware timing |
 | Clocks/power/reset, chapters 3–4 | Mode-specific entry and wake, selected retention and sleep-exit reset, GPIO/RTC/keypad wake, watchdog cause/RTC trim retention and snapshots; PXA-018/020/022/030 | Exhaust reset classes and power domains, other wake sources and GPIO holds, oscillator/clock gating and voltage/frequency transitions |
 | RTC, chapter 21 | Counter, trim, calendar, stopwatch and periodic alarms, wake and snapshots; PXA-023 | Hardware oscillator precision, asynchronous writes, full alarm edge cases, suspend/resume policy, clock jumps and trim-delete timing |
 | Interrupt controller, chapter 25 | Source and CP6/MMIO entry points reviewed | Priority ordering, masks, IRQ/FIQ routing, all 40 sources, CP6 access, sleep/wake and restored pending levels |
 | GPIO/keypad/PWM, chapters 18, 23 and 24 | PWM restore, GPIO/keypad wake, both Palm matrix inputs and scan control; PXA-020–022/028/029/032 | Complete GPIO masks and alternate functions, PWM waveforms, keypad debounce/rotary timing and interrupts |
 | SSP/UART/I2C, chapters 8–10 | SSP widths and trailing DMA, request routing and ROR; UART DMA and receiver timeouts; PXA-011–014 | All register bits, enable/disable, clocking, FIFO levels, error/interrupt and DMA modes; all three ports and power-I2C; attached Palm peripherals |
-| AC97/I2S, chapters 13–14 | I2S TX threshold PXA-015; source reviewed | Full FIFO/status/interrupt/DMA behavior, rates, sample ordering, AC97 codec link, audio and mic paths |
+| AC97/I2S, chapters 13–14 | I2S TX threshold PXA-015; AC97 request gating, receive EOC, status and restore PXA-041/042 | Complete reset/shutdown and FIFO/status/interrupt/DMA behavior, rates, sample ordering, AC97 codec link, audio and mic paths |
 | LCD controller, chapter 7 | Integration and state path reviewed | Pixel formats, palette, overlays, DMA descriptors/branching, interrupts, timing, frame buffer and snapshot |
 | MMC/SDIO, chapter 15 | DMA request deassertion and stale snapshot repair; integration and state path reviewed; PXA-035/037 | Investigate Card Info failure after insertion; command/response and data paths, FIFO thresholds and remaining DMA behavior, card states/errors, SDIO interrupts and hotplug, restore |
 | USB client/host and OTG, chapters 12 and 20 | UDC register snapshots and guest-safe FIFO fallback; host model absent; PXA-024/026 | Endpoint control/data, setup/packets, interrupts, DMA and transport; USB host/OTG functionality and policy |

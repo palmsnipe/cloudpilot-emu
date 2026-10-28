@@ -17,6 +17,7 @@
 #define SAVESTATE_VERSION 0
 
 struct AC97Fifo {
+    struct PxaAC97 *controller;  // wiring, not guest state
     uint8_t readPtr;
     uint8_t numItems;
     uint8_t dmaChannelNum;
@@ -82,7 +83,16 @@ struct PxaAC97 {
 };
 
 static void pxaAC97prvIrqUpdate(struct PxaAC97 *ac97) {
-    bool irq = false;
+    // GSR reports raw FIFO status independently of the local interrupt masks.
+    ac97->gsr &= ~0xe6u;
+    if (ac97->mcsr & 0x1c) ac97->gsr |= 0x80;
+    if (ac97->posr & 0x14) ac97->gsr |= 0x40;
+    if (ac97->pisr & 0x1c) ac97->gsr |= 0x20;
+    if (ac97->mosr & 0x14) ac97->gsr |= 0x04;
+    if (ac97->misr & 0x1c) ac97->gsr |= 0x02;
+
+    // Receive EOC has no separate enable bit (PXA27x table 13-9).
+    bool irq = (ac97->pisr | ac97->mcsr | ac97->misr) & 8;
 
     irq = irq || !!(ac97->posr & (ac97->pocr << 1) & 0x14);
     irq = irq || !!(ac97->pisr & (ac97->picr << 1) & 0x14);
@@ -104,12 +114,29 @@ static void pxaAC97PrvFifoDmaUpdate(struct PxaAC97 *ac97, struct AC97Fifo *fifo)
     else
         *fifo->isr &= ~4;
 
-    if (fifo->dmaChannelNum) pxaDmaExternalReq(ac97->dma, fifo->dmaChannelNum, fifoReadyForRead);
+    if (fifo->dmaChannelNum)
+        pxaDmaExternalReq(ac97->dma, fifo->dmaChannelNum,
+                          !(ac97->gcr & 0x01000000u) && fifoReadyForRead);
 
     // FIFO service/error bits contribute to the AC97 interrupt line. Recompute
     // it whenever the FIFO state changes so a cleared first touch transaction
     // cannot leave the controller IRQ latched across later pen strokes.
     pxaAC97prvIrqUpdate(ac97);
+}
+
+static void pxaAC97PrvUpdateFifos(struct PxaAC97 *ac97) {
+    pxaAC97PrvFifoDmaUpdate(ac97, &ac97->primaryAudio.txFifo);
+    pxaAC97PrvFifoDmaUpdate(ac97, &ac97->primaryAudio.rxFifo);
+    pxaAC97PrvFifoDmaUpdate(ac97, &ac97->secondaryAudio.rxFifo);
+    pxaAC97PrvFifoDmaUpdate(ac97, &ac97->primaryModem.txFifo);
+    pxaAC97PrvFifoDmaUpdate(ac97, &ac97->primaryModem.rxFifo);
+}
+
+static void pxaAC97PrvClearReceiveStatus(uint8_t &status, uint32_t value) {
+    status &= ~(value & 0x10);  // FIFO error is W1C.
+    // EOC requires a dedicated write; clearing FIFOE at the same time must
+    // leave EOC latched (tables 13-13, 13-17 and 13-21).
+    if (value == 8) status &= ~8;
 }
 
 static bool pxaAC97PrvFifoAdd(struct PxaAC97 *ac97, struct AC97Fifo *fifo, uint32_t val) {
@@ -151,6 +178,22 @@ static bool pxaAC97PrvFifoGet(struct PxaAC97 *ac97, struct AC97Fifo *fifo, uint3
     pxaAC97PrvFifoDmaUpdate(ac97, fifo);
 
     return ret;
+}
+
+static bool pxaAC97PrvDmaRead(void *context, uint32_t maxBytes, uint32_t *value,
+                               uint32_t *validBytes, bool *endOfReceive) {
+    auto *fifo = static_cast<AC97Fifo *>(context);
+    // AC97 uses word-wide FIFO bus transactions, one 32-byte service burst.
+    if (maxBytes != 4) return false;
+    *endOfReceive = false;
+    *validBytes = pxaAC97PrvFifoGet(fifo->controller, fifo, value) ? 4 : 0;
+    return true;
+}
+
+static void pxaAC97PrvDmaEndOfChain(void *context) {
+    auto *fifo = static_cast<AC97Fifo *>(context);
+    if (fifo->numItems) *fifo->isr |= 8;
+    pxaAC97prvIrqUpdate(fifo->controller);
 }
 
 static bool pxaAC97PrvFifoW(struct PxaAC97 *ac97, struct Ac97CodecStruct *codec, uint32_t val) {
@@ -240,9 +283,9 @@ static bool pxaAC97PrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
 
         case 3:
             if (write) {
-                ac97->gcr = val & 0x000c033ful;
+                ac97->gcr = val & 0x010c033ful;
                 ac97->gsr = (ac97->gsr & ~8ul) | (val & 8);  // set shut off status
-                pxaAC97prvIrqUpdate(ac97);
+                pxaAC97PrvUpdateFifos(ac97);
             } else
                 val = ac97->gcr;
             break;
@@ -257,7 +300,7 @@ static bool pxaAC97PrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
 
         case 5:
             if (write) {
-                ac97->pisr &= ~(val & 0x18);
+                pxaAC97PrvClearReceiveStatus(ac97->pisr, val);
                 pxaAC97prvIrqUpdate(ac97);
             } else
                 val = ac97->pisr;
@@ -265,7 +308,7 @@ static bool pxaAC97PrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
 
         case 6:
             if (write) {
-                ac97->mcsr &= ~(val & 0x18);
+                pxaAC97PrvClearReceiveStatus(ac97->mcsr, val);
                 pxaAC97prvIrqUpdate(ac97);
             } else
                 val = ac97->mcsr;
@@ -294,14 +337,14 @@ static bool pxaAC97PrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
             if (write)
                 return pxaAC97PrvPcmFifoW(ac97, val);
             else
-                return pxaAC97PrvPcmFifoR(ac97, (uint32_t *)buf);
+                pxaAC97PrvPcmFifoR(ac97, &val);
             break;
 
         case 24:
             if (write)
                 return false;
             else
-                return pxaAC97PrvMicFifoR(ac97, (uint32_t *)buf);
+                pxaAC97PrvMicFifoR(ac97, &val);
             break;
 
         case 64:
@@ -330,7 +373,7 @@ static bool pxaAC97PrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
 
         case 70:
             if (write) {
-                ac97->misr &= ~(val & 0x18);
+                pxaAC97PrvClearReceiveStatus(ac97->misr, val);
                 pxaAC97prvIrqUpdate(ac97);
             } else
                 val = ac97->misr;
@@ -340,7 +383,7 @@ static bool pxaAC97PrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
             if (write)
                 return pxaAC97PrvModemFifoW(ac97, val);
             else
-                return pxaAC97PrvModemFifoR(ac97, (uint32_t *)buf);
+                pxaAC97PrvModemFifoR(ac97, &val);
             break;
     }
     if (pa >= 0x080 && pa < 0x0c0)
@@ -414,6 +457,18 @@ struct PxaAC97 *pxaAC97Init(struct ArmMem *physMem, struct PxaIc *ic, struct Pxa
     ac97->primaryModem.rxFifo.isRxFifo = true;
     ac97->primaryModem.rxFifo.icr = &ac97->micr;
     ac97->primaryModem.rxFifo.isr = &ac97->misr;
+
+    const struct { AC97Fifo *fifo; uint32_t address; } receivePorts[] = {
+        {&ac97->primaryAudio.rxFifo, PXA_AC97_BASE + 0x40},
+        {&ac97->secondaryAudio.rxFifo, PXA_AC97_BASE + 0x60},
+        {&ac97->primaryModem.rxFifo, PXA_AC97_BASE + 0x140},
+    };
+    for (const auto &port : receivePorts) {
+        port.fifo->controller = ac97;
+        pxaDmaSetPeripheral(dma, port.fifo->dmaChannelNum,
+                            {port.address, port.fifo, pxaAC97PrvDmaRead, nullptr,
+                             pxaAC97PrvDmaEndOfChain, nullptr});
+    }
 
     if (!memRegionAdd(physMem, PXA_AC97_BASE, PXA_AC97_SIZE, pxaAC97PrvMemAccessF, ac97))
         ERR("cannot add AC97 to MEM\n");
@@ -494,6 +549,7 @@ void pxaAC97Load(struct PxaAC97 *ac97, T &loader) {
 
     LoadChunkHelper helper(*chunk);
     ac97->DoSaveLoad(helper);
+    pxaAC97PrvUpdateFifos(ac97);
 }
 
 template void pxaAC97Save<Savestate<ChunkType>>(PxaAC97 *ac97, Savestate<ChunkType> &savestate);

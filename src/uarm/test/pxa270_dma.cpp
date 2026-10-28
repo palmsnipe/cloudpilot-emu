@@ -7,6 +7,7 @@
 
 #include "mem.h"
 #include "pxa_DMA.h"
+#include "pxa_AC97.h"
 #include "pxa_IC.h"
 #include "pxa_UART.h"
 #include "pxa_SSP.h"
@@ -74,6 +75,18 @@ namespace {
         void Load(SavestateLoader<ChunkType>& state) {
             pxaDmaLoad(dma, state);
             pxaMmcLoad(mmc, state);
+        }
+    };
+    struct Ac97DmaState {
+        PxaAC97* ac97;
+        PxaDma* dma;
+        template <typename T> void Save(T& state) {
+            pxaAC97Save(ac97, state);
+            pxaDmaSave(dma, state);
+        }
+        void Load(SavestateLoader<ChunkType>& state) {
+            pxaDmaLoad(dma, state);
+            pxaAC97Load(ac97, state);
         }
     };
     struct UartDmaState {
@@ -325,6 +338,168 @@ namespace {
         ASSERT_TRUE(loader.Load(snapshot.GetBuffer(), snapshot.GetSize(), target));
         EXPECT_FALSE(Read(kDma + 4) & 0x100);
         std::free(mmc);
+    }
+
+    TEST_F(PxaDmaTest, Ac97DmaDisableGatesAllFiveRequestsAndSurvivesRestore) {
+        constexpr uint32_t ac = 0x40500000;
+        auto* ac97 = pxaAC97Init(mem, ic, dma);
+        const uint32_t requests[] = {DMA_CMR_AC97_AUDIO_RX, DMA_CMR_AC97_MIC,
+                                    DMA_CMR_AC97_MODEM_RX, DMA_CMR_AC97_AUDIO_TX,
+                                    DMA_CMR_AC97_MODEM_TX};
+        for (unsigned i = 0; i < 5; ++i) Write(RequestMap(requests[i]), 0x80 | i);
+        Write(ac + 0x0c, 2);  // nCRST=1, nDMAEN=0
+        for (const auto codec : {Ac97PrimaryAudio, Ac97SecondaryAudio, Ac97PrimaryModem})
+            for (unsigned i = 0; i < 8; ++i) pxaAC97clientClientHaveData(ac97, codec, i + 1);
+        for (unsigned i = 0; i < 5; ++i) EXPECT_TRUE(Read(kDma + 4 * i) & 0x100);
+        Write(ac + 0x0c, 0x01000002);  // nDMAEN disables requests, not FSR status
+        EXPECT_EQ(Read(ac + 0x0c), 0x01000002u);
+        for (unsigned i = 0; i < 5; ++i) EXPECT_FALSE(Read(kDma + 4 * i) & 0x100);
+        for (uint32_t status : {0x10u, 0x14u, 0x18u, 0x110u, 0x118u})
+            EXPECT_TRUE(Read(ac + status) & 4);
+        // A disabled controller must also repair stale request levels from an older snapshot.
+        for (auto request : requests) pxaDmaExternalReq(dma, request, true);
+        Ac97DmaState target{ac97, dma};
+        Savestate<ChunkType> snapshot;
+        ASSERT_TRUE(snapshot.Save(target));
+        SavestateLoader<ChunkType> loader;
+        ASSERT_TRUE(loader.Load(snapshot.GetBuffer(), snapshot.GetSize(), target));
+        for (unsigned i = 0; i < 5; ++i) EXPECT_FALSE(Read(kDma + 4 * i) & 0x100);
+        Write(ac + 0x0c, 2);
+        for (unsigned i = 0; i < 5; ++i) EXPECT_TRUE(Read(kDma + 4 * i) & 0x100);
+        // Conversely, repair missing levels from an enabled controller's snapshot.
+        for (auto request : requests) pxaDmaExternalReq(dma, request, false);
+        ASSERT_TRUE(snapshot.Save(target));
+        ASSERT_TRUE(loader.Load(snapshot.GetBuffer(), snapshot.GetSize(), target));
+        for (unsigned i = 0; i < 5; ++i) EXPECT_TRUE(Read(kDma + 4 * i) & 0x100);
+        std::free(ac97);
+    }
+
+    TEST_F(PxaDmaTest, Ac97ReceiveEndOfChainSignalsTailDataAndRequiresDedicatedClear) {
+        constexpr uint32_t ac = 0x40500000;
+        auto* ac97 = pxaAC97Init(mem, ic, dma);
+        Write(ac + 0x0c, 2);
+        const struct { Ac97Codec codec; uint32_t request, data, status, summary; } ports[] = {
+            {Ac97PrimaryAudio, DMA_CMR_AC97_AUDIO_RX, 0x40, 0x14, 0x20},
+            {Ac97SecondaryAudio, DMA_CMR_AC97_MIC, 0x60, 0x18, 0x80},
+            {Ac97PrimaryModem, DMA_CMR_AC97_MODEM_RX, 0x140, 0x118, 0x02},
+        };
+        for (const auto& port : ports) {
+            SCOPED_TRACE(port.request);
+            Write(RequestMap(port.request), 0x80);
+            for (unsigned i = 0; i < 10; ++i) pxaAC97clientClientHaveData(ac97, port.codec, i + 1);
+            StartNoDescriptor(ac + port.data, 0x2000, 0x6003c020); // eight words, source flow
+            pxaDmaPeriodic(dma);
+            EXPECT_EQ(Read(kDma) & 0x80000009u, 8u);
+            for (unsigned i = 0; i < 8; ++i) EXPECT_EQ(Read(0x2000 + 4 * i), i + 1);
+            EXPECT_EQ(Read(ac + port.status) & 0x1cu, 8u);  // two-word tail, below FSR
+            EXPECT_TRUE(Read(ac + 0x1c) & port.summary);
+            EXPECT_TRUE(Read(0x40d00010) & (1u << PXA_I_AC97)); // no FIFO IRQ enable needed
+            EXPECT_EQ(Read(ac + port.data), 9u);
+            EXPECT_EQ(Read(ac + port.data), 10u);
+            EXPECT_EQ(Read(ac + port.data), 0u);  // empty read latches FIFOE
+            Write(ac + port.status, 0x18);        // simultaneous clear must leave EOC set
+            EXPECT_EQ(Read(ac + port.status) & 0x18u, 8u);
+            Write(ac + port.status, 8);           // dedicated EOC clear
+            EXPECT_EQ(Read(ac + port.status) & 8u, 0u);
+            EXPECT_FALSE(Read(ac + 0x1c) & port.summary);
+            EXPECT_FALSE(Read(0x40d00010) & (1u << PXA_I_AC97));
+            Write(RequestMap(port.request), 0);
+        }
+        std::free(ac97);
+    }
+
+    TEST_F(PxaDmaTest, Ac97ReceiveEndOfChainSuppressesEmptyFifoInterrupt) {
+        constexpr uint32_t ac = 0x40500000;
+        auto* ac97 = pxaAC97Init(mem, ic, dma);
+        Write(ac + 0x0c, 2);
+        Write(RequestMap(DMA_CMR_AC97_AUDIO_RX), 0x80);
+        for (unsigned i = 0; i < 8; ++i) pxaAC97clientClientHaveData(ac97, Ac97PrimaryAudio, i);
+        StartNoDescriptor(ac + 0x40, 0x2000, 0x6003c020);
+        pxaDmaPeriodic(dma);
+        EXPECT_EQ(Read(ac + 0x14) & 8u, 0u);
+        EXPECT_FALSE(Read(0x40d00010) & (1u << PXA_I_AC97));
+        std::free(ac97);
+    }
+
+    TEST_F(PxaDmaTest, Ac97DescriptorChainRestoresAndSignalsOnlyItsFinalTail) {
+        constexpr uint32_t ac = 0x40500000;
+        auto* ac97 = pxaAC97Init(mem, ic, dma);
+        Write(ac + 0x0c, 2);
+        Write(RequestMap(DMA_CMR_AC97_AUDIO_RX), 0x80);
+        Write(0x1000, 0x1100);
+        Write(0x1004, ac + 0x40);
+        Write(0x1008, 0x2000);
+        Write(0x100c, 0x6003c020);
+        Write(0x1100, 1);  // end of chain
+        Write(0x1104, ac + 0x40);
+        Write(0x1108, 0x2020);
+        Write(0x110c, 0x6003c020);
+        for (unsigned i = 0; i < 16; ++i)
+            pxaAC97clientClientHaveData(ac97, Ac97PrimaryAudio, i + 1);
+        Write(kDma + 0x200, 0x1000);
+        Write(kDma, 0x80000000);
+        pxaDmaPeriodic(dma);
+        EXPECT_FALSE(Read(ac + 0x14) & 8); // a descriptor boundary is not EOC
+        for (unsigned i = 16; i < 18; ++i)
+            pxaAC97clientClientHaveData(ac97, Ac97PrimaryAudio, i + 1);
+        Ac97DmaState target{ac97, dma};
+        Savestate<ChunkType> snapshot;
+        SavestateLoader<ChunkType> loader;
+        ASSERT_TRUE(snapshot.Save(target));
+        pxaDmaPeriodic(dma);
+        EXPECT_TRUE(Read(ac + 0x14) & 8);
+        ASSERT_TRUE(loader.Load(snapshot.GetBuffer(), snapshot.GetSize(), target));
+        EXPECT_FALSE(Read(ac + 0x14) & 8);
+        pxaDmaPeriodic(dma);
+        for (unsigned i = 0; i < 16; ++i) EXPECT_EQ(Read(0x2000 + 4 * i), i + 1);
+        EXPECT_EQ(Read(ac + 0x14) & 0x1cu, 8u);
+        ASSERT_TRUE(snapshot.Save(target)); // EOC and interrupt survive restoration too
+        EXPECT_EQ(Read(ac + 0x40), 17u);
+        EXPECT_EQ(Read(ac + 0x40), 18u);
+        Write(ac + 0x14, 8);
+        ASSERT_TRUE(loader.Load(snapshot.GetBuffer(), snapshot.GetSize(), target));
+        EXPECT_TRUE(Read(0x40d00010) & (1u << PXA_I_AC97));
+        EXPECT_EQ(Read(ac + 0x40), 17u);
+        EXPECT_EQ(Read(ac + 0x40), 18u);
+        Write(ac + 0x14, 8);
+        EXPECT_FALSE(Read(0x40d00010) & (1u << PXA_I_AC97));
+        std::free(ac97);
+    }
+
+    TEST_F(PxaDmaTest, Ac97TransmitWaitsForEnableAndConsumesWordBursts) {
+        constexpr uint32_t ac = 0x40500000;
+        auto* ac97 = pxaAC97Init(mem, ic, dma);
+        Write(RequestMap(DMA_CMR_AC97_AUDIO_TX), 0x80);
+        for (unsigned i = 0; i < 8; ++i) Write(0x2000 + 4 * i, i + 1);
+        Write(ac + 0x0c, 0x01000002);
+        StartNoDescriptor(0x2000, ac + 0x40, 0x9003c020);
+        pxaDmaPeriodic(dma);
+        EXPECT_EQ(Read(kDma + 0x20c) & 0x1fffu, 32u);
+        Write(ac + 0x0c, 2);
+        pxaDmaPeriodic(dma);
+        EXPECT_EQ(Read(kDma) & 0x80000009u, 8u);
+        EXPECT_FALSE(Read(kDma) & 0x100);
+        for (unsigned i = 0; i < 8; ++i) {
+            uint32_t sample = 0;
+            ASSERT_TRUE(pxaAC97clientClientWantData(ac97, Ac97PrimaryAudio, &sample));
+            EXPECT_EQ(sample, i + 1);
+        }
+        EXPECT_TRUE(Read(kDma) & 0x100);
+        std::free(ac97);
+    }
+
+    TEST_F(PxaDmaTest, Ac97HalfwordReadDoesNotOverwriteTheHostBuffer) {
+        auto* ac97 = pxaAC97Init(mem, ic, dma);
+        for (const auto port : {std::pair{Ac97PrimaryAudio, 0x40u},
+                                std::pair{Ac97SecondaryAudio, 0x60u},
+                                std::pair{Ac97PrimaryModem, 0x140u}}) {
+            pxaAC97clientClientHaveData(ac97, port.first, 0xaabb1234);
+            uint16_t buffer[2] = {0, 0x5678};
+            ASSERT_TRUE(memAccess(mem, 0x40500000 + port.second, 2, false, buffer));
+            EXPECT_EQ(buffer[0], 0x1234u);
+            EXPECT_EQ(buffer[1], 0x5678u);
+        }
+        std::free(ac97);
     }
 
     TEST_F(PxaDmaTest, UartRequestsFollowFifoLevelsAndMappings) {
