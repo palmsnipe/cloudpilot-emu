@@ -10,6 +10,18 @@ Sessions saved before working codec completion may contain a stopped audio drive
 once after loading such a session so Palm OS initializes the codec and DMA with the corrected
 hardware state.
 
+The PXA270 audit reproduced this on a Zire 72 session too: the card's FAT
+reads finished, but the insertion notification's synchronous `SndPlayResource`
+call blocked in the sound HAL. A reset and completion of setup on a private
+copy recovered mounting in the production emulator. The original FAT16 card
+then passed guest VFS write/read and remount checks with nonzero PCM capture;
+a guest-formatted card also passed with host audio disabled. This is a
+recovery for the tested saved state, not a transparent migration or a complete
+explanation of how its audio driver originally became stuck. See
+[PXA-037](pxa270-accuracy-audit.md#pxa-037--sd-insertion-exposes-a-stalled-native-sound-driver-in-a-saved-zire-session)
+and `scripts/uarm-sd-regression.py`. The diagnostic silent sound bypass was
+discarded.
+
 ## System sounds
 
 Zire 72 and TX `SndPlaySystemSound` calls are handled without entering the ROM sound routine that

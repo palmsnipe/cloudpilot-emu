@@ -1,4 +1,5 @@
 #include <PalmOS.h>
+#include <VFSMgr.h>
 
 #include "resource.h"
 
@@ -28,6 +29,89 @@ static void Put32(UInt8 *p, UInt32 value) {
     p[2] = value >> 8;
     p[3] = value;
 }
+
+#ifdef PROBE_SD_ONLY
+// Run only on a mounted volume. The host supplies a disposable card copy;
+// create a unique file and retain it so the host can verify persisted bytes.
+static Err RunSdChecks(void) {
+    const Char *name = "uARM SD Probe Results";
+    LocalID id = DmFindDatabase(0, name);
+    if (id) {
+        Err err = DmDeleteDatabase(0, id);
+        if (err != errNone) return err;
+    }
+    UInt32 iterator = vfsIteratorStart;
+    UInt16 volume;
+    Err err = VFSVolumeEnumerate(&volume, &iterator);
+    if (err != errNone) return err;
+    Char path[32];
+    StrCopy(path, "/C0000000.BIN");
+    for (UInt16 i = 0; i < 7; ++i)
+        path[8 - i] = "0123456789ABCDEF"[((UInt32)PROBE_SD_NONCE >> (4 * i)) & 15];
+    FileRef file;
+    err = VFSFileCreate(volume, path);
+    const Boolean created = err == errNone;
+    if (!created && err != vfsErrFileAlreadyExists) return err;
+    const UInt32 size = 16384 + 17;
+    UInt8 buffer[513];
+    Err closeErr;
+    if (created) {
+        err = VFSFileOpen(volume, path, vfsModeWrite, &file);
+        if (err != errNone) return err;
+        for (UInt32 offset = 0; offset < size && err == errNone;) {
+            UInt32 count = size - offset, actual = 0;
+            if (count > sizeof(buffer)) count = sizeof(buffer);
+            for (UInt32 i = 0; i < count; ++i)
+                buffer[i] = (UInt8)(((offset + i) * 37) ^ ((offset + i) >> 8) ^ 0xa5);
+            err = VFSFileWrite(file, count, buffer, &actual);
+            if (err == errNone && actual != count) err = vfsErrFileGeneric;
+            offset += count;
+        }
+        closeErr = VFSFileClose(file);
+        if (err == errNone) err = closeErr;
+        if (err != errNone) return err;
+    }
+    err = VFSFileOpen(volume, path, vfsModeRead, &file);
+    if (err != errNone) return err;
+    UInt32 actualSize = 0;
+    err = VFSFileSize(file, &actualSize);
+    if (err == errNone && actualSize != size) err = vfsErrFileGeneric;
+    for (UInt32 offset = 0; offset < size && err == errNone;) {
+        UInt32 count = size - offset, actual = 0;
+        if (count > sizeof(buffer)) count = sizeof(buffer);
+        err = VFSFileRead(file, count, buffer, &actual);
+        if (err == errNone && actual != count) err = vfsErrFileGeneric;
+        for (UInt32 i = 0; i < actual && err == errNone; ++i)
+            if (buffer[i] != (UInt8)(((offset + i) * 37) ^ ((offset + i) >> 8) ^ 0xa5))
+                err = vfsErrFileGeneric;
+        offset += count;
+    }
+    closeErr = VFSFileClose(file);
+    if (err == errNone) err = closeErr;
+    if (err != errNone) return err;
+
+    // Persist an independent report, so a timeout cannot be mistaken for success.
+    err = DmCreateDatabase(0, name, REPORT_CREATOR, 'DATA', false);
+    if (err != errNone) return err;
+    DmOpenRef db = DmOpenDatabase(0, DmFindDatabase(0, name), dmModeReadWrite);
+    if (!db) return DmGetLastErr();
+    UInt16 index = dmMaxRecordIndex;
+    MemHandle record = DmNewRecord(db, &index, 48);
+    UInt8 report[48];
+    MemSet(report, sizeof(report), 0);
+    MemMove(report, "CPS1", 4);
+    Put32(report + 4, size);
+    StrCopy((Char *)report + 8, path);
+    Put32(report + 40, PROBE_SD_NONCE);
+    Put32(report + 44, created);
+    void *target = record ? MemHandleLock(record) : 0;
+    err = target ? DmWrite(target, 0, report, sizeof(report)) : memErrNotEnoughSpace;
+    if (target) MemHandleUnlock(record);
+    if (record) DmReleaseRecord(db, index, err == errNone);
+    DmCloseDatabase(db);
+    return err;
+}
+#endif
 
 static Err WriteReport(const ProbeState *state) {
     LocalID id = DmFindDatabase(0, REPORT_NAME);
@@ -63,6 +147,7 @@ static Err WriteReport(const ProbeState *state) {
     return err;
 }
 
+#ifndef PROBE_SD_ONLY
 static Err ExportWaveResources(void) {
     LocalID id = DmFindDatabase(0, WAVES_NAME);
     Err err = id ? DmDeleteDatabase(0, id) : errNone;
@@ -181,6 +266,7 @@ static void ScheduleAlarm(ProbeState *state) {
     if (err == errNone) err = AlmSetAlarm(card, app, 0x1234, TimGetSeconds() + 3, false);
     Put32(state->data + 128, err);
 }
+#endif
 
 static void RecordScheduledAlarm(ProbeState *state) {
     UInt32 elapsed, value;
@@ -299,11 +385,16 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags) {
     ProbeState state;
     MemSet(&state, sizeof(state), 0);
     MemMove(state.data, "CPR1", 4);
+#ifdef PROBE_SD_ONLY
+    Err err = RunSdChecks();
+    if (err != errNone) return err;
+#else
     Err err = ExportWaveResources();
     if (err != errNone) return err;
     RunSoundChecks(&state);
     RunMidiChecks(&state);
     ScheduleAlarm(&state);
+#endif
     err = WriteReport(&state);
     if (err != errNone) return err;
 

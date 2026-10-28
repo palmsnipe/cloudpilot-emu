@@ -42,6 +42,22 @@ file are relative to the repository root.
    [Intel Wireless MMX architecture paper](https://dihana.cps.unizar.es/proceedings/ICASSP/2003/pdfs/02-00305.pdf)
    is an overview, not a substitute for the full instruction specification.
 
+
+6. [palmOne Zire 72 User Guide, v1.1](https://cybarcode.com/sites/cy/files/manuals/palm/zire_72_user_manual.pdf),
+   chapter 6, printed pp. 102–110 (PDF pp. 124–132), for SD/SDIO/MMC support,
+   Card Info and the device's own card formatter. This guide does not specify
+   an exact maximum card capacity or every supported FAT/layout combination.
+7. [SD Association capacity overview](https://www.sdcard.org/developers/sd-standard-overview/capacity-sd-sdhc-sdxc-sduc/),
+   for the distinction between standard-capacity SD (FAT12/16, up to 2 GB),
+   SDHC (FAT32) and SDXC (exFAT). The protocol-class limit alone does not
+   establish the Zire's maximum supported card capacity.
+8. [SD Memory Card File System Specification, Part 2, v1.0](https://images-na.ssl-images-amazon.com/images/I/71W6MuO2KnL.pdf),
+   §§2.3/3.1 and Annexes B–D, for MBR, BPB, media byte and allocation geometry;
+   and [Physical Layer Simplified Specification, Part 1, v2.00](https://chlazza.nfshost.com/docs/Simplified_Physical_Layer_Spec.pdf),
+   §5.3.2 and Table 5-15, for standard-capacity CSD fields and FILE_FORMAT.
+   The latter document is used for its legacy CSD definition, not as evidence
+   that the Zire supports SDHC.
+
 Dynamic probes exercise this repository's CPU and devices directly. An independent
 QEMU 9.2.4 `pxa270-c0` CPU running on an `integratorcp` board was used as a
 supplementary CPU comparison; it is neither a PXA270 board nor physical hardware.
@@ -1004,9 +1020,12 @@ the failure to the key-reset fix, although the exact guest path into Voice Memo
 was not independently traced. The WebAssembly test uses a Node browser-like
 environment; a full browser runtime test remains open.
 
-### PXA-037 — Zire 72 stalls after SD insertion; TX automation cannot launch Card Info
+### PXA-037 — SD insertion exposes a stalled native sound driver in a saved Zire session
 
-**Priority: high. Evidence: reproduced; cause not yet established.** In native
+**Priority: high. Evidence: reproduced; Zire blocking call isolated and reset
+recovery verified; origin of the saved driver state remains open.** The original
+investigation follows; see the recovery and VFS results below for the latest
+status. In native
 tests using the supplied initialized Palm TX and Zire 72 sessions and copies of
 existing SD images, the emulator accepted insertion but could not prepare the
 injected syscall to launch Card Info, even after automation reported ready.
@@ -1048,6 +1067,182 @@ injected-call readiness check, the selected images, or another component is
 responsible. Compare with a known-good baseline, trace the Zire card command/DMA
 sequence and guest execution, and verify reads and writes from the guest before
 marking SD support as working.
+
+
+**SD image/specification check (2026-10-28):** The supplied failing image is
+33,554,432 bytes (32 MiB), containing a FAT16 boot sector directly at sector
+zero rather than an MBR. It has 512-byte sectors, four sectors per cluster,
+one reserved sector, two 64-sector FATs, 512 root entries and 65,536 total
+sectors. Its media byte is `0xf0` (floppy) rather than the SD file-system
+specification's `0xf8`; the boot-sector label `TCPMPTEST` has no corresponding
+root-directory volume label. The read-only `fstools fsck` reports that label
+inconsistency, not lost clusters or broken file chains. The original image
+was not changed. A private copy with matching label and `0xf8` in both the
+BPB and FAT headers passes fsck.
+
+The emulator's `vsdReset` treats this capacity as standard-capacity SD, not
+SDHC. Thus a 32 MiB FAT16 image does not present the FAT32/exFAT or SDHC
+compatibility problem associated with modern high-capacity cards. The Zire
+manual confirms SD/SDIO/MMC support but does not state the exact capacity
+limit. The original image's absent MBR and nonstandard media marker justify
+controlled layout comparisons; neither the `.img` filename nor a host-side
+filesystem check alone proves acceptance by the Palm driver.
+
+
+Controlled format comparisons also reproduced the failure with freshly created,
+fsck-clean MBR images: the repository formatter's 32 MB FAT12 and 128 MB FAT16
+images, a 32 MiB FAT12 volume with SD-recommended 16 KiB clusters and its
+partition starting at sector 51, and a 32 MiB FAT16 volume with 2 KiB clusters
+starting at sector 63. Both latter partitions used type `0x04`, 512-byte sectors,
+two FATs, matching root/boot labels and media byte `0xf8`. The corrected private
+copy of the original superfloppy also failed. Card Info was opened before
+insertion in these runs and retained its “No Card Inserted” display afterward.
+These tests narrow the cause; filesystem consistency is not equivalent to full
+SD-format conformance or proof of physical-Zire compatibility.
+
+An isolated comparison changed standard-capacity CSD.FILE_FORMAT from `0`
+(partitioned disk) to `1` (FAT boot sector without a partition table), matching
+the corrected superfloppy's actual layout. That comparison still failed. No
+product change was made from this experiment. The current model's fixed format
+metadata merits separate validation, but changing that flag alone does not
+repair the observed mount failure.
+
+In contrast, a completely zeroed 32 MiB card produced the expected
+“Unrecognized Format” dialog offering to format the external device. This is a
+useful distinction: the guest detects the card and reaches its unsupported-format
+UI path. It directs further investigation toward mounting a recognized FAT
+volume and the resulting notifications, rather than a universal loss of card
+insertion or pen input.
+
+Accepting the format dialog caused the actual Zire ROM to write an MBR with
+one type-`0x04` partition at sector 32 (65,504 sectors) and a FAT16 volume with
+OEM string `PALM 4.0`, media byte `0xf8`, 2 KiB clusters, two 64-sector FATs and
+512 root entries. The exported result passes fsck. Card Info still displayed
+“No Card Inserted” after formatting, and reinserting that guest-formatted image
+in a fresh emulator session reproduced the failure. This directly establishes
+that FAT16 at this capacity is chosen by the supplied Zire ROM's own formatter;
+it strongly argues against the proposed unsupported-filesystem explanation.
+The format run also logged CMD55 and CMD6 rejected while the virtual card was
+in identification state. Their causal role has not been established; trace the
+full command/state sequence rather than relaxing the state checks speculatively.
+
+| Controlled image / metadata | Filesystem check | Native Zire result |
+| --- | --- | --- |
+| Original 32 MiB FAT16 superfloppy | Volume-label mismatch; no broken chains reported | Previously reproduced UI failure |
+| Original copy with `0xf8` media headers and consistent label | Clean | Card Info stayed at “No Card Inserted” |
+| Fresh repository-formatted MBR / FAT12 (32 MB option) | Clean | Same failure |
+| Fresh repository-formatted MBR / FAT16 (128 MB option) | Clean | Same failure |
+| Fresh 32 MiB MBR / FAT12, 16 KiB clusters, partition at sector 51 | Clean | Same failure |
+| Fresh 32 MiB MBR / FAT16, 2 KiB clusters, partition at sector 63 | Clean | Same failure |
+| Corrected superfloppy with isolated CSD.FILE_FORMAT=`1` comparison | Clean | Same failure |
+| Zero-filled 32 MiB card | Intentionally unformatted | Expected format prompt appeared |
+| FAT16 written by the supplied Zire ROM, partition at sector 32 | Clean | Failure after formatting and after fresh-session reinsertion |
+
+The original ROM sessions and SD image were preserved. Logs, exported test-card
+copies and visually inspected screenshots are under the private temporary
+`/tmp/pxa270-sd-format/` directory. No emulator behavior was changed for these
+format experiments. A focused protocol regression independently decodes CSD
+capacity, checks OCR.CCS=0 without host HCS, and verifies byte-addressed reads
+for the failing 32 MiB size, a formatter-produced larger size and the SDSC
+capacity boundary. These protocol checks do not validate the Palm VFS mount
+or certify physical-Zire compatibility. With this regression, the full uARM
+suite passed **140 tests in 14 suites** under AddressSanitizer and
+UndefinedBehaviorSanitizer.
+
+**Native sound isolation and recovery (2026-10-28):** Tracing native calls on
+the failing launcher session shows card initialization and FAT/root reads
+complete. The expansion notification then calls `SndPlayResource` with the
+insertion WAV, `sndSystemVolume` (`-1`) and `sndFlagSync` (`0`). The path opens
+the sound HAL and enters `HALSoundWrite`, then waits indefinitely on an audio
+buffer semaphore. Background kernel/timer activity continues while the
+foreground application and mount notification remain blocked. This reproduces
+with host audio both enabled and disabled. It bypasses the existing
+`SndPlaySystemSound` compatibility hook.
+
+An isolated diagnostic hook that returns success from `SndPlayResource`
+immediately lets that same saved session mount the same card: Card Info
+displays 31.9 MB and responds to input. **That silent bypass was not retained.**
+Palm's [Sound Manager reference](https://palm.wiki/development/docs/601/PalmOSReference/SoundManager.html)
+specifies actual waveform playback, volume scaling (1024 is unity gain), and
+different synchronous/asynchronous return behavior. Skipping the call would
+hide the stalled driver and violate that API.
+
+The failed session begins with DMA channel 0 reporting `RUN|STOPSTATE` but
+zero descriptor/source/target/command registers. Its mount-time sound setup
+submits a final 4096-byte silence descriptor with no end interrupt enabled;
+the channel stops and the sound task never progresses to the normal
+interrupt-driven ping-pong buffers. A freshly initialized working session has
+the driver's regular interrupt-enabled buffers. Clearing the unusual initial
+RUN bit on snapshot load did not repair the failure. No speculative DMA
+normalization was retained; the PXA manual permits important differences
+between setting RUN before and after writing a descriptor.
+
+Disabling PACE and resetting initially produced a working comparison, but
+that changed guest initialization too. The decisive control uses the
+**unmodified production emulator**, a copy of the failing launcher session,
+the normal `reset` command, and completion of the ROM's setup screens.
+It mounts the guest-formatted card, opens Card Info through an injected
+application launch, and remains responsive. A saved copy of that recovered
+session also mounts the **original FAT16 superfloppy**, with host audio enabled.
+This supports recovery by reinitializing guest audio, consistent with the
+older stopped-driver warning in `doc/palm-tx-audio.md`. It does not establish
+which earlier instruction or peripheral event originally damaged the saved
+driver, nor prove that PACE has no other defects. The reset control was
+performed only on disposable copies; the original session and card remain
+unchanged. Because setup reappeared, do not describe this as a proven
+transparent migration preserving every guest setting.
+
+`scripts/uarm-sd-regression.py` now builds an opt-in SD variant of the existing
+68K device probe. It mounts a disposable copy, creates a nonce-named file,
+writes **16,401 patterned bytes in 513-byte calls**, closes and reopens it,
+checks file size and every byte through VFS, and exports the card. An
+independent host FAT12/16 reader checks the persisted file. A second emulator
+process mounts the exported card and must read that existing file without
+recreating it. A nonce and explicit create/reopen result prevent stale probe
+reports from counting as success. The ordinary audio/touch probe does not
+run the SD-writing checks.
+
+Results: the recovered Zire session passes both rounds with the
+original supplied image and host audio enabled (nonzero PCM was captured).
+It also passes both rounds with the guest-formatted FAT16 MBR image and host
+audio disabled, with no guest mute preference change. The latter exported
+images pass the read-only filesystem check. A separate 32 MiB MBR/FAT12
+control with 16 KiB clusters also passes both VFS rounds and the exported
+card's read-only filesystem check, exercising the host FAT12 reader and a
+guest write crossing a cluster boundary. Its evidence is in
+`/tmp/pxa270-sd-vfs-zire-fat12/`. The native TX run still fails
+after insertion because `launch` reports `m68k syscalls not supported`;
+this remains an automation/PACE availability failure, not evidence that its
+VFS read/write probe ran or that TX SD transport is broken.
+Separately, the TX's ordinary native ROM regression still passes audio,
+preferences, scheduled alarms, MIDI, touch, saved-state restore, host mute
+and the requested physical power cycle; evidence is in
+`/tmp/pxa270-sd-followup-tx-device/`. The same complete native regression also
+passes using the recovered Zire session, including a physical power cycle;
+evidence is in `/tmp/pxa270-sd-followup-zire-device/`.
+The unchanged failing launcher session fails at application launch after
+insertion, so the test detects the original failure rather than merely
+checking host filesystem consistency. Private evidence is in
+`/tmp/pxa270-sd-vfs-zire-original-2/`, `/tmp/pxa270-sd-vfs-zire-muted/`,
+`/tmp/pxa270-sd-vfs-legacy/` and `/tmp/pxa270-sd-vfs-tx/`.
+The recovered copy is saved outside the repository as
+`palm-dev/.local/zire-sd-test/zire72-sd-recovered-20261028.session`.
+
+Example, using private user-supplied assets:
+
+```sh
+python3 scripts/uarm-sd-regression.py --device zire72 \
+  --session /path/to/initialized.session --image /path/to/card.img \
+  --toolchain-root /path/to/palm-toolchain
+```
+
+Use `--initial-tap X Y` if a dialog or the probe must be dismissed before
+installation, and `--host-muted` for the host-audio-disabled control. This
+script does not reset Palm OS, change its sound preferences, or overwrite
+the input card. Its output contains private guest data. Native SD mount and
+file operations after recovery are established; automatic repair of the
+older stalled guest driver, all card formats/capacities, SDIO, and browser
+hotplug remain outside this verification.
 
 ### PXA-038 — A held physical key is lost on sleep-exit reset
 
@@ -1149,9 +1344,11 @@ The highest-priority remaining implementation work is:
    descriptor modes and hardware timing (PXA-003, PXA-011–013, PXA-035 and PXA-041).
 2. Finish standby/sleep/reset power domains, GPIO holds, all wake sources and
    clock/voltage transitions (PXA-016–018, PXA-022 and PXA-030).
-3. Investigate the SD-insertion failure, then implement USB client endpoint
-   transport, FIFO and DMA, and determine and model the missing peripheral
-   blocks required by the target boards (PXA-024/026/037).
+3. Trace the origin of the older saved Zire audio-driver stall and the TX
+   post-insertion PACE/automation failure; retain the demonstrated reset and
+   VFS recovery controls (PXA-037). Implement USB client endpoint transport,
+   FIFO and DMA, and model missing peripheral blocks required by the target
+   boards (PXA-024/026).
 4. Replace the approximate performance monitor and RTC oscillator behavior with
    validated models, and validate I2S shutdown and audio timing (PXA-015/023/025).
 5. Expand ROM, device, save-state, errata and real-hardware coverage in the ledger.
@@ -1171,7 +1368,7 @@ The highest-priority remaining implementation work is:
 | SSP/UART/I2C, chapters 8–10 | SSP widths and trailing DMA, request routing and ROR; UART DMA and receiver timeouts; PXA-011–014 | All register bits, enable/disable, clocking, FIFO levels, error/interrupt and DMA modes; all three ports and power-I2C; attached Palm peripherals |
 | AC97/I2S, chapters 13–14 | I2S TX threshold PXA-015; AC97 request gating, receive EOC, status and restore PXA-041/042 | Complete reset/shutdown and FIFO/status/interrupt/DMA behavior, rates, sample ordering, AC97 codec link, audio and mic paths |
 | LCD controller, chapter 7 | Integration and state path reviewed | Pixel formats, palette, overlays, DMA descriptors/branching, interrupts, timing, frame buffer and snapshot |
-| MMC/SDIO, chapter 15 | DMA request deassertion and stale snapshot repair; integration and state path reviewed; PXA-035/037 | Investigate Card Info failure after insertion; command/response and data paths, FIFO thresholds and remaining DMA behavior, card states/errors, SDIO interrupts and hotplug, restore |
+| MMC/SDIO, chapter 15 | DMA request deassertion and stale snapshot repair; SDSC CSD/OCR/addressing; recovered Zire FAT12/16 VFS writes, reads and remount, FAT16 with host audio on/off; PXA-035/037 | Origin/recovery of old saved audio stall and TX post-insertion automation; other command/response and data paths, FIFO/DMA behavior, card states/errors, SDIO, formats/capacities, browser hotplug and restore |
 | USB client/host and OTG, chapters 12 and 20 | UDC register snapshots and guest-safe FIFO fallback; host model absent; PXA-024/026 | Endpoint control/data, setup/packets, interrupts, DMA and transport; USB host/OTG functionality and policy |
 | Camera/Quick Capture, chapter 27 | Active frame and sensor snapshots, scheduled frame continuation | Formats, FIFO, frame timing, sensor control/I2C, DMA, errors/interrupts and real camera integration |
 | Memory controller/internal SRAM, chapters 4 and 6 | IMC register snapshot and memory-controller source | Reset values/masks, chip selects and remapping, SRAM retention, timing and sleep behavior |

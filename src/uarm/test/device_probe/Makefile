@@ -29,9 +29,10 @@ SDK_INCLUDES := -isystem$(SDK) -isystem$(SDK)/Core \
 	-isystem$(SDK)/Core/Hardware -isystem$(SDK)/Core/System \
 	-isystem$(SDK)/Core/UI -isystem$(SDK)/Dynamic \
 	-isystem$(SDK)/Libraries
+SDK_INCLUDES += -isystem$(SDK)/Extensions/ExpansionMgr
 ABI_FLAGS := -Wno-multichar -m68000 -mno-align-int -mpcrel -fpic \
 	-fshort-enums -mshort
-CFLAGS := $(ABI_FLAGS) -std=gnu17 -Os -Wall -Wextra -Wno-unused-parameter \
+CFLAGS := $(ABI_FLAGS) -std=gnu17 -Os -Wall -Wextra -Wno-unused-parameter $(CFLAGS_EXTRA) \
 	-Wno-old-style-declaration -MMD -MP -ffunction-sections -fdata-sections \
 	-I$(ROOT)/resources $(SDK_INCLUDES)
 LDFLAGS := $(ABI_FLAGS) -Os -nostartfiles -Wl,--gc-sections \
