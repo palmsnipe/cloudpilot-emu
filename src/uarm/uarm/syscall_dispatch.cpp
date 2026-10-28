@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <utility>
 
 #include "CPU.h"
 #include "SoC.h"
@@ -269,6 +270,38 @@ uint32_t syscall_SysTicksPerSecond(struct SyscallDispatch* sd) {
     const uint32_t result = registers[0];
     popState(sd, nestLevel);
     return result;
+}
+
+bool syscall_DmReadResource(struct SyscallDispatch* sd, uint32_t type, uint16_t id,
+                            size_t maxSize, std::vector<uint8_t>& data) {
+    const size_t nestLevel = pushState(sd, ScratchState::Type::full);
+    uint32_t* registers = cpuGetRegisters(sd->soc->GetCpu());
+    registers[0] = type;
+    registers[1] = id;
+    executeInjectedSyscall(sd, SC_EXECUTE_PURE, SYSCALL_DM_GET_RESOURCE);
+    const uint32_t handle = registers[0];
+    bool ok = false;
+    if (handle) {
+        registers[0] = handle;
+        executeInjectedSyscall(sd, SC_EXECUTE_PURE, SYSCALL_MEM_HANDLE_LOCK);
+        const uint32_t pointer = registers[0];
+        registers[0] = handle;
+        executeInjectedSyscall(sd, SC_EXECUTE_PURE, SYSCALL_MEM_HANDLE_SIZE);
+        const uint32_t size = registers[0];
+        if (pointer && size && size <= maxSize && size - 1 <= UINT32_MAX - pointer) {
+            std::vector<uint8_t> copy(size);
+            ok = syscallDispatch_memcpy_toHost(sd, copy.data(), pointer, size);
+            if (ok) data = std::move(copy);
+        }
+        if (pointer) {
+            registers[0] = handle;
+            executeInjectedSyscall(sd, SC_EXECUTE_PURE, SYSCALL_MEM_HANDLE_UNLOCK);
+        }
+        registers[0] = handle;
+        executeInjectedSyscall(sd, SC_EXECUTE_PURE, SYSCALL_DM_RELEASE_RESOURCE);
+    }
+    popState(sd, nestLevel);
+    return ok;
 }
 
 uint16_t syscall_SysSetAutoOffTime(struct SyscallDispatch* sd, uint32_t flags, uint32_t timeout) {

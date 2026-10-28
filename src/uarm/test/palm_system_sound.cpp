@@ -147,13 +147,72 @@ namespace {
         for (const auto sample : expected) EXPECT_EQ(NextSample(), sample);
     }
 
+    TEST_F(PalmSystemSoundTest, WaveUsesOriginalSamplesAndVolume) {
+        const int16_t samples[] = {1000, -2000, 3000};
+        ASSERT_TRUE(wm9712LplaySystemWave(codec, 7, 64, samples, 3, 44100, 1));
+        for (const int16_t expected : samples) {
+            const uint32_t sample = NextSample();
+            EXPECT_EQ(static_cast<int16_t>(sample), expected);
+            EXPECT_EQ(static_cast<int16_t>(sample >> 16), expected);
+        }
+        EXPECT_EQ(NextSample(), 0u);
+        ASSERT_TRUE(wm9712LplaySystemWave(codec, 7, 16, samples, 3, 44100, 1));
+        EXPECT_EQ(static_cast<int16_t>(NextSample()), 250);
+        EXPECT_EQ(static_cast<int16_t>(NextSample()), -500);
+    }
+
+    TEST_F(PalmSystemSoundTest, WaveResamplesAndPreservesStereoChannels) {
+        const int16_t samples[] = {1000, -1000, 3000, -3000};
+        ASSERT_TRUE(wm9712LplaySystemWave(codec, 1, 64, samples, 4, 22050, 2));
+        for (const int16_t expected : {1000, 2000, 3000, 3000}) {
+            const uint32_t sample = NextSample();
+            EXPECT_EQ(static_cast<int16_t>(sample), expected);
+            EXPECT_EQ(static_cast<int16_t>(sample >> 16), -expected);
+        }
+        EXPECT_EQ(NextSample(), 0u);
+    }
+
+    TEST_F(PalmSystemSoundTest, WaveMixesWithPcmAndClips) {
+        const int16_t samples[] = {10000};
+        ASSERT_TRUE(wm9712LplaySystemWave(codec, 1, 64, samples, 1, 44100, 1));
+        uint32_t pcm = 0x8ad07530;  // right -30000, left 30000
+        ASSERT_TRUE(memAccess(mem, 0x40500040, 4, true, &pcm));
+        const uint32_t result = NextSample();
+        EXPECT_EQ(static_cast<int16_t>(result), 32767);
+        EXPECT_EQ(static_cast<int16_t>(result >> 16), -20000);
+    }
+
+    TEST_F(PalmSystemSoundTest, ClickDoesNotInterruptAlarmWave) {
+        const int16_t samples[] = {1000, 2000, 3000};
+        ASSERT_TRUE(wm9712LplaySystemWave(codec, 5, 64, samples, 3, 44100, 1));
+        EXPECT_EQ(static_cast<int16_t>(NextSample()), 1000);
+        wm9712LplaySystemSound(codec, 7, 64);
+        EXPECT_EQ(static_cast<int16_t>(NextSample()), 2000);
+    }
+
+    TEST_F(PalmSystemSoundTest, SavestateContinuesWaveAtTheSameSample) {
+        const int16_t samples[] = {1000, 2000, -3000, 4000};
+        ASSERT_TRUE(wm9712LplaySystemWave(codec, 4, 32, samples, 4, 22050, 1));
+        for (int i = 0; i < 3; ++i) NextSample();
+        CodecState target{codec};
+        Savestate<ChunkType> state;
+        ASSERT_TRUE(state.Save(target));
+        std::array<uint32_t, 6> expected{};
+        for (auto& sample : expected) sample = NextSample();
+        SavestateLoader<ChunkType> loader;
+        ASSERT_TRUE(loader.Load(state.GetBuffer(), state.GetSize(), target));
+        for (const auto sample : expected) EXPECT_EQ(NextSample(), sample);
+    }
+
     TEST_F(PalmSystemSoundTest, AlarmHasThreePulsesAndFinishes) {
         wm9712LplaySystemSound(codec, 5, 64);
         constexpr int sampleRate = 44100;
-        for (int i = 0; i < sampleRate * 1800 / 1000; ++i) {
+        for (int i = 0; i < sampleRate * 1860 / 1000; ++i) {
             const int16_t sample = static_cast<int16_t>(NextSample());
-            const bool gap = (i >= sampleRate / 2 && i < sampleRate * 650 / 1000) ||
-                             (i >= sampleRate * 1150 / 1000 && i < sampleRate * 1300 / 1000);
+            const int ms = i * 1000 / sampleRate;
+            const bool gap = (ms >= 100 && ms < 110) || (ms >= 510 && ms < 670) ||
+                             (ms >= 770 && ms < 780) || (ms >= 1180 && ms < 1340) ||
+                             (ms >= 1440 && ms < 1450) || ms >= 1850;
             if (gap) EXPECT_EQ(sample, 0);
             else EXPECT_NE(sample, 0);
         }

@@ -13,19 +13,24 @@ hardware state.
 ## System sounds
 
 Zire 72 and TX `SndPlaySystemSound` calls are handled without entering the ROM sound routine that
-can block pen tracking. Both native ARM calls and 68K calls routed through Palm OS use the same
-WM9712 sequencer. It mixes the recovered click, startup, beep and alarm tones with application PCM,
-and scales them using Palm OS's separate system and alarm volume preferences. A zero preference
-mutes the corresponding sound. Ordinary sounds return immediately; `sndAlarm` delays the calling
-Palm OS task for the alarm's duration while the emulator continues to run. Turning host audio off
-stops a pending tone without changing the guest's alarm timing. An in-progress tone is included in
-new savestates; older WM9712 savestates remain loadable.
+can block pen tracking. The emulator reads the requested `wave` resource from the running Palm OS
+device, decodes its PCM, and mixes it with application audio. This uses the original sound data
+from each supplied ROM rather than shipping copies or substituting synthesized beeps. Samples are
+resampled to the host output rate and scaled using Palm OS's separate system and alarm volume
+preferences. A zero preference mutes the corresponding sound.
 
-The sequencer is an approximation of system beeps, not a complete emulation of the ROM sound
-driver. Palm's low-level `HALSoundPlay` and `HALSoundOff` calls are also mixed into the codec
-output. This restores simple tone commands and the monophonic MIDI fallback used by Palm OS for
-alarm melodies; Palm OS continues to sequence the notes and select their amplitude. The low-level
-path is independent of the system-alarm sequencer and of streamed PCM. The
+The tested Zire 72 and TX ROMs have no alarm WAV resource. They fall back to the same sequence of
+frequencies and pauses produced by their ROM sound routine. Both ROMs were measured at 186 ticks on
+their 100 Hz clocks. This tone is synthesized, so its timbre is not a recording of the physical
+speaker. Ordinary sounds return immediately; `sndAlarm`
+delays the calling Palm OS task for the sound's duration while the emulator continues to run.
+Turning host audio off stops a pending sound without changing the guest's alarm timing. An
+in-progress sound is included in new savestates; older WM9712 savestates remain loadable.
+
+Palm's low-level `HALSoundPlay` and `HALSoundOff` calls are also mixed into the codec output. This
+restores simple tone commands and the monophonic MIDI fallback used by Palm OS for alarm melodies;
+Palm OS continues to sequence the notes and select their amplitude. The low-level path is
+independent of the system-alarm sequencer and of streamed PCM. The
 [rePalm audio notes](https://dmitry.gr/?proj=27.+rePalm&r=05.Projects) describe the low-level tone
 interface and Palm OS's MIDI fallback.
 
@@ -33,10 +38,10 @@ interface and Palm OS's MIDI fallback.
 
 `scripts/uarm-device-regression.py` builds a small 68K probe with Palm Toolchain and runs it against
 an initialized, user-supplied Zire 72 or TX session. It checks the two Palm volume preferences,
-mute, synchronous and muted alarm timing, delivery and playback of a scheduled Palm OS alarm,
-both pitches of a MIDI melody, tap and drag coordinates (including live movement and a tap during
-the alarm), TX landscape input, an alarm saved and restored mid-playback, and execution with host
-audio disabled. For example:
+mute, the PCM output against each ROM sound resource, synchronous and muted alarm timing, delivery
+and playback of a scheduled Palm OS alarm, both pitches of a MIDI melody, tap and drag coordinates
+(including live movement and a tap during a ROM sound), TX landscape input, an alarm saved and
+restored mid-playback, and execution with host audio disabled. For example:
 
 ```sh
 python3 scripts/uarm-device-regression.py --device tx --session /path/to/initialized.session \

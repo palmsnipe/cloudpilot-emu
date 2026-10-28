@@ -78,6 +78,9 @@ void deviceKey(struct Device *dev, uint32_t key, bool down);
 void devicePeriodic(struct Device *dev, uint32_t tier);
 void devicePcmPeriodic(struct Device *dev);
 void devicePlaySystemSound(struct Device *dev, uint16_t soundId, uint16_t volume);
+bool devicePlaySystemWave(struct Device *dev, uint16_t soundId, uint16_t volume,
+                          const int16_t *samples, uint32_t sampleCount, uint32_t sampleRate,
+                          uint16_t channels);
 void deviceStopSystemSound(struct Device *dev);
 void devicePlaySimpleSound(struct Device *dev, uint32_t frequency, uint16_t amplitude,
                            int32_t durationMs);

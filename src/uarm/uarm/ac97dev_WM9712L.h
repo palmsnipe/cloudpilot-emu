@@ -34,6 +34,9 @@ void wm9712LsetPen(struct WM9712L *wm, int16_t x, int16_t y,
 
 void wm9712LsetAudioQueue(struct WM9712L *wm, struct AudioQueue *audioQueue);
 void wm9712LplaySystemSound(struct WM9712L *wm, uint16_t soundId, uint16_t volume);
+bool wm9712LplaySystemWave(struct WM9712L *wm, uint16_t soundId, uint16_t volume,
+                           const int16_t *samples, uint32_t sampleCount, uint32_t sampleRate,
+                           uint16_t channels);
 void wm9712LstopSystemSound(struct WM9712L *wm);
 void wm9712LplaySimpleSound(struct WM9712L *wm, uint32_t frequency, uint16_t amplitude,
                             int32_t durationMs);

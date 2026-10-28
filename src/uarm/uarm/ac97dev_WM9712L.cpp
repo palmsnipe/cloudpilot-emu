@@ -9,9 +9,10 @@
 
 #include "audio_queue.h"
 #include "cputil.h"
+#include "palm_wave.h"
 #include "savestate/savestateAll.h"
 
-#define SAVESTATE_VERSION 2
+#define SAVESTATE_VERSION 4
 #define HOST_MIC_SAMPLE_RATE 44100
 #define PCM_PERIODIC_RATE 44300
 
@@ -109,7 +110,7 @@ struct WM9712L {
     struct ToneSegment {
         uint16_t frequency;
         uint16_t durationMs;
-    } toneSegments[8];
+    } toneSegments[12];
     uint8_t toneCount, toneIndex, toneSoundId;
     uint16_t toneAmplitude;
     uint32_t tonePhase, toneSamplesRemaining;
@@ -117,6 +118,10 @@ struct WM9712L {
     uint16_t simpleFrequency, simpleAmplitude;
     uint32_t simplePhase;
     uint64_t simpleSamplesRemaining;
+
+    uint16_t *waveSamples;
+    uint32_t waveCapacity, waveSampleCount, waveSampleRate, waveFramePosition, wavePhase;
+    uint16_t waveChannels, waveVolume, waveSoundId;
 
     template <typename T>
     void DoSaveLoad(T &chunkHelper, uint32_t version) {
@@ -139,8 +144,10 @@ struct WM9712L {
             .Do(typename T::Pack8() << cooIdx << numUnreadDatas)
             .Do(typename T::Pack16() << otherTwo[0] << otherTwo[1]);
         if (version >= 1) {
-            for (auto &segment : toneSegments)
-                chunkHelper.Do(typename T::Pack16() << segment.frequency << segment.durationMs);
+            const size_t segmentCount = version >= 4 ? 12 : 8;
+            for (size_t i = 0; i < segmentCount; ++i)
+                chunkHelper.Do(typename T::Pack16() << toneSegments[i].frequency
+                                                    << toneSegments[i].durationMs);
             chunkHelper.Do(typename T::Pack8() << toneCount << toneIndex << toneSoundId)
                 .Do16(toneAmplitude)
                 .Do32(tonePhase)
@@ -150,6 +157,14 @@ struct WM9712L {
             chunkHelper.Do(typename T::Pack16() << simpleFrequency << simpleAmplitude)
                 .Do32(simplePhase)
                 .Do64(simpleSamplesRemaining);
+        }
+        if (version >= 3) {
+            chunkHelper.Do32(waveSampleCount)
+                .Do32(waveSampleRate)
+                .Do32(waveFramePosition)
+                .Do32(wavePhase)
+                .Do(typename T::Pack16() << waveChannels << waveVolume)
+                .Do16(waveSoundId);
         }
     }
 };
@@ -567,6 +582,7 @@ static void wm9712LprvStartToneSegment(struct WM9712L *wm) {
 
 static void wm9712LprvNewAudioPlaybackSample(struct WM9712L *wm, uint32_t samp) {
     int32_t tone = 0;
+    int32_t waveLeft = 0, waveRight = 0;
     if (wm->toneIndex < wm->toneCount) {
         const uint16_t frequency = wm->toneSegments[wm->toneIndex].frequency;
         if (frequency) {
@@ -583,11 +599,36 @@ static void wm9712LprvNewAudioPlaybackSample(struct WM9712L *wm, uint32_t samp) 
         tone += wm->simplePhase < 22050 ? wm->simpleAmplitude : -wm->simpleAmplitude;
         if (wm->simpleSamplesRemaining != UINT64_MAX) --wm->simpleSamplesRemaining;
     }
-    if (tone) {
+    if (wm->waveSampleCount) {
+        const uint32_t frames = wm->waveSampleCount / wm->waveChannels;
+        const uint32_t index = wm->waveFramePosition * wm->waveChannels;
+        const uint32_t next = std::min(wm->waveFramePosition + 1, frames - 1) * wm->waveChannels;
+        const auto sample = [wm, index, next](uint16_t channel) {
+            const int32_t a = static_cast<int16_t>(wm->waveSamples[index + channel]);
+            const int32_t b = static_cast<int16_t>(wm->waveSamples[next + channel]);
+            const int64_t interpolated =
+                (static_cast<int64_t>(a) * (44100 - wm->wavePhase) +
+                 static_cast<int64_t>(b) * wm->wavePhase) /
+                44100;
+            return static_cast<int32_t>(interpolated * wm->waveVolume / 64);
+        };
+        waveLeft = sample(0);
+        waveRight = sample(wm->waveChannels - 1);
+        wm->wavePhase += wm->waveSampleRate;
+        wm->waveFramePosition += wm->wavePhase / 44100;
+        wm->wavePhase %= 44100;
+        if (wm->waveFramePosition >= frames) {
+            wm->waveSampleCount = 0;
+            wm->waveSoundId = 0;
+        }
+    }
+    if (tone || waveLeft || waveRight) {
         const int16_t left = static_cast<int16_t>(
-            std::clamp(static_cast<int32_t>(static_cast<int16_t>(samp)) + tone, -32768, 32767));
+            std::clamp(static_cast<int32_t>(static_cast<int16_t>(samp)) + tone + waveLeft,
+                       -32768, 32767));
         const int16_t right = static_cast<int16_t>(std::clamp(
-            static_cast<int32_t>(static_cast<int16_t>(samp >> 16)) + tone, -32768, 32767));
+            static_cast<int32_t>(static_cast<int16_t>(samp >> 16)) + tone + waveRight, -32768,
+            32767));
         samp = static_cast<uint16_t>(left) |
                (static_cast<uint32_t>(static_cast<uint16_t>(right)) << 16);
     }
@@ -815,7 +856,11 @@ void wm9712LplaySystemSound(struct WM9712L *wm, uint16_t soundId, uint16_t volum
     const uint16_t amplitude = 6000 * std::min<uint16_t>(volume, 64) / 64;
     if (!amplitude) return;
     // A background click must not truncate a synchronous alarm.
-    if (wm->toneIndex < wm->toneCount && wm->toneSoundId == 5 && soundId != 5) return;
+    if (((wm->toneIndex < wm->toneCount && wm->toneSoundId == 5) ||
+         (wm->waveSampleCount && wm->waveSoundId == 5)) &&
+        soundId != 5)
+        return;
+    wm9712LstopSystemSound(wm);
     wm->toneAmplitude = amplitude;
     wm->toneSoundId = soundId;
     wm->toneCount = 1;
@@ -826,13 +871,46 @@ void wm9712LplaySystemSound(struct WM9712L *wm, uint16_t soundId, uint16_t volum
     } else if (soundId == 7) {
         wm->toneSegments[0] = {200, 9};
     } else if (soundId == 5) {
-        const WM9712L::ToneSegment alarm[] = {{2400, 100}, {2000, 400}, {0, 150},
-                                              {2400, 100}, {2000, 400}, {0, 150},
-                                              {2400, 100}, {2000, 400}};
+        // The ROM waits 10 ms after each note and another 150 ms between
+        // pulses. Preserve the final 10 ms of silence before returning.
+        const WM9712L::ToneSegment alarm[] = {
+            {2400, 100}, {0, 10}, {2000, 400}, {0, 160},
+            {2400, 100}, {0, 10}, {2000, 400}, {0, 160},
+            {2400, 100}, {0, 10}, {2000, 400}, {0, 10}};
         memcpy(wm->toneSegments, alarm, sizeof(alarm));
-        wm->toneCount = 8;
+        wm->toneCount = 12;
     }
     wm9712LprvStartToneSegment(wm);
+}
+
+bool wm9712LplaySystemWave(struct WM9712L *wm, uint16_t soundId, uint16_t volume,
+                           const int16_t *samples, uint32_t sampleCount, uint32_t sampleRate,
+                           uint16_t channels) {
+    if (!samples || !sampleCount || sampleCount > PALM_WAVE_MAX_BYTES ||
+        (channels != 1 && channels != 2) || sampleCount % channels || sampleRate < 1000 ||
+        sampleRate > 192000 || !volume)
+        return false;
+    if (((wm->toneIndex < wm->toneCount && wm->toneSoundId == 5) ||
+         (wm->waveSampleCount && wm->waveSoundId == 5)) &&
+        soundId != 5)
+        return true;
+    if (sampleCount > wm->waveCapacity) {
+        auto *buffer =
+            static_cast<uint16_t *>(realloc(wm->waveSamples, sampleCount * sizeof(uint16_t)));
+        if (!buffer) return false;
+        wm->waveSamples = buffer;
+        wm->waveCapacity = sampleCount;
+    }
+    wm9712LstopSystemSound(wm);
+    memcpy(wm->waveSamples, samples, sampleCount * sizeof(uint16_t));
+    wm->waveSampleCount = sampleCount;
+    wm->waveSampleRate = sampleRate;
+    wm->waveChannels = channels;
+    wm->waveVolume = std::min<uint16_t>(volume, 64);
+    wm->waveSoundId = soundId;
+    wm->waveFramePosition = 0;
+    wm->wavePhase = 0;
+    return true;
 }
 
 void wm9712LstopSystemSound(struct WM9712L *wm) {
@@ -840,6 +918,8 @@ void wm9712LstopSystemSound(struct WM9712L *wm) {
     wm->toneIndex = 0;
     wm->toneSoundId = 0;
     wm->toneSamplesRemaining = 0;
+    wm->waveSampleCount = 0;
+    wm->waveSoundId = 0;
 }
 
 void wm9712LplaySimpleSound(struct WM9712L *wm, uint32_t frequency, uint16_t amplitude,
@@ -875,6 +955,7 @@ void wm9712Lsave(struct WM9712L *wm, T &savestate) {
 
     SaveChunkHelper helper(*chunk);
     wm->DoSaveLoad(helper, SAVESTATE_VERSION);
+    if (wm->waveSampleCount) helper.DoBuffer16(wm->waveSamples, wm->waveSampleCount);
 }
 
 template <typename T>
@@ -886,9 +967,35 @@ void wm9712Load(struct WM9712L *wm, T &loader) {
     LoadChunkHelper helper(*chunk);
     wm->DoSaveLoad(helper, version);
 
+    if (version >= 3 && wm->waveSampleCount) {
+        if (wm->waveSampleCount > PALM_WAVE_MAX_BYTES ||
+            (wm->waveChannels != 1 && wm->waveChannels != 2) ||
+            wm->waveSampleCount % wm->waveChannels || wm->waveSampleRate < 1000 ||
+            wm->waveSampleRate > 192000 ||
+            wm->waveFramePosition >= wm->waveSampleCount / wm->waveChannels ||
+            wm->wavePhase >= 44100 || !wm->waveVolume || wm->waveVolume > 64) {
+            loader.NotifyError();
+            return;
+        }
+        if (wm->waveSampleCount > wm->waveCapacity) {
+            auto *buffer = static_cast<uint16_t *>(
+                realloc(wm->waveSamples, wm->waveSampleCount * sizeof(uint16_t)));
+            if (!buffer) {
+                loader.NotifyError();
+                return;
+            }
+            wm->waveSamples = buffer;
+            wm->waveCapacity = wm->waveSampleCount;
+        }
+        helper.DoBuffer16(wm->waveSamples, wm->waveSampleCount);
+    } else if (version < 3) {
+        wm->waveSampleCount = 0;
+        wm->waveSoundId = 0;
+    }
     wm->numUnreadDatas = 0;
     wm->haveUnreadPenData = false;
-    if (version == 0 || wm->toneCount > 8 || wm->toneIndex > wm->toneCount ||
+    if (version == 0 || wm->toneCount > (version >= 4 ? 12 : 8) ||
+        wm->toneIndex > wm->toneCount ||
         wm->toneAmplitude > 6000 || wm->tonePhase >= 44100 ||
         (wm->toneIndex < wm->toneCount && !wm->toneSamplesRemaining))
         wm9712LstopSystemSound(wm);

@@ -20,6 +20,7 @@
 #include "patch_dispatch.h"
 #include "patches.h"
 #include "netlib.h"
+#include "palm_wave.h"
 #include "peephole.h"
 #include "pxa255_DSP.h"
 #include "pxa255_UDC.h"
@@ -71,7 +72,9 @@
 constexpr uint16_t PALM_SOUND_ALARM = 5;
 constexpr uint32_t PALM_PREF_SYSTEM_SOUND_VOLUME = 30;
 constexpr uint32_t PALM_PREF_ALARM_SOUND_VOLUME = 32;
-constexpr uint32_t PALM_ALARM_DURATION_MS = 1800;
+constexpr uint32_t PALM_ALARM_DURATION_MS = 1860;
+constexpr uint32_t PALM_SOUND_RESOURCE_TYPE = 0x77617665;  // 'wave'
+constexpr uint16_t PALM_SOUND_RESOURCE_BASE = 9999;
 
 SocPXA::SocPXA(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const uint32_t romSize,
                uint8_t *nandContent, size_t nandSize, int gdbPort, uint_fast8_t socRev) {
@@ -463,11 +466,34 @@ uint32_t SocPXA::PlaySystemSound(uint16_t soundId) {
     const uint32_t volume = syscall_PrefGetPreference(
         syscallDispatch, soundId == PALM_SOUND_ALARM ? PALM_PREF_ALARM_SOUND_VOLUME
                                                      : PALM_PREF_SYSTEM_SOUND_VOLUME);
-    if (audioQueue && pcmEnabled) devicePlaySystemSound(dev, soundId, std::min(volume, 64u));
-    if (soundId != PALM_SOUND_ALARM || volume == 0) return 0;
+    if (!volume) return 0;
+
+    PalmWave wave;
+    std::vector<uint8_t> resource;
+    bool haveWave = soundId >= 1 && soundId <= 7 &&
+                    (soundId == PALM_SOUND_ALARM || (audioQueue && pcmEnabled)) &&
+                    syscall_DmReadResource(syscallDispatch, PALM_SOUND_RESOURCE_TYPE,
+                                           PALM_SOUND_RESOURCE_BASE + soundId,
+                                           PALM_WAVE_MAX_BYTES, resource) &&
+                    palmWaveDecode(resource.data(), resource.size(), wave);
+    if (audioQueue && pcmEnabled) {
+        if (haveWave)
+            haveWave = devicePlaySystemWave(dev, soundId, std::min(volume, 64u), wave.samples.data(),
+                                            wave.samples.size(), wave.sampleRate, wave.channels);
+        if (!haveWave) devicePlaySystemSound(dev, soundId, std::min(volume, 64u));
+    }
+    if (soundId != PALM_SOUND_ALARM) return 0;
 
     const uint32_t ticksPerSecond = syscall_SysTicksPerSecond(syscallDispatch);
-    return (ticksPerSecond * PALM_ALARM_DURATION_MS + 999) / 1000;
+    const uint64_t ticks = haveWave
+                               ? (static_cast<uint64_t>(wave.samples.size() / wave.channels) *
+                                      ticksPerSecond +
+                                  wave.sampleRate - 1) /
+                                     wave.sampleRate
+                               : (static_cast<uint64_t>(ticksPerSecond) * PALM_ALARM_DURATION_MS +
+                                  999) /
+                                     1000;
+    return std::min<uint64_t>(ticks, UINT32_MAX);
 }
 
 void SocPXA::PlaySimpleSound(uint32_t frequency, uint16_t amplitude, int32_t durationMs) {

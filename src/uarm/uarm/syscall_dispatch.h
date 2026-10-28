@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <vector>
 
 #define SC_EXECUTE_PURE 0
 #define SC_EXECUTE_FULL 1
@@ -30,6 +31,8 @@ bool syscallDispatch_memcpy_toHost(struct SyscallDispatch* sd, void* dest, uint3
 uint16_t syscall_SysSetAutoOffTime(struct SyscallDispatch* sd, uint32_t flags, uint32_t timeout);
 uint32_t syscall_PrefGetPreference(struct SyscallDispatch* sd, uint32_t choice);
 uint32_t syscall_SysTicksPerSecond(struct SyscallDispatch* sd);
+bool syscall_DmReadResource(struct SyscallDispatch* sd, uint32_t type, uint16_t id,
+                            size_t maxSize, std::vector<uint8_t>& data);
 
 uint16_t syscall_MemPtrNew(struct SyscallDispatch* sd, uint32_t flags, uint32_t size);
 

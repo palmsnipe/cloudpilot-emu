@@ -74,6 +74,7 @@ SOURCE_CXX =		 					\
 	uarm/syscall.cpp \
 	uarm/sdcard.cpp \
 	uarm/patches.cpp \
+	uarm/palm_wave.cpp \
 	uarm/netlib.cpp \
 	uarm/netlib_backend.cpp \
 	uarm/netlib_native.cpp \
@@ -149,6 +150,7 @@ SOURCE_CXX_TEST =						\
 	test/queue.cpp						\
 	test/vsd.cpp \
 	test/palm_pxa_touch.cpp \
+	test/palm_wave.cpp \
 	test/palm_system_sound.cpp \
 	test/pen_queue.cpp
 

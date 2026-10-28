@@ -4,6 +4,7 @@
 
 #define REPORT_SIZE 192
 #define REPORT_NAME "uARM Probe Results"
+#define WAVES_NAME "uARM Probe Waves"
 #define REPORT_CREATOR 'CpT1'
 #define MAX_STROKES 8
 
@@ -62,6 +63,46 @@ static Err WriteReport(const ProbeState *state) {
     return err;
 }
 
+static Err ExportWaveResources(void) {
+    LocalID id = DmFindDatabase(0, WAVES_NAME);
+    Err err = id ? DmDeleteDatabase(0, id) : errNone;
+    if (err != errNone) return err;
+    err = DmCreateDatabase(0, WAVES_NAME, REPORT_CREATOR, 'DATA', false);
+    if (err != errNone) return err;
+    DmOpenRef db = DmOpenDatabase(0, DmFindDatabase(0, WAVES_NAME), dmModeReadWrite);
+    if (!db) return DmGetLastErr();
+
+    for (UInt16 sound = 1; sound <= 7; ++sound) {
+        MemHandle resource = DmGetResource('wave', 9999 + sound);
+        UInt32 size = resource ? MemHandleSize(resource) : 0;
+        void *source = resource ? MemHandleLock(resource) : 0;
+        if ((resource && !source) || size > 60000) {
+            if (source) MemHandleUnlock(resource);
+            if (resource) DmReleaseResource(resource);
+            DmCloseDatabase(db);
+            return sndErrMemory;
+        }
+        UInt16 index = dmMaxRecordIndex;
+        MemHandle record = DmNewRecord(db, &index, size + 6);
+        void *target = record ? MemHandleLock(record) : 0;
+        UInt8 header[6];
+        Put16(header, sound);
+        Put32(header + 2, size);
+        err = target ? DmWrite(target, 0, header, sizeof(header)) : memErrNotEnoughSpace;
+        if (err == errNone && size) err = DmWrite(target, sizeof(header), source, size);
+        if (target) MemHandleUnlock(record);
+        if (record) DmReleaseRecord(db, index, err == errNone);
+        if (source) MemHandleUnlock(resource);
+        if (resource) DmReleaseResource(resource);
+        if (err != errNone) {
+            DmCloseDatabase(db);
+            return err;
+        }
+    }
+    DmCloseDatabase(db);
+    return errNone;
+}
+
 static void RunSoundChecks(ProbeState *state) {
     const UInt32 originalSystem = PrefGetPreference(prefSysSoundVolume);
     const UInt32 originalAlarm = PrefGetPreference(prefAlarmSoundVolume);
@@ -88,6 +129,14 @@ static void RunSoundChecks(ProbeState *state) {
     start = TimGetTicks();
     SndPlaySystemSound(sndAlarm);
     Put32(state->data + 12, TimGetTicks() - start);
+    // Exercise every other ROM system-sound resource at full volume.
+    const SndSysBeepType sounds[] = {sndInfo, sndWarning, sndError, sndStartUp, sndConfirmation};
+    // Host audio buffering can outlast the guest's synchronous alarm call.
+    SysTaskDelay(ticksPerSecond);
+    for (UInt16 i = 0; i < sizeof(sounds) / sizeof(sounds[0]); ++i) {
+        SndPlaySystemSound(sounds[i]);
+        SysTaskDelay(ticksPerSecond * 3 / 4);
+    }
     Put32(state->data + 4, ticksPerSecond);
     Put32(state->data + 16, PrefGetPreference(prefSysSoundVolume));
     Put32(state->data + 20, PrefGetPreference(prefAlarmSoundVolume));
@@ -210,6 +259,15 @@ static void RecordPenEvent(ProbeState *state, const EventType *event) {
         Put16(state->data + 162 + 4 * index, state->firstMoveY);
         Put16(state->data + 40, state->strokeCount);
         WriteReport(state);
+        if (index == 0 && state->downX >= 23 && state->downX <= 27 &&
+            state->downY >= 48 && state->downY <= 52) {
+            // The host sends the next tap while this asynchronous ROM sound
+            // is playing, so it can verify that input keeps working.
+            UInt32 original = PrefGetPreference(prefSysSoundVolume);
+            PrefSetPreference(prefSysSoundVolume, 64);
+            SndPlaySystemSound(sndStartUp);
+            PrefSetPreference(prefSysSoundVolume, original);
+        }
     }
 }
 
@@ -241,10 +299,12 @@ UInt32 PilotMain(UInt16 command, void *commandPBP, UInt16 launchFlags) {
     ProbeState state;
     MemSet(&state, sizeof(state), 0);
     MemMove(state.data, "CPR1", 4);
+    Err err = ExportWaveResources();
+    if (err != errNone) return err;
     RunSoundChecks(&state);
     RunMidiChecks(&state);
     ScheduleAlarm(&state);
-    Err err = WriteReport(&state);
+    err = WriteReport(&state);
     if (err != errNone) return err;
 
     FrmGotoForm(MainForm);

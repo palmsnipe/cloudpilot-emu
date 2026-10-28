@@ -332,6 +332,13 @@ void devicePlaySystemSound(struct Device *dev, uint16_t soundId, uint16_t volume
     wm9712LplaySystemSound(dev->wm9712L, soundId, volume);
 }
 
+bool devicePlaySystemWave(struct Device *dev, uint16_t soundId, uint16_t volume,
+                          const int16_t *samples, uint32_t sampleCount, uint32_t sampleRate,
+                          uint16_t channels) {
+    return wm9712LplaySystemWave(dev->wm9712L, soundId, volume, samples, sampleCount, sampleRate,
+                                 channels);
+}
+
 void deviceStopSystemSound(struct Device *dev) { wm9712LstopSystemSound(dev->wm9712L); }
 
 void devicePlaySimpleSound(struct Device *dev, uint32_t frequency, uint16_t amplitude,

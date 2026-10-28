@@ -9,12 +9,14 @@ snapshot and exported databases and must be kept private.
 import argparse
 import array
 import collections
+import io
 import os
 from pathlib import Path
 import struct
 import subprocess
 import tempfile
 import time
+import wave
 import zipfile
 
 
@@ -94,7 +96,7 @@ def read_report(archive):
     ticks, muted, alarm, system, alarm_volume, restored_system, restored_alarm, old_system, old_alarm = values
     if not ticks or muted > max(2, ticks // 20):
         raise AssertionError(f"muted alarm blocked for {muted} ticks, rate {ticks}")
-    expected = (ticks * 1800 + 999) // 1000
+    expected = (ticks * 1860 + 999) // 1000
     if alarm < expected or alarm > expected + max(5, ticks // 4):
         raise AssertionError(f"alarm took {alarm} ticks; expected about {expected}")
     if (system, alarm_volume) != (64, 32):
@@ -118,6 +120,61 @@ def read_report(archive):
                    struct.unpack_from(">hh", report, 160 + 4 * i) for i in range(strokes)]
 
 
+def read_wave_resources(archive):
+    with zipfile.ZipFile(archive) as backup:
+        names = [name for name in backup.namelist() if name.startswith("uARM Probe Waves.")]
+        if len(names) != 1:
+            raise AssertionError(f"ROM sound export missing in {archive}: {names}")
+        data = backup.read(names[0])
+    if len(data) < 78:
+        raise AssertionError("invalid ROM sound export")
+    count = struct.unpack_from(">H", data, 76)[0]
+    if count != 7 or len(data) < 78 + 8 * count:
+        raise AssertionError(f"expected seven sound resources, got {count}")
+    offsets = [struct.unpack_from(">I", data, 78 + 8 * i)[0] for i in range(count)] + [len(data)]
+    result = {}
+    for start, end in zip(offsets, offsets[1:]):
+        if start > end or end > len(data) or end - start < 6:
+            raise AssertionError("invalid ROM sound record")
+        sound, length = struct.unpack_from(">HI", data, start)
+        if sound not in range(1, 8) or sound in result or length != end - start - 6:
+            raise AssertionError("invalid ROM sound record header")
+        result[sound] = data[start + 6:end]
+    return result
+
+
+def trunc_div(value, divisor):
+    return value // divisor if value >= 0 else -((-value) // divisor)
+
+
+def render_wave(resource, volume):
+    with wave.open(io.BytesIO(resource), "rb") as source:
+        channels, width, rate, frames = (source.getnchannels(), source.getsampwidth(),
+                                         source.getframerate(), source.getnframes())
+        raw = source.readframes(frames)
+    if channels not in (1, 2) or width not in (1, 2) or not frames:
+        raise AssertionError("unsupported ROM sound format")
+    if width == 1:
+        values = [(value - 128) * 256 for value in raw]
+    else:
+        values = [item[0] for item in struct.iter_unpack("<h", raw)]
+    rendered = array.array("h")
+    index = phase = 0
+    while index < frames:
+        next_index = min(index + 1, frames - 1)
+        for channel in (0, channels - 1):
+            a = values[index * channels + channel]
+            b = values[next_index * channels + channel]
+            sample = trunc_div(a * (44100 - phase) + b * phase, 44100)
+            rendered.append(trunc_div(sample * volume, 64))
+        phase += rate
+        index += phase // 44100
+        phase %= 44100
+    if os.sys.byteorder != "little":
+        rendered.byteswap()
+    return rendered.tobytes()
+
+
 def samples(path, start=0):
     raw = path.read_bytes()[start:]
     raw = raw[:len(raw) - len(raw) % 4]
@@ -128,7 +185,7 @@ def samples(path, start=0):
     return result
 
 
-def verify_audio(path, start):
+def verify_audio(path, start, resources):
     audio = samples(path, start)
     if len(audio) < 44100 * 2 * 5:
         raise AssertionError("audio capture is too short")
@@ -137,18 +194,22 @@ def verify_audio(path, start):
     muted_window = audio[44100:44100 * 3]
     if any(muted_window):
         raise AssertionError("the system-muted interval contained audible samples")
+    captured = path.read_bytes()[start:]
+    offset = 0
+    for sound, volume in ((7, 16), (7, 64), (1, 64), (2, 64), (3, 64), (4, 64), (6, 64)):
+        if not resources.get(sound):
+            raise AssertionError(f"ROM sound {sound} is missing; cannot compare its waveform")
+        expected = render_wave(resources[sound], volume)
+        frames = len(expected) // 4
+        length = min(256, frames)
+        starts = sorted({0, frames // 3, frames * 2 // 3, frames - length})
+        for frame in starts:
+            piece = expected[frame * 4:(frame + length) * 4]
+            found = captured.find(piece, offset)
+            if found < 0:
+                raise AssertionError(f"captured sound {sound} at volume {volume} differs from the ROM")
+            offset = found + len(piece)
     counts = collections.Counter(audio)
-    for amplitude in (1500, 6000):
-        run = 0
-        found = False
-        for sample in audio:
-            if abs(sample) == amplitude:
-                run += 1
-            else:
-                found |= 700 <= run <= 2500
-                run = 0
-        if not found:
-            raise AssertionError(f"missing volume-scaled click at amplitude {amplitude}")
     if counts[3000] + counts[-3000] < 100000:
         raise AssertionError("the half-volume alarm did not play to completion")
     if counts[1500] + counts[-1500] < 60000:
@@ -170,23 +231,18 @@ def verify_audio(path, start):
 
 
 def wait_for_alarm(emulator, start, timeout=30):
-    # Wait for the full-volume click followed by the half-volume alarm. Using
-    # the captured samples avoids depending on host or emulator startup speed.
+    # The two target ROMs use the Palm tone fallback for sndAlarm. Detect its
+    # sustained half-volume samples rather than relying on host startup speed.
     offset = start
-    loud_click_samples = 0
-    alarm_samples = 0
+    run = 0
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         audio = samples(emulator.audio_path, offset)
         offset += len(audio) * audio.itemsize
         for sample in audio:
-            if loud_click_samples < 700:
-                if abs(sample) == 6000:
-                    loud_click_samples += 1
-            elif abs(sample) == 3000:
-                alarm_samples += 1
-                if alarm_samples >= 1000:
-                    return
+            run = run + 1 if abs(sample) == 3000 else 0
+            if run >= 1000:
+                return
         if emulator.process.poll() is not None:
             raise RuntimeError(f"emulator exited before the alarm; see {emulator.log_path}")
         time.sleep(0.1)
@@ -194,8 +250,7 @@ def wait_for_alarm(emulator, start, timeout=30):
 
 
 def wait_for_scheduled_alarm(emulator, start, timeout=30):
-    # The scheduled alarm follows the long half-volume MIDI melody. Wait for
-    # both so the next tap is delivered while the alarm is actually sounding.
+    # The scheduled alarm follows the long half-volume MIDI melody.
     offset = start
     midi_samples = 0
     alarm_samples = 0
@@ -215,6 +270,24 @@ def wait_for_scheduled_alarm(emulator, start, timeout=30):
             raise RuntimeError(f"emulator exited before the scheduled alarm; see {emulator.log_path}")
         time.sleep(0.1)
     raise RuntimeError(f"timed out waiting for the scheduled alarm; see {emulator.log_path}")
+
+
+def wait_for_rom_sound(emulator, start, timeout=10):
+    # The probe starts a ROM sound in response to the first tap. Wait until
+    # that PCM reaches the output before delivering the next tap.
+    offset = start
+    non_tone_samples = 0
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        audio = samples(emulator.audio_path, offset)
+        offset += len(audio) * audio.itemsize
+        non_tone_samples += sum(1 for sample in audio if sample and abs(sample) not in (1500, 3000))
+        if non_tone_samples >= 100:
+            return
+        if emulator.process.poll() is not None:
+            raise RuntimeError(f"emulator exited before the ROM sound; see {emulator.log_path}")
+        time.sleep(0.05)
+    raise RuntimeError(f"timed out waiting for the ROM sound; see {emulator.log_path}")
 
 
 def near(actual, expected, tolerance=10):
@@ -297,8 +370,10 @@ def main():
         snapshot = output / "during-alarm.session"
         emulator.send(f"save-session {quote(snapshot)}", "wrote session", timeout=90)
         wait_for_scheduled_alarm(emulator, audio_start)
-        emulator.send("tap 50 100", "tap queued")
         time.sleep(3)
+        before_rom_sound = emulator.audio_path.stat().st_size
+        emulator.send("tap 50 100", "tap queued")
+        wait_for_rom_sound(emulator, before_rom_sound)
         gestures = [("tap 20 80", "tap queued"), ("tap 300 250", "tap queued")]
         gestures += [("stroke 70 240 100 220 150 200 220 160", "stroke queued")] * 3
         for command, marker in gestures:
@@ -314,14 +389,14 @@ def main():
         emulator.send("automation-status", "automation ready")
     finally:
         emulator.close()
-    verify_audio(emulator.audio_path, audio_start)
+    verify_audio(emulator.audio_path, audio_start, read_wave_resources(archive))
     _, strokes = read_report(archive)
     verify_strokes(strokes, args.device)
 
     restored = Emulator(binary, args.device, snapshot, output, "restored")
     try:
         restored.wait_for("audio running", timeout=60)
-        time.sleep(10)
+        time.sleep(20)
         restored_archive = output / "restored-results.zip"
         restored.send(f"db-export {quote(restored_archive)}", "export written", timeout=120)
         restored.send("automation-status", "automation ready")
@@ -337,7 +412,7 @@ def main():
     silent = Emulator(binary, args.device, session, output, "host-muted", audio=False)
     try:
         prepare_probe(silent, args)
-        time.sleep(16)
+        time.sleep(25)
         silent_archive = output / "host-muted-results.zip"
         silent.send(f"db-export {quote(silent_archive)}", "export written", timeout=120)
         silent.send("automation-status", "automation ready")
@@ -346,7 +421,7 @@ def main():
     read_report(silent_archive)
     if silent.audio_path.exists() and silent.audio_path.stat().st_size:
         raise AssertionError("host-muted execution unexpectedly produced an audio capture")
-    print(f"{args.device}: sound preferences, scheduled alarm, MIDI, touch, restore and host mute passed")
+    print(f"{args.device}: ROM audio, preferences, scheduled alarm, MIDI, touch, restore and host mute passed")
 
 
 if __name__ == "__main__":
