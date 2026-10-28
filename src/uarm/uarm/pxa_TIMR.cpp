@@ -9,17 +9,21 @@
 #include "cputil.h"
 #include "mem.h"
 #include "pxa_IC.h"
+#include "pxa_GPIO.h"
 #include "savestate/savestateAll.h"
 
 #define PXA_TIMR_BASE 0x40A00000UL
 #define PXA_TIMR_SIZE 0x00010000UL
 
-#define SAVESTATE_VERSION 1
+#define SAVESTATE_VERSION 6
 
-#define PXA_TIMR_BASE_HZ 3686400ULL
+#define PXA255_TIMR_BASE_HZ 3686400ULL
+#define PXA270_TIMR_BASE_HZ 3250000ULL
 
 struct PxaTimr {
     struct PxaIc *ic;
+    struct Reschedule reschedule;
+    struct PxaGpio *gpio;
 
     uint32_t OSMR[12];  // Match Register 0-11
     uint32_t OSCR;     // Counter Register
@@ -27,7 +31,12 @@ struct PxaTimr {
     uint16_t OMCR4[8];  // Match Control Registers 4-11
     uint64_t fractionalTicks4[8];
     bool matchArmed4[8];
+    bool counterRunning4[8];
+    bool syncPending4[8];
+    bool channelOutput[2];
+    uint32_t OSNR;
     bool pxa270;
+    bool watchdogResetPending;
     uint16_t OIER;      // Interrupt Enable
     uint8_t OWER;      // Watchdog enable
     uint16_t OSSR;      // Status Register
@@ -40,20 +49,29 @@ struct PxaTimr {
 
 static const uint32_t pxaTimrClockHz[8] = {0, 32768, 1000, 1, 1000000, 0, 0, 0};
 
+static uint64_t pxaTimrBaseFrequency(const struct PxaTimr *timr) {
+    return timr->pxa270 ? PXA270_TIMR_BASE_HZ : PXA255_TIMR_BASE_HZ;
+}
+
 static uint_fast8_t pxaTimrPrvCounterForMatch(const struct PxaTimr *timr,
                                               uint_fast8_t idx) {
-    if (timr->OMCR4[idx] & 0x80) return idx;
-    if (idx < 4) return 0;
-    return idx & ~1;
+    if (idx == 0 || idx == 4 || (timr->OMCR4[idx] & 0x80)) return idx;
+    return idx < 4 ? 0 : 4;
 }
 
 static uint32_t pxaTimrPrvCounterFrequency(const struct PxaTimr *timr, uint_fast8_t idx) {
     const uint16_t control = timr->OMCR4[idx];
 
+    if (!timr->counterRunning4[idx]) return 0;
     if (idx >= 4 && (control & 0x100)) return 0;
-    if (idx != 0 && !(control & 0x80) && (idx < 4 || (idx & 1))) return 0;
+    if (idx != 0 && idx != 4 && !(control & 0x80)) return 0;
 
     return pxaTimrClockHz[control & 7];
+}
+
+static bool pxaTimrPrvCounterActive(const struct PxaTimr *timr, uint_fast8_t idx) {
+    return timr->counterRunning4[idx] &&
+           (idx == 0 || idx == 4 || (timr->OMCR4[idx] & 0x80));
 }
 
 static void pxaTimrPrvRaiseLowerInts(struct PxaTimr *timr) {
@@ -77,7 +95,10 @@ static void pxaTimrPrvCheckMatchSingleStep(struct PxaTimr *timr, uint_fast8_t id
     uint_fast8_t v = 1UL << idx;
 
     if (timr->OSCR == timr->OSMR[idx]) {
-        if (idx == 3 && timr->OWER) ERR("WDT fires\n");
+        if (idx == 3 && (timr->OWER & 1)) {
+            timr->watchdogResetPending = true;
+            return;
+        }
 
         if (timr->OIER & v) timr->OSSR |= v;
     }
@@ -87,8 +108,12 @@ static void pxaTimrPrvCheckMatchMultiStep(struct PxaTimr *timr, uint_fast8_t idx
                                           uint32_t batchedTicks) {
     uint_fast8_t v = 1UL << idx;
 
-    if (batchedTicks >= (uint32_t)(timr->OSMR[idx] - oscrOld)) {
-        if (idx == 3 && timr->OWER) ERR("WDT fires\n");
+    const uint32_t distance = timr->OSMR[idx] - oscrOld;
+    if (distance != 0 && batchedTicks >= distance) {
+        if (idx == 3 && (timr->OWER & 1)) {
+            timr->watchdogResetPending = true;
+            return;
+        }
 
         if (timr->OIER & v) timr->OSSR |= v;
     }
@@ -111,13 +136,73 @@ static void pxaTimrPrvUpdateMultiStep(struct PxaTimr *timr, uint32_t oscrOld,
     pxaTimrPrvRaiseLowerInts(timr);
 }
 
+static void pxaTimrPrvAdvanceCounter(struct PxaTimr *timr, uint_fast8_t i,
+                                     uint64_t increments) {
+    if (timr->syncPending4[i] && increments) {
+        timr->syncPending4[i] = false;
+        timr->OSCR4[i] = 0;
+        --increments;
+        for (uint_fast8_t match = 0; match < 8; ++match) {
+            const uint16_t mask = 1u << (match + 4);
+            if (pxaTimrPrvCounterForMatch(timr, match) == i &&
+                !timr->OSMR[match + 4] && (timr->OIER & mask)) timr->OSSR |= mask;
+        }
+    }
+    if (!increments) return;
+    const uint32_t start = timr->OSCR4[i];
+    const uint32_t ownMatch = timr->OSMR[i + 4];
+    const uint32_t ownDelta32 = ownMatch - start;
+    const uint64_t ownDistance = ownDelta32 ? ownDelta32 : (1ULL << 32);
+    const bool ownMatched = ownDistance <= increments;
+    const bool periodic = timr->OMCR4[i] & 0x40;
+    const bool reset = timr->OMCR4[i] & 0x08;
+    const uint64_t firstSpan = ownMatched && (!periodic || reset) ? ownDistance : increments;
+    const uint64_t afterReset = ownMatched && periodic && reset ? increments - ownDistance : 0;
+    const uint64_t period = ownMatch ? ownMatch : (1ULL << 32);
+
+    if (i >= 6 && ownMatched) {
+        const unsigned output = i - 6;
+        const bool previous = timr->channelOutput[output];
+        if (periodic) {
+            const uint64_t repetition = reset ? period : (1ULL << 32);
+            const uint64_t matches = 1 + (increments - ownDistance) / repetition;
+            if (matches & 1) timr->channelOutput[output] = !previous;
+        } else {
+            timr->channelOutput[output] = false;
+        }
+        if (timr->gpio && previous != timr->channelOutput[output])
+            pxaGpioTimerOutputsChanged(timr->gpio);
+    }
+
+    // Several match registers may observe the same counter. Their match
+    // flags are sticky, so all repeated periods can be handled at once.
+    for (uint_fast8_t match = 0; match < 8; ++match) {
+        if (pxaTimrPrvCounterForMatch(timr, match) != i) continue;
+        const uint32_t target = timr->OSMR[match + 4];
+        const uint32_t delta32 = target - start;
+        const uint64_t distance = delta32 ? delta32 : (1ULL << 32);
+        bool hit = distance <= firstSpan;
+        if (!hit && afterReset) {
+            const uint64_t fromZero = target ? target : (1ULL << 32);
+            hit = fromZero <= period && fromZero <= afterReset;
+        }
+        const uint16_t mask = 1u << (match + 4);
+        if (hit && (timr->OIER & mask)) timr->OSSR |= mask;
+    }
+
+    if (ownMatched && !periodic) {
+        timr->OSCR4[i] = reset ? 0 : ownMatch;
+        timr->counterRunning4[i] = false;
+        timr->matchArmed4[i] = false;
+    } else if (ownMatched && reset) {
+        timr->OSCR4[i] = afterReset % period;
+    } else {
+        timr->OSCR4[i] = start + increments;
+    }
+}
+
 static void pxaTimrPrvUpdateExtended(struct PxaTimr *timr, uint32_t batchedTicks) {
     if (!timr->pxa270) return;
-
-    uint32_t oldCounters[8];
-    uint32_t increments[8] = {};
-
-    memcpy(oldCounters, timr->OSCR4, sizeof(oldCounters));
 
     for (uint_fast8_t i = 0; i < 8; i++) {
         const uint32_t frequency = pxaTimrPrvCounterFrequency(timr, i);
@@ -125,32 +210,25 @@ static void pxaTimrPrvUpdateExtended(struct PxaTimr *timr, uint32_t batchedTicks
 
         const uint64_t scaledTicks =
             timr->fractionalTicks4[i] + (uint64_t)batchedTicks * frequency;
-        increments[i] = scaledTicks / PXA_TIMR_BASE_HZ;
-        timr->fractionalTicks4[i] = scaledTicks % PXA_TIMR_BASE_HZ;
-        timr->OSCR4[i] += increments[i];
+        const uint64_t increments = scaledTicks / pxaTimrBaseFrequency(timr);
+        timr->fractionalTicks4[i] = scaledTicks % pxaTimrBaseFrequency(timr);
+        if (!increments) continue;
+
+        pxaTimrPrvAdvanceCounter(timr, i, increments);
     }
 
-    for (uint_fast8_t i = 0; i < 8; i++) {
-        if (!timr->matchArmed4[i]) continue;
+    pxaTimrPrvRaiseLowerInts(timr);
+}
 
-        const uint_fast8_t counter = pxaTimrPrvCounterForMatch(timr, i);
-        const uint32_t increment = increments[counter];
-        if (increment == 0) continue;
-
-        const uint32_t delta = timr->OSMR[i + 4] - oldCounters[counter];
-        if (delta == 0 || delta > increment) continue;
-
-        const uint16_t mask = 1U << (i + 4);
-        if (timr->OIER & mask) timr->OSSR |= mask;
-
-        if (timr->OMCR4[i] & 0x08) {
-            timr->OSCR4[counter] = increment - delta;
-            oldCounters[counter] = 0;
-        }
-
-        if (!(timr->OMCR4[i] & 0x40)) timr->matchArmed4[i] = false;
+static void pxaTimrPrvCheckExtendedWrite(struct PxaTimr *timr, uint_fast8_t counter,
+                                          int matchOnly = -1) {
+    for (uint_fast8_t match = 0; match < 8; ++match) {
+        if (matchOnly >= 0 && match != matchOnly) continue;
+        if (pxaTimrPrvCounterForMatch(timr, match) != counter) continue;
+        const uint16_t mask = 1u << (match + 4);
+        if (timr->OSCR4[counter] == timr->OSMR[match + 4] && (timr->OIER & mask))
+            timr->OSSR |= mask;
     }
-
     pxaTimrPrvRaiseLowerInts(timr);
 }
 
@@ -176,25 +254,27 @@ static bool pxaTimrPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
             case 2:
             case 3:
                 timr->OSMR[pa] = val;
-                pxaTimrPrvUpdateSingleStep(timr);
+                pxaTimrPrvCheckMatchSingleStep(timr, pa);
+                pxaTimrPrvRaiseLowerInts(timr);
                 break;
 
             case 4:
                 timr->OSCR = val;
+                pxaTimrPrvUpdateSingleStep(timr);
                 break;
 
             case 5:
                 timr->OSSR = timr->OSSR & ~val;
-                pxaTimrPrvUpdateSingleStep(timr);
+                pxaTimrPrvRaiseLowerInts(timr);
                 break;
 
             case 6:
-                timr->OWER = val;
+                timr->OWER = val & 1;
                 break;
 
             case 7:
                 timr->OIER = val & (timr->pxa270 ? 0x0fff : 0x000f);
-                pxaTimrPrvUpdateSingleStep(timr);
+                pxaTimrPrvRaiseLowerInts(timr);
                 break;
 
             case 16 ... 23:
@@ -202,6 +282,12 @@ static bool pxaTimrPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
                     const uint_fast8_t index = pa - 16;
                     timr->OSCR4[index] = val;
                     timr->fractionalTicks4[index] = 0;
+                    timr->syncPending4[index] = false;
+                    if (index == 0 || index == 4 || (timr->OMCR4[index] & 0x80)) {
+                        timr->counterRunning4[index] = true;
+                        timr->matchArmed4[index] = true;
+                    }
+                    pxaTimrPrvCheckExtendedWrite(timr, index);
                 }
                 break;
 
@@ -209,7 +295,7 @@ static bool pxaTimrPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
                 if (timr->pxa270) {
                     const uint_fast8_t index = pa - 32;
                     timr->OSMR[index + 4] = val;
-                    timr->matchArmed4[index] = true;
+                    pxaTimrPrvCheckExtendedWrite(timr, pxaTimrPrvCounterForMatch(timr, index), index);
                 }
                 break;
 
@@ -218,7 +304,11 @@ static bool pxaTimrPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
                     const uint_fast8_t index = pa - 48;
                     timr->OMCR4[index] = val & (index < 4 ? 0x00ff : 0x03ff);
                     timr->fractionalTicks4[index] = 0;
-                    timr->matchArmed4[index] = true;
+                    timr->syncPending4[index] = false;
+                    if (index >= 6 && !(val & 0x40) && timr->channelOutput[index - 6]) {
+                        timr->channelOutput[index - 6] = false;
+                        if (timr->gpio) pxaGpioTimerOutputsChanged(timr->gpio);
+                    }
                 }
                 break;
         }
@@ -247,8 +337,17 @@ static bool pxaTimrPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
                 val = timr->OIER;
                 break;
 
+            case 8:
+                if (timr->pxa270) val = timr->OSNR;
+                break;
+
             case 16 ... 23:
-                if (timr->pxa270) val = timr->OSCR4[pa - 16];
+                if (timr->pxa270) {
+                    const uint_fast8_t index = pa - 16;
+                    if ((index == 5 || index == 7) && (timr->OMCR4[index] & 0x200))
+                        timr->OSNR = timr->OSCR4[index - 1];
+                    val = timr->OSCR4[index];
+                }
                 break;
 
             case 32 ... 39:
@@ -281,6 +380,7 @@ struct PxaTimr *pxaTimrInit(struct ArmMem *physMem, struct PxaIc *ic, bool pxa27
 }
 
 void pxaTimrTick(struct PxaTimr *timr, uint32_t batchedTicks) {
+    if (!batchedTicks || timr->watchdogResetPending) return;
     if (batchedTicks == 1) {
         timr->OSCR++;
         pxaTimrPrvUpdateSingleStep(timr);
@@ -294,13 +394,55 @@ void pxaTimrTick(struct PxaTimr *timr, uint32_t batchedTicks) {
     pxaTimrPrvUpdateExtended(timr, batchedTicks);
 }
 
+void pxaTimrClockEvent(struct PxaTimr *timr, uint_fast8_t source, uint32_t events) {
+    if (!timr->pxa270 || source < 5 || source > 9 || !events) return;
+    for (uint_fast8_t i = 0; i < 8; ++i) {
+        const unsigned resolution = (timr->OMCR4[i] & 7) | ((timr->OMCR4[i] & 0x100) >> 5);
+        if (resolution == source && pxaTimrPrvCounterActive(timr, i) &&
+            (source == 5 || i >= 4))
+            pxaTimrPrvAdvanceCounter(timr, i, events);
+    }
+    pxaTimrPrvRaiseLowerInts(timr);
+}
+
+void pxaTimrExternalSync(struct PxaTimr *timr, uint_fast8_t input) {
+    if (!timr->pxa270 || input > 1) return;
+    bool scheduled = false;
+    for (uint_fast8_t i = 0; i < 8; ++i) {
+        if (pxaTimrPrvCounterActive(timr, i) &&
+            ((timr->OMCR4[i] >> 4) & 3) == input + 1) {
+            timr->syncPending4[i] = true;
+            scheduled = true;
+        }
+    }
+    if (scheduled && timr->reschedule.rescheduleCb)
+        timr->reschedule.rescheduleCb(timr->reschedule.ctx, RESCHEDULE_TASK_TIMER);
+}
+
+void pxaTimrSetReschedule(struct PxaTimr *timr, struct Reschedule reschedule) {
+    timr->reschedule = reschedule;
+}
+
+void pxaTimrSetGpio(struct PxaTimr *timr, struct PxaGpio *gpio) { timr->gpio = gpio; }
+
+bool pxaTimrOutputLevel(const struct PxaTimr *timr, uint_fast8_t output) {
+    return output < 2 && timr->channelOutput[output];
+}
+
+bool pxaTimrTakeWatchdogReset(struct PxaTimr *timr) {
+    const bool pending = timr->watchdogResetPending;
+    timr->watchdogResetPending = false;
+    return pending;
+}
+
 uint32_t pxaTimrTicksToNextInterrupt(struct PxaTimr *timr) {
+    if (timr->watchdogResetPending) return 1;
     uint32_t ticksToNextInterrupt = ~0;
 
     for (size_t i = 0; i < 4; i++) {
         const uint8_t v = 1UL << i;
 
-        if ((timr->OIER & v) == 0) continue;
+        if ((timr->OIER & v) == 0 && !(i == 3 && (timr->OWER & 1))) continue;
         if ((timr->OSSR & v) != 0) return 1;
 
         const uint32_t delta = timr->OSMR[i] - timr->OSCR;
@@ -313,17 +455,33 @@ uint32_t pxaTimrTicksToNextInterrupt(struct PxaTimr *timr) {
     for (uint_fast8_t i = 0; i < 8; i++) {
         const uint16_t mask = 1U << (i + 4);
 
-        if (!(timr->OIER & mask) || !timr->matchArmed4[i]) continue;
+        if (!(timr->OIER & mask)) continue;
         if (timr->OSSR & mask) return 1;
 
         const uint_fast8_t counter = pxaTimrPrvCounterForMatch(timr, i);
         const uint32_t frequency = pxaTimrPrvCounterFrequency(timr, counter);
         if (frequency == 0) continue;
 
-        const uint32_t delta = timr->OSMR[i + 4] - timr->OSCR4[counter];
-        if (delta == 0) continue;
+        const uint32_t delta32 = timr->OSMR[i + 4] - timr->OSCR4[counter];
+        uint64_t delta = delta32 ? delta32 : (1ULL << 32);
+        if (timr->syncPending4[counter]) delta = 1;
+        else if (i != counter) {
+            const uint32_t ownMatch = timr->OSMR[counter + 4];
+            const uint32_t ownDelta32 = ownMatch - timr->OSCR4[counter];
+            const uint64_t ownDelta = ownDelta32 ? ownDelta32 : (1ULL << 32);
+            const bool periodic = timr->OMCR4[counter] & 0x40;
+            const bool reset = timr->OMCR4[counter] & 0x08;
+            if (ownDelta < delta && (!periodic || reset)) {
+                if (!periodic) continue;
+                const uint32_t target = timr->OSMR[i + 4];
+                const uint64_t fromZero = target ? target : (1ULL << 32);
+                const uint64_t period = ownMatch ? ownMatch : (1ULL << 32);
+                if (fromZero > period) continue;
+                delta = ownDelta + fromZero;
+            }
+        }
 
-        const uint64_t scaledDelta = (uint64_t)delta * PXA_TIMR_BASE_HZ;
+        const uint64_t scaledDelta = delta * pxaTimrBaseFrequency(timr);
         const uint64_t remaining =
             scaledDelta > timr->fractionalTicks4[counter]
                 ? scaledDelta - timr->fractionalTicks4[counter]
@@ -365,6 +523,12 @@ void pxaTimrLoad(PxaTimr *timr, T &loader) {
 
     LoadChunkHelper helper(*chunk);
     timr->DoSaveLoad(helper, version);
+    if (version < 3 && version > 0 && timr->pxa270) {
+        // Preserve the represented fraction of a derived tick from the old
+        // PXA255-rate scaling when restoring an existing PXA270 session.
+        for (auto &fraction : timr->fractionalTicks4)
+            fraction = fraction * PXA270_TIMR_BASE_HZ / PXA255_TIMR_BASE_HZ;
+    }
     if (version == 0 && timr->pxa270) {
         // Older savestates predate the PXA270 timer 4-11 model. Palm OS leaves
         // timer 4 running as its 1 MHz free-running timebase after boot.
@@ -372,7 +536,15 @@ void pxaTimrLoad(PxaTimr *timr, T &loader) {
         timr->OMCR4[0] = 0xc4;
         timr->matchArmed4[0] = true;
     }
+    if (version < 4) {
+        timr->OSNR = 0;
+        for (unsigned i = 0; i < 8; ++i)
+            timr->counterRunning4[i] = (timr->OMCR4[i] & 7) &&
+                (i == 0 || i == 4 || (timr->OMCR4[i] & 0x80)) &&
+                ((timr->OMCR4[i] & 0x40) || timr->matchArmed4[i]);
+    }
     pxaTimrPrvRaiseLowerInts(timr);
+    if (timr->gpio) pxaGpioTimerOutputsChanged(timr->gpio);
 }
 
 template <typename T>
@@ -398,6 +570,20 @@ void PxaTimr::DoSaveLoad(T &chunkHelper, uint32_t version) {
         OIER = oierLow | (oierHigh << 8);
         OSSR = ossrLow | (ossrHigh << 8);
     }
+    if (version > 1)
+        chunkHelper.DoBool(watchdogResetPending);
+    else
+        watchdogResetPending = false;
+    if (version > 3)
+        chunkHelper.DoBuffer(counterRunning4, sizeof(counterRunning4)).Do32(OSNR);
+    if (version > 4)
+        chunkHelper.DoBuffer(syncPending4, sizeof(syncPending4));
+    else
+        memset(syncPending4, 0, sizeof(syncPending4));
+    if (version > 5)
+        chunkHelper.DoBuffer(channelOutput, sizeof(channelOutput));
+    else
+        memset(channelOutput, 0, sizeof(channelOutput));
 }
 
 template void pxaTimrSave<Savestate<ChunkType>>(PxaTimr *timr, Savestate<ChunkType> &savestate);

@@ -51,6 +51,8 @@ class SoC {
 
     void Sleep();
     void Wakeup(uint8_t wakeupSource);
+    void WakeupFromInterrupt(uint8_t wakeupSource, bool idleWakeEnabled);
+    bool IsSleeping() const { return sleeping; }
 
     void SetAudioQueue(struct AudioQueue *audioQueue);
     void SetPcmOutputEnabled(bool pcmOutputEnabled);
@@ -117,6 +119,9 @@ class SoC {
     // care of in soc_generic.h
     virtual void OnSetFramebufferDirty() = 0;
     virtual bool OnSleep() = 0;
+    virtual bool MayWakeFromInterrupt() { return true; }
+    virtual void OnInterruptWhileSleeping(uint8_t) {}
+    virtual void OnEnteredSleep() {}
     virtual void OnWakeup() = 0;
     virtual void OnSetAudioQueue(struct AudioQueue *audioQueue) = 0;
     virtual void OnSetPcmOutputEnabled() = 0;
@@ -128,6 +133,9 @@ class SoC {
     virtual void OnSdEject() = 0;
     virtual void OnPenUp() {}
     virtual void OnRamWrite(uint32_t pa, uint32_t size) {}
+    virtual void OnWatchdogReset() { Reset(); }
+    virtual void OnPendingReset() {}
+    virtual void OnPrepareSave(Savestate<ChunkType>&) {}
 
    protected:
     struct PenEvent {
@@ -173,6 +181,7 @@ class SoC {
     struct AudioQueue *audioQueue{nullptr};
 
     bool sleeping{false};
+    bool watchdogResetRequested{false};
     bool framebufferDirty{true};
     bool pcmEnabled{false};
     bool pcmSuspended{false};
@@ -186,6 +195,7 @@ class SoC {
     uint64_t eventQueueTicksAtPenUp{0};
     int penX{0};
     int penY{0};
+    uint32_t heldPhysicalKeys{0};
     KeyId jammedKey{keyInvalid};
     uint64_t releaseJammedKeyAt{0};
     bool penDown{false};

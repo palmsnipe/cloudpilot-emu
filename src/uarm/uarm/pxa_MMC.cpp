@@ -101,10 +101,9 @@ static void pxaMmcPrvRecalcIregAndFifo(struct PxaMmc *mmc) {
         mmc->iReg |= 0x20;
     }
 
-    if (mmc->cmdat & 0x80) {
-        pxaDmaExternalReq(mmc->dma, DMA_CMR_MMC_RX, !!(mmc->iReg & 0x20));
-        pxaDmaExternalReq(mmc->dma, DMA_CMR_MMC_TX, !!(mmc->iReg & 0x40));
-    }
+    const bool dmaEnabled = mmc->cmdat & 0x80;
+    pxaDmaExternalReq(mmc->dma, DMA_CMR_MMC_RX, dmaEnabled && (mmc->iReg & 0x20));
+    pxaDmaExternalReq(mmc->dma, DMA_CMR_MMC_TX, dmaEnabled && (mmc->iReg & 0x40));
 
     pxaMmcPrvIrqUpdate(mmc);
 }
@@ -559,6 +558,7 @@ void pxaMmcLoad(struct PxaMmc *mmc, T &loader) {
 
     LoadChunkHelper helper(*chunk);
     mmc->DoSaveLoad(helper, version);
+    pxaMmcPrvRecalcIregAndFifo(mmc);
 }
 
 template void pxaMmcSave<Savestate<ChunkType>>(PxaMmc *mmc, Savestate<ChunkType> &savestate);

@@ -14,4 +14,7 @@ struct Pxa270Udc;
 
 struct Pxa270Udc *pxa270UdcInit(struct ArmMem *physMem, struct PxaIc *ic, struct PxaDma *dma);
 
+template <typename T> void pxa270UdcSave(struct Pxa270Udc *udc, T &state);
+template <typename T> void pxa270UdcLoad(struct Pxa270Udc *udc, T &loader);
+
 #endif

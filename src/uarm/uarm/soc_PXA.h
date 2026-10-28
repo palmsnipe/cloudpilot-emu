@@ -67,6 +67,9 @@ class SocPXA : public SocGeneric<SocPXA> {
    protected:
     void OnSetFramebufferDirty() override;
     bool OnSleep() override;
+    bool MayWakeFromInterrupt() override;
+    void OnInterruptWhileSleeping(uint8_t source) override;
+    void OnEnteredSleep() override;
     void OnWakeup() override;
     void OnSetAudioQueue(struct AudioQueue *audioQueue) override;
     void OnSetPcmOutputEnabled() override;
@@ -77,6 +80,9 @@ class SocPXA : public SocGeneric<SocPXA> {
     void OnSdRemount() override;
     void OnSdEject() override;
     void OnPenUp() override;
+    void OnWatchdogReset() override;
+    void OnPendingReset() override;
+    void OnPrepareSave(Savestate<ChunkType> &state) override;
 
     void OnTouch(int x, int y);
     void OnEngageKey(KeyId key, bool down);
@@ -134,6 +140,7 @@ class SocPXA : public SocGeneric<SocPXA> {
     uint64_t sdMmcLastActivity{0};
     uint8_t orientationSyncCountdown{0};
     uint8_t orientationSyncRetries{0};
+    size_t cifSavestateFrameBytes{0};
 
     MemoryBuffer bufferNand{};
     MemoryBuffer bufferLcd{};

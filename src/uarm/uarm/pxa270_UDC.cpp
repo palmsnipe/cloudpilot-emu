@@ -7,6 +7,7 @@
 
 #include "cputil.h"
 #include "mem.h"
+#include "savestate/savestateAll.h"
 
 #define PXA_UDC_BASE 0x40600000UL
 #define PXA_UDC_SIZE 0x00001000UL
@@ -25,6 +26,13 @@ struct Pxa270Udc {
     uint32_t udccr, udcicr[2], udcisr[2], udcotgicr, udcotgisr, up2ocr;
     uint16_t udcfnr;
     uint8_t up3ocr;
+
+    template <typename T> void DoSaveLoad(T &helper) {
+        for (auto &endpoint : ep)
+            helper.Do32(endpoint.ccra).Do16(endpoint.csr).Do16(endpoint.bcr);
+        helper.Do32(udccr).DoBuffer32(udcicr, 2).DoBuffer32(udcisr, 2)
+            .Do32(udcotgicr).Do32(udcotgisr).Do32(up2ocr).Do16(udcfnr).Do8(up3ocr);
+    }
 };
 
 static bool pxa270UdcPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size, bool write,
@@ -59,9 +67,9 @@ static bool pxa270UdcPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t siz
         else
             val = udc->ep[epNo].bcr;
     } else if (pa >= 0x300 / 4 && pa < 0x360 / 4) {
-        uint_fast8_t epNo = pa - 0x300 / 4;
-
-        ERR("FIFO %c for USB EP %d\n", write ? 'W' : 'R', epNo);
+        // Endpoint transport is not implemented. Report a bus fault to the
+        // guest rather than terminating the emulator on an ordinary access.
+        return false;
     } else if (pa >= 0x404 / 4 && pa < 0x460 / 4) {
         uint_fast8_t epNo = pa - 0x400 / 4;
 
@@ -167,3 +175,30 @@ struct Pxa270Udc *pxa270UdcInit(struct ArmMem *physMem, struct PxaIc *ic, struct
 
     return udc;
 }
+
+template <typename T> void pxa270UdcSave(struct Pxa270Udc *udc, T &state) {
+    auto *chunk = state.GetChunk(ChunkType::pxa270udc, 0);
+    if (!chunk) ERR("unable to allocate PXA270 UDC chunk");
+    SaveChunkHelper helper(*chunk);
+    udc->DoSaveLoad(helper);
+}
+
+template <typename T> void pxa270UdcLoad(struct Pxa270Udc *udc, T &loader) {
+    if (!loader.HasChunk(ChunkType::pxa270udc)) {
+        auto *dma = udc->dma;
+        auto *ic = udc->ic;
+        memset(udc, 0, sizeof(*udc));
+        udc->dma = dma;
+        udc->ic = ic;
+        udc->up2ocr = 0x00030000ul;
+        return;
+    }
+    auto *chunk = loader.GetChunkOrFail(ChunkType::pxa270udc, 0, "PXA270 UDC");
+    if (!chunk) return;
+    LoadChunkHelper helper(*chunk);
+    udc->DoSaveLoad(helper);
+}
+
+template void pxa270UdcSave<Savestate<ChunkType>>(Pxa270Udc*, Savestate<ChunkType>&);
+template void pxa270UdcSave<SavestateProbe<ChunkType>>(Pxa270Udc*, SavestateProbe<ChunkType>&);
+template void pxa270UdcLoad<SavestateLoader<ChunkType>>(Pxa270Udc*, SavestateLoader<ChunkType>&);

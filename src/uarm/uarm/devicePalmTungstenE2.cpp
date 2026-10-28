@@ -200,7 +200,8 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
     dev->type = type;
 
     dev->gpio = sp->gpio;
-    dev->kpc = type == deviceTypeTX ? static_cast<struct PxaKpc *>(sp->kpc) : nullptr;
+    dev->kpc = type == deviceTypeTX || type == deviceTypeZire72
+                   ? static_cast<struct PxaKpc *>(sp->kpc) : nullptr;
     dev->nand = nullptr;
     dev->weirdBusAccess = nullptr;
     dev->txNoRamMarker = 0;
@@ -242,8 +243,7 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
     }
 
     if (type == deviceTypeZire72) {
-        if (!keypadAddGpioKey(kp, keyIdPower, 0, false)) ERR("Cannot init power key\n");
-
+        pxaGpioSetState(sp->gpio, 0, true);   // external power detect
         pxaGpioSetState(sp->gpio, 1, true);   // reset button
         pxaGpioSetState(sp->gpio, 14, true);  // no SD card
         pxaGpioSetState(sp->gpio, 37, true);  // no manufacturing test rig
@@ -254,8 +254,6 @@ struct Device *deviceSetup(enum DeviceType5 type, struct SocPeriphs *sp,
     }
 
     if (type == deviceTypeTX) {
-        if (!keypadAddGpioKey(kp, keyIdPower, 0, false)) ERR("Cannot init power key\n");
-
         pxaGpioSetState(sp->gpio, 0, true);   // battery high
         pxaGpioSetState(sp->gpio, 1, true);   // reset button
         pxaGpioSetState(sp->gpio, 10, true);  // no HotSync button
@@ -359,7 +357,7 @@ void deviceTouch(struct Device *dev, int x, int y) {
 }
 
 void deviceKey(struct Device *dev, uint32_t key, bool down) {
-    if (dev->type != deviceTypeTX) return;
+    if (dev->type != deviceTypeTX && dev->type != deviceTypeZire72) return;
 
     static const enum KeyId map[3][4] = {
         {keyIdPower, keyIdHard2, keyIdUp, keyIdRight},

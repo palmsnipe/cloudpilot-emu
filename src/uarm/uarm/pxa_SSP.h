@@ -25,15 +25,17 @@
 #define PXA_SSP3_BASE 0x41900000UL
 
 struct PxaSsp;
+struct PxaTimr;
 
-typedef uint_fast16_t (*SspClientProcF)(
+typedef uint_fast32_t (*SspClientProcF)(
     void* userData, uint_fast8_t nBits,
-    uint_fast16_t sent);  // return result byte. 0 if nothing to say (so that replies can be ORRed)
+    uint_fast32_t sent);  // 0 if nothing to say (so that replies can be ORRed)
 
 struct PxaSsp* pxaSspInit(struct ArmMem* physMem, struct Reschedule reschedule, struct PxaIc* ic,
                           struct PxaDma* dma, uint32_t base, uint_fast8_t irqNo,
                           uint_fast8_t dmaReqNoBase);
 void pxaSspPeriodic(struct PxaSsp* ssp);
+void pxaSspSetTimer(struct PxaSsp* ssp, struct PxaTimr* timer, uint_fast8_t port);
 bool pxaSspAddClient(struct PxaSsp* ssp, SspClientProcF procF, void* userData);
 
 bool pxaSspTaskRequired(struct PxaSsp* ssp);

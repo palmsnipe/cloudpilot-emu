@@ -105,10 +105,28 @@
 
 struct PxaDma;
 
+// Internal peripheral bus transactions can carry fewer valid bytes than the
+// configured bus width, and receive transfers can mark their last sample.
+using PxaDmaReadPeripheralF = bool (*)(void* context, uint32_t maxBytes, uint32_t* value,
+                                       uint32_t* validBytes, bool* endOfReceive);
+using PxaDmaWritePeripheralF = bool (*)(void* context, uint32_t value, uint32_t validBytes);
+using PxaDmaPeripheralEventF = void (*)(void* context);
+
+struct PxaDmaPeripheral {
+    uint32_t address;
+    void* context;
+    PxaDmaReadPeripheralF read;
+    PxaDmaWritePeripheralF write;
+    PxaDmaPeripheralEventF endOfChain;
+    PxaDmaPeripheralEventF start;
+};
+
 struct PxaDma* pxaDmaInit(struct ArmMem* physMem, struct Reschedule reschedule, struct PxaIc* ic);
 void pxaDmaPeriodic(struct PxaDma* dma);
 void pxaDmaExternalReq(struct PxaDma* dma, uint_fast8_t chNum,
                        bool requested);  // request a transfer burst
+void pxaDmaSetPeripheral(struct PxaDma* dma, uint_fast8_t request,
+                         const struct PxaDmaPeripheral& peripheral);
 
 bool pxaDmaTaskRequired(struct PxaDma* dma);
 

@@ -1,0 +1,1114 @@
+# PXA270 C0 emulation accuracy audit
+
+Audit date: 2026-10-28  
+Code examined: `f51dd9a70abe21bf26132ad46ea082a393d044f0`  
+Status: **repairs in progress; the implementation is not yet processor-conformant.**
+
+This is a repair and verification inventory, not a claim that every instruction and
+register has been validated. The repository selects its PXA270 implementation for
+Palm TX and Zire 72 (`deviceGetSocRev()` returns 2); its stated target is PXA270
+**C0**. Other physical device steppings have not been measured. This report treats
+CPU architecture, on-chip peripherals, device integration, and saved states as
+separate parts of the emulation.
+
+The original audit's highest-risk demonstrated problems were unrestricted MMU
+reads, a host crash on an MMU fault, a DMA hang, incorrect `ADCS` flags, and
+incomplete saved states. Those specific failures have been repaired and tested;
+several broader emulation and hardware-coverage gaps remain open. The items below
+retain the original evidence and record repair status. Source references in this
+file are relative to the repository root.
+
+## References and evidence rules
+
+1. [Intel PXA27x Processor Family Developer's Manual](https://support.eurotech-inc.com/developers/datasheets/PXA270_DeveloperManual.pdf),
+   particularly [chapter 2 and Table 2-3](https://support.eurotech-inc.com/developers/datasheets/PXA270_DeveloperManual.pdf#page=62),
+   the individual peripheral chapters, and the reset and memory maps. For C0 it
+   distinguishes the CP15 CPU ID `0x69054114` from the JTAG ID `0x49265013`.
+2. [Intel XScale Core Developer's Manual, January 2004, order 273473-002](https://www.ece.ucdavis.edu/~akella/282S05/XScale%20Core%20Developer%20Manual.pdf).
+   Use with the PXA27x implementation options; this is an XScale/ARMv5TE core,
+   not a generic ARM9 or the older PXA255 chip as a whole. See the
+   [cache type table](https://www.ece.ucdavis.edu/~akella/282S05/XScale%20Core%20Developer%20Manual.pdf#page=82)
+   and [process ID section](https://www.ece.ucdavis.edu/~akella/282S05/XScale%20Core%20Developer%20Manual.pdf#page=91).
+3. [ARM Architecture Reference Manual, DDI 0100I](https://documentation-service.arm.com/static/5f8dacc8f86e16515cdb865a),
+   for ARMv5TE instruction and exception behavior, subject to the Intel-specific
+   implementation options.
+4. [Intel PXA27x Series Specification Update](https://www.manualslib.com/manual/77739/Intel-Pxa27x-Series.html).
+   Identify the applicable C0 errata and software workarounds before certifying a
+   particular physical stepping. The errata have **not** been exhaustively checked.
+5. Intel's Wireless MMX programmer's guide, order **251793**, is cited by the
+   PXA27x manual but was not obtained for this audit. The available
+   [Intel Wireless MMX architecture paper](https://dihana.cps.unizar.es/proceedings/ICASSP/2003/pdfs/02-00305.pdf)
+   is an overview, not a substitute for the full instruction specification.
+
+Dynamic probes exercise this repository's CPU and devices directly. An independent
+QEMU 9.2.4 `pxa270-c0` CPU running on an `integratorcp` board was used as a
+supplementary CPU comparison; it is neither a PXA270 board nor physical hardware.
+It agrees on the sample `ADCS` V flag and CPU ID. Its Wireless MMX saturating
+arithmetic is explicitly incomplete in
+[QEMU's own helper](https://github.com/qemu/qemu/blob/v9.2.4/target/arm/tcg/iwmmxt_helper.c),
+so a QEMU disagreement alone is not evidence of a Cloudpilot bug. Its reported
+cache type also differs from the Intel manual, so independently confirm the exact
+cache-type word on C0 hardware before relying on it.
+
+**Evidence labels:** “reproduced” means the behavior was run against this checkout;
+“source-confirmed” means a direct code/spec comparison without an independent
+runtime test; “gap” means an intentionally absent or materially incomplete
+feature. The labels do not imply physical-hardware validation.
+
+## Reproducing the audit
+
+With the normal uARM test build dependencies and Clang installed:
+
+```sh
+./tools/pxa270-audit/run.sh
+./tools/pxa270-audit/run.sh --hazards
+```
+
+The first command builds and runs the diagnostic probes. The second additionally
+runs the originally crashing or hanging cases in separate subprocesses with a
+three-second timeout. These probes **print observations and expected results**;
+they are an investigation tool, not a pass/fail conformance suite. They deliberately
+exercise the audited paths, including paths already repaired. They build in a temporary directory, except
+for the ordinary `src/uarm/.build-test` objects and test executable. The CPU probe
+uses the CPU ID selected by `pxa_identity.h`, but constructs a minimal CPU
+rather than booting an entire Palm machine. The timer probe invokes the internal
+MMIO callback directly; those are not wall-clock measurements. CPU probing uses AddressSanitizer
+and UndefinedBehaviorSanitizer.
+
+To exercise physical power-off, wake, application launch, and restoration of a
+session saved while asleep, build the native emulator and run the following for
+each device using a private, initialized ROM-backed session and a Palm toolchain:
+
+```sh
+python3 scripts/uarm-power-regression.py --device tx \
+  --session /path/to/private-tx.session --toolchain-root /path/to/palm-toolchain
+python3 scripts/uarm-power-regression.py --device zire72 \
+  --session /path/to/private-zire72.session --toolchain-root /path/to/palm-toolchain
+```
+
+Pass `--initial-tap X Y` if the saved session requires a tap before it is ready,
+and `--reset` to exercise the ROM's normal keypad initialization instead of the
+saved configuration. The script preserves the input session but writes a copy
+containing private device data and logs to its output directory.
+
+The existing `scripts/uarm-device-regression.py` also accepts `--power-cycle`
+to run its audio, alarm, MIDI and touch tests after wake. The optimized module
+can be exercised in a browser-like Node environment with
+`scripts/uarm-wasm-regression.py`, using the same device, session, toolchain and
+optional initial-tap arguments. Pass `--skip-power-cycle` to compare with an
+otherwise identical run without sleep/wake.
+
+To reproduce the supplemental comparison, install `arm-none-eabi-gcc` and a
+QEMU with the `pxa270-c0` CPU model (the audit used upstream QEMU 9.2.4), then run:
+
+```sh
+QEMU_PXA=/path/to/qemu-system-arm ./tools/pxa270-audit/run-qemu.sh
+```
+
+The QEMU 11.1.2 installation available during the repair pass does not expose
+`pxa270-c0`, so the earlier QEMU 9.2.4 comparison could not be repeated with
+that installation. Use a QEMU build that provides the named model.
+
+The first guest reports the `ADCS` overflow flag. The second prints WOR, byte ADD,
+and unsigned-saturating byte ADD results. On QEMU 9.2.4 the third case incorrectly
+matches the wrapping ADD (`02464466 87878787`); saturation of these input lanes
+requires `0246ffff ffffffff`. This is recorded as a limitation of the comparator,
+not a Cloudpilot defect.
+
+The existing `make -C src/uarm test` suite passed **49 tests in 9 suites** on the
+audited checkout. It does not establish broad CPU, MMU, or PXA270 peripheral
+conformance. The custom probes sampled 20,000 ADD/ADC/SUB/SBC cases, 10,000
+Wireless MMX byte-add data cases, a few ARM/Thumb/control paths, selected MMU
+permissions and peripheral registers. These numbers do not represent exhaustive
+instruction coverage.
+
+After these repairs, the uARM suite passed **132 tests in 14 suites** with Clang
+AddressSanitizer and UndefinedBehaviorSanitizer. The five original crash/hang
+probe processes exited successfully, and the optimized native
+`make -C src/uarm bin` build passed. The optimized uARM WebAssembly build and
+its six jump-table optimizer tests also passed. In a browser-like Node runtime,
+both supplied ROM sessions passed the optimized WebAssembly power-cycle, audio,
+preferences, alarm, MIDI and touch tests. A full browser runtime test has not
+been performed.
+
+On the resulting native build, the supplied Palm TX and Zire 72 ROM-backed
+sessions both passed audio, preferences, scheduled alarm, MIDI, touch,
+save/restore and host-mute checks. The physical power-button regression passed
+on both devices, including power-off, wake, launching an application, and wake
+from a snapshot taken while asleep. The supplied legacy sessions passed directly
+and after a guest reset. Separate cold boots from the Zire 72 NOR and from the
+Palm TX NOR with its existing NAND reached the digitizer setup and Preferences
+screens respectively. These exercises do not establish physical-hardware or
+complete processor conformance.
+
+Zire 72 touch runs with concurrent emulator or build work have recorded a drag
+as an unmoved contact or missed a gesture; other runs of the same regression passed. The cause has not
+been established, so touch timing remains an open validation issue rather than
+a certified pass.
+
+### Verification pass (2026-10-28)
+
+Review and a new regression exposed an instruction-cache tag truncation
+(PXA-040). The test failed before the one-line tag-type repair and passed
+afterward; the sanitizer suite then passed **133 tests in 14 suites**. The
+optimized native and WebAssembly builds and all five hazard probes passed
+after this repair. The six jump-table tests also passed in this verification
+pass. Both devices then passed the full native post-power-cycle regression
+and the optimized WebAssembly power-cycle, audio, alarm, MIDI and touch checks.
+These ROM regressions were run sequentially, without concurrent builds.
+After the cache repair, both devices also passed a fresh power-off, wake,
+application-launch and sleeping-session restore run following a guest reset.
+
+Both supplied sessions passed a fresh physical power-button and sleeping-session
+restore run before the cache repair. These ROM tests assert LCD off/on and
+successful application launch, while the focused SoC tests directly assert
+power-mode entry, wake, reset and retention. A fresh native Zire regression
+recorded only five of the six expected gestures while a test build was running,
+so the touch issue remains open. Passing runs do not supersede that failure.
+The Zire SD UI symptom was also repeated after the cache repair from the saved
+launcher session: tapping Card Info after insertion left the launcher visible.
+PXA-037 therefore remains open.
+
+## Prioritized repair inventory
+
+Entries retain the original audit evidence. Repair status is recorded below each
+heading. Priority is impact on functionality, not proof that a specific
+Palm application reaches the behavior. File line numbers describe the audited
+revision and may move during repairs.
+
+### PXA-001 — MMU does not enforce read or instruction-fetch permissions
+
+**Repair status (2026-10-28):** Fixed: section and page permissions are checked for reads and writes, including
+warm instruction-cache fetches and current CPU privilege. Section domain faults
+now use status 9. Regression coverage: `PxaMmuTest` covers AP/S/R, manager and
+no-access domains, TLB hits, page fault codes, and warm-cache privilege changes.
+
+**Priority: critical. Evidence: reproduced.** [`MMU.cpp:71`](../src/uarm/uarm/MMU.cpp#L71),
+[`MMU.cpp:225`](../src/uarm/uarm/MMU.cpp#L225),
+[`MMU.cpp:254`](../src/uarm/uarm/MMU.cpp#L254),
+[`icache.cpp:134`](../src/uarm/uarm/icache.cpp#L134).
+
+With a domain-3 section configured as no access, the probe reports `read_ok=1`
+and `write_ok=0`. With a client domain, AP=0, S=R=0 and user privilege, it again
+permits the read. Only writes call the permission checker, on both initial page
+walks and cached translations. Fetch also asks the MMU for privileged access
+unconditionally. Writes to no-access *sections* report FSR `0x38`, whereas the
+section domain-fault code is `0x39` (domain 3 plus status 9). Intel's XScale fault
+status table and the ARM domain/AP tables specify the expected result.
+
+**Repair / acceptance:** implement domain/AP/S/R permissions for reads, writes,
+and instruction fetches, carry the real privilege into fetches, and return the
+correct section/page fault status. Test both TLB misses and hits, all AP and domain
+settings, privilege changes with a warm instruction cache, and precise prefetch
+and data abort state. Preserve the different PXA/ARM page formats.
+
+### PXA-002 — Coprocessor memory fault can crash the host
+
+**Repair status (2026-10-28):** Fixed the null fault-status dereference and
+propagated Wireless MMX memory failures as guest data aborts with current CPU
+privilege, fault address and status. Doubleword loads do not partially update the
+register on the second fault. `Pxa270CpuTest` checks translation and user permission
+faults, FAR/FSR, abort LR and the separate undefined-instruction path.
+
+**Priority: critical. Evidence: reproduced.** [`CPU.cpp:725`](../src/uarm/uarm/CPU.cpp#L725),
+[`CPU.cpp:800`](../src/uarm/uarm/CPU.cpp#L800),
+[`CPU.cpp:1080`](../src/uarm/uarm/CPU.cpp#L1080).
+
+`cpuMemOpExternal()` passes a null fault-status pointer; on a translation fault the
+MMU path writes through it. `run.sh --hazards` reports an ASan null write from
+`cpuMemOpExternal` and the subprocess aborts. Wireless MMX memory operations use
+this accessor. The current coprocessor callback also uses a boolean for both bad
+instructions and failed memory accesses, so correct guest data-abort propagation
+requires more than a null check.
+
+**Repair / acceptance:** return fault information safely to the instruction
+handler and take the correct guest data abort, including FAR/FSR, PC and writeback
+semantics. Test LDC/STC faults and invalid coprocessor opcodes separately, for
+both read and write and for the applicable instruction forms.
+
+### PXA-003 — Valid memory-to-memory DMA can hang the emulator
+
+**Repair status (2026-10-28):** Fixed for the reported hang: width-zero memory copies support aligned and
+byte-aligned transfers, stopped/error channels exit their burst loop, and each
+scheduler invocation bounds work on circular descriptor chains. Regression
+coverage: `PxaDmaTest` exercises copies, errors and a circular chain. Complete
+peripheral-width/trailing-byte and hardware timing validation remains open.
+
+The controller now accepts per-transaction valid-byte counts and end-of-receive
+events from UART and SSP. EOR status, interrupt masking, descriptor jump and
+stop behavior are covered by tests. Other peripherals, descriptor compare/branch
+combinations, bus arbitration and detailed timing still require validation.
+
+**Priority: critical. Evidence: reproduced.** [`pxa_DMA.cpp:192`](../src/uarm/uarm/pxa_DMA.cpp#L192),
+[`pxa_DMA.cpp:269`](../src/uarm/uarm/pxa_DMA.cpp#L269).
+
+Intel [Table 5-7](https://support.eurotech-inc.com/developers/datasheets/PXA270_DeveloperManual.pdf#page=210)
+uses `DCMD[WIDTH]=00` for memory-to-memory transfers. The probe programs aligned
+source `0x1000`, target `0x2000`, length 4, incrementing addresses, no descriptor,
+and width 0. The implementation treats width 0 as a bus error except for camera
+FIFO addresses, stops the channel without consuming the length, and its unpaced
+burst loop continues forever. The isolated DMA probe times out.
+
+**Repair / acceptance:** support the documented memory and internal-bus transfer
+width/alignment rules and terminate burst loops when a channel stops or faults.
+Test successful memory-to-memory copies of varied lengths, `DALGN`, descriptors,
+invalid addresses, bus errors and no-flow-control termination. Keep the camera FIFO
+case working.
+
+### PXA-004 — ADCS sets the signed-overflow flag incorrectly
+
+**Repair status (2026-10-28):** Fixed: ADCS uses the signed-overflow helper. `Pxa270CpuTest` compares 5,000
+deterministic operands and carry inputs against a signed 64-bit oracle.
+
+**Priority: high. Evidence: reproduced and compared with QEMU PXA270 C0.**
+[`CPU.cpp:1612`](../src/uarm/uarm/CPU.cpp#L1612).
+
+`ADCS 0x80000000, 0` with carry-in 0 yields `0x80000000`; N is set and V must be
+clear. The emulator reports NZCV `0x90000000` instead of `0x80000000`. The code
+calls an overflow helper but discards its result and derives V from an unsigned
+64-bit shift. In the deterministic sample, 2,569 of 5,000 ADCS cases had incorrect
+flags; ADD, SUB and SBC had zero mismatches in 5,000 cases each.
+
+**Repair / acceptance:** use an ARMv5TE-correct signed overflow calculation for
+all carry inputs; add boundary, conditional-branch and randomized regression tests.
+
+### PXA-005 — CP15 reports the JTAG ID as the processor ID
+
+**Repair status (2026-10-28):** Fixed: the PXA270 C0 CP15 ID is `0x69054114`; older revision values are
+unchanged. `Pxa270CpuTest` executes the CP15 ID read and checks revision selection.
+
+**Priority: high. Evidence: reproduced with the constructor's current value.**
+[`soc_PXA.cpp:56`](../src/uarm/uarm/soc_PXA.cpp#L56),
+[`soc_PXA.cpp:98`](../src/uarm/uarm/soc_PXA.cpp#L98).
+
+`MRC p15,0,Rd,c0,c0,0` reports `0x49265013`. Intel Table 2-3 assigns that to C0
+JTAG; C0 CPU ID is `0x69054114`. Guest identification and feature selection can
+therefore be wrong. The intended stepping is the one stated in the source; actual
+Palm hardware stepping remains to be checked.
+
+**Repair / acceptance:** use the C0 CP15 value, keep JTAG identification separate,
+and test the guest instruction as well as PXA255/PXA260 identities and device
+boot compatibility.
+
+### PXA-006 — Alignment-control bit is ignored
+
+**Repair status (2026-10-28):** The A bit now reads back correctly and controls
+alignment faults. With A clear, ARMv5 word stores and multiple loads use aligned
+addresses, while single-word loads rotate the aligned data. `Pxa270CpuTest`
+checks control readback, unaligned LDR/STR/LDM and the enabled alignment fault.
+Unaligned halfword and doubleword instruction results remain architecturally
+unpredictable and are not claimed as hardware-verified.
+
+**Priority: high. Evidence: reproduced.** [`cp15mmu.cpp:88`](../src/uarm/uarm/cp15mmu.cpp#L88),
+[`CPU.cpp:706`](../src/uarm/uarm/CPU.cpp#L706).
+
+After a guest clears CP15 control A, reading control still returns A=1, and a
+word access at `0x1001` is rejected. The XScale control register permits disabling
+alignment checking. The code remembers A but forces it on in readback and performs
+an unconditional alignment check.
+
+**Repair / acceptance:** implement A readback and the ARMv5/XScale unaligned
+behavior for each instruction and access width; test aligned and unaligned
+loads/stores with A both set and clear, including correct rotated results and
+faults where applicable. Do not silently substitute ARMv6 unaligned semantics.
+
+### PXA-007 — FCSE/PID virtual-address remapping is disabled
+
+**Repair status (2026-10-28):** FCSE is applied before MMU/TLB lookup for all
+MMU clients. PID changes invalidate the virtual instruction cache, and the PID is
+restored from CPU snapshots and reset on CPU reset. `PxaMmuTest` and
+`Pxa270CpuTest` check low/high address mapping, data and instruction fetch after
+PID changes, and the modified fault address. More complete cache/TLB timing and
+hardware verification remain open.
+
+**Priority: high. Evidence: source-confirmed.** [`CPU.cpp:37`](../src/uarm/uarm/CPU.cpp#L37),
+[`CPU.cpp:715`](../src/uarm/uarm/CPU.cpp#L715),
+[`CPU.cpp:3511`](../src/uarm/uarm/CPU.cpp#L3511).
+
+The PID register is writable, but `SUPPORT_FCSE` is not enabled. XScale applies
+PID bits to qualifying low virtual addresses before cache and translation lookup.
+The disabled instruction-fetch code also references an undefined `fetchPc` and
+passes the original PC to the cache, so merely defining the macro is insufficient.
+
+**Repair / acceptance:** implement the XScale PID rules for instruction and data
+addresses, including cache/TLB identity, faults and PID changes; compare low and
+high address behavior and validate save/restore. Avoid changing guest-visible PC.
+
+### PXA-008 — Immediate operand rotation has undefined host behavior
+
+**Repair status (2026-10-28):** Fixed: the rotate helper handles zero and masks the shift count.
+`Pxa270CpuTest` executes zero and nonzero rotated immediates under UBSan.
+
+**Priority: high. Evidence: reproduced by UBSan.** [`CPU.cpp:206`](../src/uarm/uarm/CPU.cpp#L206).
+
+The rotate helper shifts a 32-bit value by 32 when rotation is zero. Common ARM
+immediate instructions trigger this undefined C++ operation. The sampled build
+happened to produce expected values, so no particular release misexecution has
+been demonstrated.
+
+**Repair / acceptance:** special-case zero or use a defined rotate; test zero,
+nonzero and boundary rotations under UBSan and optimized native/Wasm builds.
+
+### PXA-009 — Cache type register advertises the wrong cache size
+
+**Repair status (2026-10-28):** Fixed to the Intel-manual-derived 32 KiB encoding `0x0b1aa1aa` for PXA270,
+without changing the older processor values. `Pxa270CpuTest` checks CP15 readback.
+Physical C0 confirmation of the full encoding remains desirable.
+
+**Priority: medium. Evidence: source-confirmed against Intel manuals.**
+[`soc_PXA.cpp:100`](../src/uarm/uarm/soc_PXA.cpp#L100),
+[`cp15mmu.cpp:79`](../src/uarm/uarm/cp15mmu.cpp#L79).
+
+The configured cache type is `0x0b16a16a`: its Dsize and Isize fields are both 5,
+which XScale Table 7-5 describes as 16 KiB. The PXA27x manual describes 32 KiB
+instruction and data caches, and says the cache configuration matches PXA255.
+Using the generic XScale table, the corresponding field correction yields
+`0x0b1aa1aa`; verify the complete word against PXA270 C0 hardware because QEMU
+9.2.4 reports a conflicting value.
+
+**Repair / acceptance:** verify the exact C0 encoding and return it by revision;
+add an MRC test that checks both size fields and unaffected PXA255 behavior.
+This fixes identification, not the separate absence of a hardware data-cache model.
+
+### PXA-010 — DPCSR is inaccessible
+
+**Repair status (2026-10-28):** Fixed: DPCSR is mapped separately from DALGN, with the documented BrgSplit
+reset and writable bit. `PxaDmaTest` checks both registers. Actual posted PIO
+bridge timing remains outside this functional register fix.
+
+**Priority: medium. Evidence: reproduced.** [`pxa_DMA.cpp:434`](../src/uarm/uarm/pxa_DMA.cpp#L434).
+
+The probe reads `0x400000a4` and receives a failed memory access. The DMA decoder
+tests offset `0x28` twice, so the second branch is unreachable; Intel places
+DPCSR at offset `0xa4` (`0x29` in word units) and defines a reset `BrgSplit` bit.
+
+**Repair / acceptance:** map the register, its reset value and writable/status
+bits. Decide and document how posted transactions are represented; test both
+DPCSR and adjacent DALGN without disturbing each other.
+
+### PXA-011 — Enabling UART DMA aborts the emulator
+
+**Repair status (2026-10-28):** The host abort is fixed. The three PXA270 UARTs
+now assert independent receive and transmit DMA requests when enabled in FIFO
+mode, honor FIFO thresholds and receive errors, and deassert or reroute requests
+when configuration changes. DMA mappings also recognize a request asserted
+before the mapping is installed. `PxaDmaTest` covers all three ports, receive
+errors, threshold changes, trailing-byte requests and packed 32-bit reads.
+RX transfers now preserve the peripheral's actual valid-byte count, latch and
+clear EOR, and report end-of-chain with receive data remaining. TX DMA moves
+FIFO bytes, and the receive timeout continues to run after the host client goes
+idle. Tests cover one-to-three-byte tails, delayed DMA grants, the EOR descriptor
+controls, end-of-chain, FIFO occupancy, and save/restore. Receive timeout now
+accounts for the programmed baud divisor, data, parity and stop bits, rounding
+four character times to the scheduler's 102.4 kHz batches; the zero-divisor
+fallback retains the old four-batch behavior. The calculation assumes the nominal
+PXA27x UART clock and does not follow clock changes, and serial byte delivery
+still runs on the emulator's coarse schedule. Wider handshake and interrupt
+conformance remains open.
+
+**Priority: high. Evidence: reproduced.** [`pxa_UART.cpp:313`](../src/uarm/uarm/pxa_UART.cpp#L313).
+
+Writing `0x80` to FFUART `IER` at `0x40100004` terminates the subprocess with
+`pxaUART: DMA mode cannot be enabled`. Intel's UART chapter defines IER[7] as a
+DMA request enable and separate RX/TX requests.
+
+**Repair / acceptance:** model the UART DMA enable, FIFO threshold requests,
+error behavior and deassertion through the proper DMA request mappings; test
+all three PXA270 UARTs with FIFO enabled. Ordinary guest register writes must not
+terminate the host.
+
+### PXA-012 — SSP DMA requests use the wrong channel and ignore enables
+
+**Repair status (2026-10-28):** RX and TX service now use their own mappings,
+and requests respond to SSE, RSRE, TSRE and FIFO/control changes. Disabling
+the port clears its FIFOs and requests. `PxaDmaTest` checks all three PXA270
+ports, request assertion, deassertion and enable transitions. DMA now transfers
+individual 8/16/32-bit FIFO samples and supports receive timeout, trailing-byte
+requests, EOR, EOC and peripheral trailing-byte status. Tests exercise 16- and
+24-bit loopback DMA and a timed trailing sample. SSTO currently advances at the
+nominal 26 MHz peripheral bus rate in 102.4 kHz scheduler batches; clock changes,
+sub-batch timing and additional serial modes remain open.
+
+**Priority: high. Evidence: reproduced.** [`pxa_SSP.cpp:55`](../src/uarm/uarm/pxa_SSP.cpp#L55),
+[`pxa_SSP.cpp:72`](../src/uarm/uarm/pxa_SSP.cpp#L72).
+
+The transmit FIFO recalculation calls the **receive** DMA request offset. With
+SSP1 RX mapped to channel 1, TX mapped to channel 2, and TX DMA enabled, the
+probe sees request pending on channel 1 (`DCSR1=0x118`) and none on channel 2
+(`DCSR2=0x8`). The request functions also do not gate on SSCR1 RSRE/TSRE or the
+port's enable. Intel specifies independent RX and TX requests and enable bits.
+
+**Repair / acceptance:** route each FIFO to its own request and gate it using the
+specified control and FIFO state. Test request assertion/deassertion and channel
+mapping for all three SSP ports with DMA and interrupt modes.
+
+### PXA-013 — SSP drops the upper half of 17–32 bit words
+
+**Repair status (2026-10-28):** SSP FIFOs, MMIO reads and client callbacks now
+carry 32-bit values and use EDSS/DSS to mask the configured frame width. The
+new snapshot layout preserves full FIFO entries and migrates version-zero
+16-bit entries. `PxaDmaTest` covers 8, 16, 17 and 32 bits in loopback and
+attached-client transfers, plus current and legacy FIFO snapshots. Additional
+serial protocols, timing and DMA integration are not yet fully verified.
+
+**Priority: high. Evidence: reproduced.** [`pxa_SSP.cpp:33`](../src/uarm/uarm/pxa_SSP.cpp#L33),
+[`pxa_SSP.cpp:155`](../src/uarm/uarm/pxa_SSP.cpp#L155),
+[`pxa_SSP.h:28`](../src/uarm/uarm/pxa_SSP.h#L28).
+
+With EDSS=1, DSS=15 and 32-bit loopback, sending `0xdeadbeef` reads back
+`0x0000beef`. The FIFOs and device callback are 16-bit and SSDR reads write only
+16 bits to a 32-bit access buffer. Intel [SSCR0 and SSDR](https://support.eurotech-inc.com/developers/datasheets/PXA270_DeveloperManual.pdf#page=482)
+support words through 32 bits.
+
+**Repair / acceptance:** implement 4–32 bit data width, full-width FIFO/MMIO
+values and callback plumbing, masking/justification and saved-state migration.
+Test 8, 16, 17 and 32 bits in loopback and with DMA and attached clients.
+
+### PXA-014 — SSP overrun status clears backwards
+
+**Repair status (2026-10-28):** Fixed: ROR is sticky, write-one-to-clear,
+and drives the interrupt subject to SSCR0.RIM. `PxaDmaTest` fills the receive
+FIFO, causes an overrun, and checks zero/one writes and the interrupt mask.
+
+**Priority: medium. Evidence: reproduced.** [`pxa_SSP.cpp:146`](../src/uarm/uarm/pxa_SSP.cpp#L146).
+
+Writing SSSR bit 7 sets ROR instead of clearing it; the probe sees bit 7 set
+after a write of `0x80` without an overrun. Intel [Table 8-11](https://support.eurotech-inc.com/developers/datasheets/PXA270_DeveloperManual.pdf#page=499)
+defines ROR as write-one-to-clear.
+
+**Repair / acceptance:** clear only the requested status bits, preserve other
+flags, and recalculate interrupt state. Test a real FIFO overrun, writes of zero
+and one, and its interrupt mask.
+
+### PXA-015 — I2S transmit threshold is off by one
+
+**Repair status (2026-10-28):** The TX threshold now includes TFTH itself,
+service requests track controller enable and control writes, and interrupt
+mask/clear writes update the interrupt immediately. `PxaDmaTest` checks the
+boundary, RX/TX requests, controller enable and interrupt masking. Clean
+shutdown now drains transmit data, pads and requests trailing receive data,
+blocks writes until completion, and survives snapshots; the receive-not-empty
+status polarity was also corrected. Audio-clock and missing-bit-clock timeout
+timing remain approximations.
+
+**Priority: medium. Evidence: reproduced.** [`pxa_I2S.cpp:45`](../src/uarm/uarm/pxa_I2S.cpp#L45).
+
+With `TFTH=1`, I2S enabled and one word in the TX FIFO, SASR0 TFS is clear. Intel
+[SACR0](https://support.eurotech-inc.com/developers/datasheets/PXA270_DeveloperManual.pdf#page=723)
+requires service while the count is less than `TFTH + 1`. The implementation uses
+`count < TFTH`. Register writes also need to recalculate service/interrupt state.
+
+**Repair / acceptance:** apply the correct threshold and update service on FIFO
+and control changes. Test boundary counts, both DMA requests and interrupt masks.
+
+### PXA-016 — PXA270 timer 0–3 uses the PXA255 clock
+
+**Repair status (2026-10-28):** PXA270 timers now use 3.25 MHz while PXA255
+keeps 3.6864 MHz. Scheduler deadlines retain the fractional nanoseconds of
+both frequencies; CPU-cycle conversion now also preserves sub-nanosecond
+remainder across calls, frequency changes and snapshots. Legacy timer fractions
+and scheduler state are migrated on load. `Scheduler` checks elapsed time and
+both saved fractions; `PxaDmaTest` checks the 1 MHz derived counter.
+Sleep/wakeup and full clock-domain behavior still need integration validation.
+
+**Priority: high. Evidence: source-confirmed.** [`soc_PXA.cpp:688`](../src/uarm/uarm/soc_PXA.cpp#L688),
+[`pxa_TIMR.cpp:19`](../src/uarm/uarm/pxa_TIMR.cpp#L19).
+
+The scheduler and extended-timer scaling assume 3.6864 MHz for every SoC. Intel
+[§22.4.3–22.4.5](https://support.eurotech-inc.com/developers/datasheets/PXA270_DeveloperManual.pdf#page=965)
+specifies 3.25 MHz for PXA27x and 3.6864 MHz for PXA25x. Nominally the PXA270
+counter therefore advances about 13.43% too fast; integer scheduler period
+rounding also needs consideration.
+
+**Repair / acceptance:** select the rate by processor revision, keep fractional
+scheduler precision, update extended-clock scaling and account for old saved
+states. Test elapsed emulated time, OS timer interrupts, 32 kHz and 1 MHz
+channels, sleep/wakeup, and PXA255 regression.
+
+### PXA-017 — Extended timer compare and count modes are incorrect
+
+**Repair status (2026-10-28):** Counter writes now start the appropriate
+channels, shared matches use OSCR4 or OSCR8, one-shot counters stop, and
+periodic reset handles multiple matches in a batch. Match/counter writes update
+status immediately, OSNR captures reads in snapshot mode, and wake estimates
+account for shared-counter resets. Timer chunks preserve running and snapshot
+state. External clock and synchronization GPIO edges now reach the selected
+channels; synchronization takes effect on the next selected clock and survives
+a snapshot. SSP transfers also clock channels configured for the corresponding
+SSP frame source. Channels 10 and 11 now drive CHOUT0 and CHOUT1 through their
+configured GPIO alternate functions, with output state saved. `PxaDmaTest`
+checks these cases and compares batched with single-tick execution for all P/R
+combinations. SSP frame timing is still an approximation (one event per modeled
+transfer), UDC frame events are not connected, and low-power clock-domain
+behavior remains open.
+
+**Priority: high. Evidence: reproduced.** [`pxa_TIMR.cpp:43`](../src/uarm/uarm/pxa_TIMR.cpp#L43),
+[`pxa_TIMR.cpp:114`](../src/uarm/uarm/pxa_TIMR.cpp#L114),
+[`pxa_TIMR.cpp:183`](../src/uarm/uarm/pxa_TIMR.cpp#L183).
+
+- Writing OSCR0 equal to an enabled OSMR0 leaves OSSR clear; Intel §22.5.7 says a
+  counter or match write equal to its counterpart sets the status immediately.
+- Channel 4 in one-shot mode continues to count past a match: after match 5, the
+  probe sees OSCR4=10 rather than stopping at 5.
+- With channel 10's C bit clear, it should compare against OSCR8. At OSCR8=5 and
+  OSMR10=5, OSSR bit 10 remains clear because the implementation selects OSCR10.
+- A periodic reset at match 5 with 27 derived increments batched in one call gives
+  OSCR4=22 instead of 2. Repeated matches in a batch are not handled.
+
+Intel [§22.4.2 and OMCR tables](https://support.eurotech-inc.com/developers/datasheets/PXA270_DeveloperManual.pdf#page=965)
+define the shared counters, one-shot and periodic modes. Snapshot register OSNR,
+external/frame clock sources, synchronization and channel outputs are also not
+modeled and should be tracked as feature gaps.
+
+**Repair / acceptance:** fix immediate comparison, counter ownership/start/stop,
+periodic multi-match batching and saved fractional state; test channels 4–11,
+C/P/R combinations, wraparound, multiple matches, external clocks and snapshot.
+Ensure batched and one-tick execution produce equivalent results.
+
+### PXA-018 — Watchdog match terminates the host instead of resetting the guest
+
+**Repair status (2026-10-28):** The watchdog now requests a guest reset without
+aborting the host, including when timer interrupt 3 is masked. Reset is deferred
+until the current scheduler callback finishes; RCSR retains previous causes and
+records watchdog/sleep-exit status. `PxaDmaTest` checks single and batched matches
+including wraparound, and `Scheduler` checks that other callbacks are not run
+before the deferred reset. A synthetic Zire 72 SoC test also covers the complete
+reset path and exposed a separate null-NAND reset crash, now fixed. The PXA270
+RTC trim register and its lock are retained across watchdog reset, as required
+by the manual's reset table. The existing SoC reset uses a power-on snapshot;
+remaining reset-class and retained-state behavior still needs verification.
+
+**Priority: high. Evidence: reproduced.** [`pxa_TIMR.cpp:80`](../src/uarm/uarm/pxa_TIMR.cpp#L80).
+
+Enable OWER.WME and match OSMR3: the isolated timer subprocess aborts with
+`WDT fires`. Intel [§2.7 and §22.5.3](https://support.eurotech-inc.com/developers/datasheets/PXA270_DeveloperManual.pdf#page=976)
+specifies a watchdog reset of the processor/peripherals, with particular reset
+and retained-state behavior.
+
+**Repair / acceptance:** route the watchdog into the SoC reset mechanism, model
+reset cause/retention and keep the host alive; test single and batched ticks,
+interrupt masking and the other PXA reset types.
+
+### PXA-019 — Wireless MMX state is absent from saved and injected CPU state
+
+**Repair status (2026-10-28):** All Wireless MMX data and control registers now
+use a versioned chunk in the CPU save/load path, including injected calls. Old
+snapshots without the chunk initialize the coprocessor to reset state.
+`Pxa270CpuTest.WirelessMmxSurvivesSnapshotsAndInjectedCalls` checks same-instance,
+fresh-instance, injected-call and old-format round trips through guest instructions.
+
+**Priority: high. Evidence: reproduced for CPU save/load; SoC omission source-confirmed.**
+[`soc_PXA.cpp:603`](../src/uarm/uarm/soc_PXA.cpp#L603),
+[`soc_PXA.cpp:653`](../src/uarm/uarm/soc_PXA.cpp#L653),
+[`pxa270_WMMX.cpp`](../src/uarm/uarm/pxa270_WMMX.cpp).
+
+Save with `wr0=0x8000000000000031`, overwrite it with `0x1234`, and load: it
+remains `0x1234`. The PXA270 coprocessor is not serialized by the SoC; the CPU
+register save does not include it. This can corrupt a resumed guest or a guest
+interrupted by an injected operation.
+
+**Repair / acceptance:** save/restore all Wireless MMX data/control/flag registers
+in every relevant state path; test fresh-instance and same-instance restore,
+injected calls and backward compatibility with existing snapshots.
+
+### PXA-020 — PXA270 peripheral and power-manager state is missing from snapshots
+
+**Repair status (2026-10-28):** The PXA270-only power registers are now stored
+in a versioned power-manager chunk. Version-zero snapshots load with reset
+defaults for registers they did not contain. `Pxa270StateTest` checks those
+registers and legacy loading. Keypad, IMC, the currently implemented USB
+registers, and camera/sensor state now have independent chunks, with defaults
+for old sessions. Keypad and camera interrupt/DMA lines are recalculated on
+load; an active camera frame is preserved even on a fresh instance. Tests cover
+registers, keypad input/IRQ, old-chunk defaults and active/fallback camera
+frames. A constructed PXA255 SoC also round-trips its original power and PWM
+state. Camera images supplied by the host remain external input for subsequent
+frames; full active-I/O integration remains open.
+
+**Priority: high. Evidence: reproduced for PSTR; other omissions source-confirmed.**
+[`soc_PXA.cpp:569`](../src/uarm/uarm/soc_PXA.cpp#L569),
+[`soc_PXA.cpp:619`](../src/uarm/uarm/soc_PXA.cpp#L619),
+[`pxa_PwrClk.cpp:30`](../src/uarm/uarm/pxa_PwrClk.cpp#L30).
+
+PXA270 keypad, internal-memory controller, USB client and camera state are not
+saved by `SocPXA`. The power manager serializer omits PXA270-only PSTR, PVCR,
+PUCR, PKWR, PKSR and PCMD. Probe: save PSTR=`0x100`, change it to 0, load; it
+stays 0. PXA270 SRAM itself is allocated in the shared memory buffer; its memory
+serialization must be checked separately rather than assumed missing.
+
+**Repair / acceptance:** define versioned chunks and load defaults for old files,
+restore device state and recompute derived IRQ/DMA/scheduling state. Exercise
+active camera, keypad, power and USB states where supported, both fresh and
+existing instances, including a PXA255 snapshot regression.
+
+### PXA-021 — Every PWM instance loads PWM0's saved state
+
+**Repair status (2026-10-28):** Fixed: each PWM loads its own existing chunk.
+`Pxa270StateTest` checks control, duty and period on four distinct channels;
+the chunk layout itself is unchanged, so historical snapshots use the same
+corrected index selection.
+
+**Priority: high. Evidence: reproduced.** [`pxa_PWM.cpp:94`](../src/uarm/uarm/pxa_PWM.cpp#L94).
+
+Save PWM0 control `0x11` and PWM1 control `0x22`, then restore: PWM1 reads `0x11`.
+Saving uses `ChunkType::pxaPwm + index`, but loading ignores the index. This also
+affects PWM2 and PWM3 on PXA270.
+
+**Repair / acceptance:** select the matching chunk on load; round-trip four
+different PWM states, including historical snapshots.
+
+### PXA-022 — Writing keypad wake status clears the wake enable register
+
+**Repair status (2026-10-28):** The register corruption is fixed: writes to
+PKSR now clear PKSR without changing PKWR. Enabled high keyboard-input GPIOs
+now wake the sleeping SoC and latch their corresponding PKSR bits, including
+inputs already high on entry to sleep. `Pxa270SocTest` checks pin mapping,
+direction and alternate-function gating, immediate wake, status clearing and
+snapshot restore. The matrix-key model now drives configured keypad input pins
+when an enabled, configured scan output is active. An assembled Palm TX test
+checks a matrix key, its PKSR status and the inactive-column case. The
+sleep-exit reset is now modeled as described under PXA-030; GPIO hold behavior
+and the remaining power domains still require validation.
+
+PXA270 GPIO wake sources now honor PWER and rising/falling-edge selection,
+including both multiplexed input groups, and latch PEDR. An assembled Zire 72
+test previously assumed its power key was connected directly to GPIO0. Device
+testing exposed that assumption as wrong; both Palm boards use the keypad matrix
+(PXA-032). RTC wake also latches PEDR. These wake paths now use the mode-specific
+behavior in PXA-030.
+
+**Priority: medium. Evidence: reproduced.** [`pxa_PwrClk.cpp:295`](../src/uarm/uarm/pxa_PwrClk.cpp#L295).
+
+Write PKWR=1, then write 1 to PKSR: PKWR becomes 0. The PKSR write-one-to-clear
+case mistakenly modifies `PKWR`; PKSR itself is not cleared. The model also lacks
+complete keypad wake-event behavior, so this test establishes register corruption,
+not an end-to-end wake failure.
+
+**Repair / acceptance:** clear PKSR only, model wake-event latching and masking,
+and test enable/status independently across sleep, wake and snapshot.
+
+### PXA-023 — RTC counter writes and PXA270 extended functions are missing
+
+**Repair status (2026-10-28):** RCNR writes now establish a guest counter
+offset while retaining the existing host Palm-epoch time source. Alarm crossing
+handles counter wrap and backwards host-clock changes, and the offset is
+versioned in saved state; older snapshots retain the original host-time policy.
+The PXA270 periodic and stopwatch counters now run at 1 kHz and 100 Hz,
+respectively, with their enable, alarm, write-one-to-clear, wake and snapshot
+behavior. The calendar implements paired day/year writes, leap-day rollover,
+date and weekday alarm matching, and saved pending writes. `PxaDmaTest`
+exercises these paths, and `Pxa270SocTest` checks RTC wake with the interrupt
+disabled. The trim divider and delete count now affect the 1 Hz clock, including
+divider-zero stopping, fractional carry, locking and snapshot restore; the
+watchdog preserves trim and resets the counter. The host clock is sampled at
+one-second granularity, so individual oscillator edges and trim-delete timing
+are approximated. Stopwatch and periodic counters follow emulated time rather
+than continuing during a suspended emulator session. Calendar rollover, trim
+and alarm semantics still need wider conformance testing.
+
+**Priority: medium. Evidence: reproduced for RCNR; remaining scope source-confirmed.**
+[`pxa_RTC.cpp:74`](../src/uarm/uarm/pxa_RTC.cpp#L74).
+
+Writing RCNR=`0x12345678` is ignored and the subsequent read returns host Palm
+epoch time. Intel defines RCNR as read/write. RTC trim is stored but ignored,
+RTSR is only eight bits, and the PXA270 calendar, stopwatch and periodic alarm
+registers are not implemented. The host-time mapping is an existing product
+integration choice and needs explicit compatibility handling.
+
+**Repair / acceptance:** preserve a guest-writable offset/counter relative to the
+chosen host or virtual clock, implement required alarms/extended registers and
+trim semantics, and version the saved state. Test counter writes, rollover, alarm
+crossing, clock changes, suspend/resume and old sessions.
+
+### PXA-024 — PXA270 USB client FIFO is a host-aborting stub
+
+**Repair status (2026-10-28):** Endpoint FIFO reads and writes now return a
+guest bus fault instead of terminating the host. `PxaDmaTest` checks both
+directions and verifies other UDC registers remain accessible. USB endpoint
+transport, FIFO contents, DMA and enumeration remain explicitly unsupported;
+the bus-fault policy is a compatibility fallback, not hardware emulation.
+
+**Priority: medium, feature gap. Evidence: reproduced.**
+[`pxa270_UDC.cpp:61`](../src/uarm/uarm/pxa270_UDC.cpp#L61).
+
+A word read of endpoint 0 FIFO at `0x40600300` aborts the subprocess. The device
+has register storage but no functional endpoint transport/DMA/interrupt model.
+Whether USB host connectivity is a product requirement is separate from the
+processor accuracy finding.
+
+**Repair / acceptance:** either implement the specified endpoint/FIFO, interrupt,
+DMA and host transport behavior, or explicitly expose this as unsupported without
+terminating the host. Test enumeration and packet transfers if implemented.
+
+### PXA-025 — XScale performance monitor is not implemented
+
+**Repair status (2026-10-28):** The XSC2 CP14 PMNC, CCNT, INTEN, FLAG,
+EVTSEL and PMN0–PMN3 registers now support enable/reset, divider, overflow,
+interrupt and saved-state behavior. Event `0x07` counts interpreted ARM/Thumb
+instructions; CCNT advances in the emulator's instruction-based cycle units.
+`Pxa270CpuTest` executes the Intel CP14 encodings and checks overflow, masking,
+division and state restoration. This is an approximation: real XScale core
+cycles, PACE execution, and the cache, TLB, branch and pipeline events are not
+modeled. Unimplemented events remain inactive and cannot be used for hardware
+performance measurements.
+
+**Priority: medium, feature gap. Evidence: source-confirmed.**
+[`pxa_PwrClk.cpp:62`](../src/uarm/uarm/pxa_PwrClk.cpp#L62).
+
+The CP14 handler accepts only CRm=0 and implements clock/power/debug stubs. Intel
+PXA27x §2.2.2 assigns PMNC, CCNT, interrupt/overflow controls and four event
+counters to CRm=1/2. Software using those registers cannot observe the documented
+PMU.
+
+**Repair / acceptance:** decide a functional and timing scope, implement control,
+counters and overflow/interrupts for supported events, or document an explicit
+compatibility policy. Add CP14 guest tests using the PXA270 encodings.
+
+### PXA-026 — Several PXA270 peripheral blocks are absent
+
+**Repair status (2026-10-28):** These blocks remain explicitly unsupported for
+the current Palm TX/Zire 72 models. Their MMIO regions are left unmapped, so a
+guest access fails as a bus access rather than returning fabricated register
+values or terminating the host. `Pxa270SocTest` checks all five regions on a
+constructed PXA270 SoC. The repository's board wiring does not establish
+whether the physical devices use these interfaces; implementing a required block
+still needs its board wiring and a functional peripheral model.
+
+**Priority: medium, feature gap. Evidence: source-confirmed.**
+[`soc_PXA.cpp:150`](../src/uarm/uarm/soc_PXA.cpp#L150).
+
+The PXA270 constructor does not register models for the fast infrared port,
+Mobile Scalable Link, USIM, Memory Stick, or USB host controller. Intel's
+[peripheral map](https://support.eurotech-inc.com/developers/datasheets/PXA270_DeveloperManual.pdf#page=1158)
+assigns the first four regions at `0x40800000`, `0x41400000`, `0x41600000`, and
+`0x41800000`; the USB host is in the `0x4c000000` region. The presence of DMA
+request and interrupt constants alone does not implement those devices. This is
+a processor coverage gap; whether any of those blocks is wired or needed on the
+specific Palm boards still needs confirmation.
+
+**Repair / acceptance:** determine the supported product scope per block. For any
+required block, implement its MMIO register set, reset values, transfer, interrupt,
+DMA and snapshot behavior and test it with the relevant board wiring. For excluded
+blocks, document their unsupported status and define a predictable guest-facing
+policy.
+
+### PXA-027 — Constructing a SoC with an empty NAND image crashes
+
+**Repair status (2026-10-28):** Fixed. The NAND constructor now allocates its
+blank image before filling it with erased bytes. `Pxa270SocTest` exercises the
+direct PXA255 SoC constructor with no supplied NAND and checks both ends of the
+created image. The web wrapper previously masked this bug by supplying its own
+blank image; the same constructor is used by NAND-backed PXA270 models.
+
+**Priority: high. Evidence: reproduced while adding reset and snapshot integration
+tests.** [`nand.cpp`](../src/uarm/uarm/nand.cpp) filled a null pointer before the
+allocation. The correction makes the intended blank-image path usable.
+
+### PXA-028 — Reserved GPIO bits can index beyond the physical pin array
+
+**Repair status (2026-10-28):** The GPIO change-notification loop now ignores
+bits outside the processor's physical pin count and uses unsigned shifts.
+`Pxa270SocTest` writes the reserved bits of GPIO bank 3 under address and
+undefined-behavior sanitizers. GAFR3_U is now decoded at its documented
+address; writing the adjacent reserved address no longer indexes beyond the
+alternate-function array.
+
+**Priority: high. Evidence: source-confirmed while implementing GPIO wake.**
+The last GPIO bank has only 25 physical pins on PXA270, but writes to its
+direction and output registers could cause a notification lookup at pin 121 or
+above. The notification array ends at pin 120, and the signed shift for bit 31
+has also been replaced with an unsigned operation. Ignore reserved pin bits in
+the notification path. A separate off-by-one register case made the GAFR3_U
+write inaccessible and caused writes to the next, reserved address to access a
+nonexistent array element.
+
+### PXA-029 — Keypad manual scan and software-triggered scan use wrong bits
+
+**Repair status (2026-10-28):** Manual scanning now selects columns using
+KPC.MS0–MS7, and writing KPC.AS starts an automatic scan and clears AS when
+complete. `PxaDmaTest` checks two independently selected columns and a
+software-triggered scan against the keypad result registers.
+
+**Priority: medium. Evidence: source-confirmed while tracing matrix wake.**
+The manual scan read KPC.ME as column zero's select bit and shifted the other
+column selectors by one. The software-scan trigger tested reserved bit 31
+instead of AS at bit 30. See Intel PXA27x manual §18.5.1.
+
+### PXA-030 — PXA270 power-mode encodings and sleep exit are conflated
+
+**Repair status (2026-10-28):** The PXA27x PWRMODE mode field is now
+decoded independently of its voltage-change bit. Standby, sleep and deep-sleep
+stop ordinary peripheral work and require power-manager wake sources, while idle
+continues to use interrupt wake. Sleep exit queues a reset and retains the
+specified power and RTC state. Focused entry, wake, reset, retention and snapshot
+tests have been added; further clock, voltage and power-domain behavior remains
+open.
+
+The implementation now distinguishes idle, standby, sleep and deep-sleep, and
+decodes the mode even when the voltage-change bit is set. The voltage-change
+sequencer itself is not implemented. Standby retains the CPU, stops
+normal peripheral scheduling and resumes at the following instruction; a powered-
+off PI domain is reset on exit. Sleep/deep-sleep wake queues a full SoC reset,
+preserving the RTC, the documented power-manager registers, and the selected PI
+and SRAM state. Powered-off SRAM is represented by zeroes. RTC, GPIO/keypad and
+active-PI timer/I2C wake sources are gated separately from ordinary interrupts.
+The power-mode and pending-reset state is versioned for snapshot compatibility.
+`Pxa270SocTest` exercises standby clock gating, active-PI wake with the interrupt
+controller masked, retained/powered-off domains, snapshots before and after a
+sleep wake, the software status bits, keypad wake from sleep, and the restriction
+on keypad wake from deep-sleep. A held keypad input is also ignored when a
+different GPIO changes during deep-sleep; an enabled GPIO wake still works.
+The complete pin hold/output states, all wake sources, power-fault
+sequences, oscillator/voltage transitions and their delays remain open; retained
+peripheral reset behavior needs broader hardware validation.
+
+**Priority: high. Evidence: source-confirmed.** Intel PXA27x manual tables
+3-37 and 3-2 distinguish idle (`M=1`), standby (`M=2`), sleep (`M=3`) and
+deep-sleep (`M=7`); bit 3 requests a voltage change. The previous implementation
+treated `8` as deep idle, ignored standby/deep-sleep, and immediately reset the
+CPU on sleep entry without waiting for a wake source or retaining the specified
+registers.
+
+**Repair / acceptance:** implement mode-specific entry, allowed wake sources,
+clock gating, sleep-exit reset classes and retention; exercise old and new
+snapshots and actual Palm device sessions. Verify power-domain and oscillator
+transitions against the hardware reference.
+
+### PXA-031 — DMA compare descriptors are treated as data transfers
+
+**Repair status (2026-10-28):** Compare descriptors now read the source and
+either a target word or an unmodified immediate value, set/clear DCSR.CMPST,
+and follow DDADR.BREN using the resulting status. Descriptor LEN is ignored
+for the comparison and bus faults stop the channel. Processing of empty and
+compare-only descriptor chains is bounded per scheduler invocation. Tests cover
+equal and unequal branches, immediate low bits, memory-to-memory comparisons
+and invalid addresses.
+
+**Priority: high. Evidence: source-confirmed.** Intel PXA27x manual §5.4.2.1
+and table 5-15 specify compare and conditional branch descriptors. The previous
+model either skipped a zero-length compare or copied bytes for a nonzero LEN,
+and aligned away the low bits of an immediate comparison value.
+
+**Remaining:** verify descriptor-completion interrupt details and unusual
+branch/compare combinations against hardware or an independent model.
+
+### PXA-032 — Palm power-key wiring used the wrong input
+
+**Repair status (2026-10-28):** Real-ROM power-button testing showed that
+the emulated Zire 72 activated Voice Memo rather than switching off. The
+emulator drove GPIO0 for both devices and connected only the TX to the keypad
+matrix. The [Linux Zire 72 board definition](https://android.googlesource.com/kernel/msm/+/a8e026c785b3fecef0ef5c00c15223542c4db8f5/arch/arm/mach-pxa/palmz72.c)
+and [Palm TX board definition](https://android.googlesource.com/kernel/tegra/+/4bde23f8751f388867766b0a62ed1ef8b7e01561/arch/arm/mach-pxa/palmtx.c)
+both describe the power key as keypad row 0, column 0. GPIO0 on the Zire is
+power detection, not the button. Both device models now use the keypad matrix;
+the GPIO0 key mapping has been removed. Both real ROMs passed power-off, wake,
+and application launch, including wake from a snapshot taken while off, both
+after a guest reset and from the supplied older sessions.
+
+The supplied sessions predate keypad-state serialization and contain no saved
+keypad configuration. When such a session is loaded on either Palm board and
+all seven saved GPIO directions and alternate functions match the stock matrix,
+the emulator reconstructs the common four-row, three-column automatic scan
+configuration. This is a documented compatibility inference; an old snapshot
+cannot recover any other keypad settings it never stored. Snapshots with a
+keypad chunk retain their saved configuration rather than using the inference.
+
+### PXA-033 — Palm OS sleep was deliberately intercepted
+
+**Repair status (2026-10-28):** The real-ROM power test also reached an
+existing `SysSleep` patch that returned without invoking the guest sleep path.
+The patch and a related auto-off override were enabled for all PXA devices.
+They are now disabled for PXA270; the existing policy remains for older devices.
+Palm TX and Zire 72 both passed power-off, wake, application launch and
+sleeping-session restore, with and without a guest reset. Sleep exit also preserves emulator
+metadata for the resumed Palm OS process, including PACE state and pending patch
+callbacks. The unsupported power-domain and wake cases listed under PXA-030
+remain open.
+
+### PXA-034 — MMU transition discarded already-fetched instructions
+
+**Repair status (2026-10-28):** The XScale now retains the sequential ARM
+instructions fetched from the current 32-byte line when CP15 changes the MMU
+enable bit. A branch discards the remaining buffered instructions. The buffer
+is versioned in CPU snapshots and checked on load. A regression maps different
+instructions at the same virtual address before and after enabling the MMU,
+checks the transition and branch, and repeats it after save/restore. The Intel
+[XScale core manual](https://www.cin.ufpe.br/~ensb/courses/public_html/slides/xscale-user-guide.pdf#page=42)
+specifies that MMU enable takes effect sometime between the control-register
+write and the instruction following CPWAIT, and recommends an identity mapping
+over that sequence. It does not specify this emulator's exact 32-byte buffering
+rule: that rule is a functional approximation chosen to support the observed
+Palm wake code and still needs independent hardware validation.
+
+**Priority: high. Evidence: reproduced with both Palm ROMs.** Their wake code
+enables the MMU and expects the following instructions to complete before
+branching to the restored virtual address. The previous model fetched
+the second following instruction from the new mapping and executed zero-filled
+memory until a guest exception. Buffered instructions are now kept separately
+from ordinary cache hits, so the permission checks added for warm cache lines
+continue to apply to new fetches. CPWAIT effects and pipeline/cache timing,
+including the extent of already-fetched instructions, remain approximate.
+
+### PXA-035 — MMC DMA request remains asserted when DMA is disabled
+
+**Priority: high. Evidence: reproduced.** With the MMC receive or transmit
+request asserted, clearing MMC_CMDAT.DMA_EN left the corresponding DMA request
+pending. The [Intel PXA27x manual, table 15-11](https://support.eurotech-inc.com/developers/datasheets/PXA270_DeveloperManual.pdf#page=764),
+defines DMA_EN as selecting DMA versus programmed-I/O FIFO access, and says it
+masks the FIFO service interrupts in DMA mode. A request retained in
+programmed-I/O mode contradicts that selection.
+
+**Repair status (2026-10-28):** The MMC now recomputes both request lines when
+DMA is enabled or disabled, and when loading a saved state. The regression
+checks receive and transmit independently and reloads a snapshot with a stale
+request from the older behavior. MMC FIFO thresholds, actual data transport,
+timing and other DMA combinations remain to be validated.
+
+### PXA-036 — Zire 72 WebAssembly post-wake probe is interrupted
+
+**Priority: high. Evidence: reproduced.** In two
+optimized WebAssembly runs, the Zire 72 display woke and the probe's initial
+sound/MIDI measurements completed, but its scheduled-alarm and touch records
+were still empty when exported. A native run using the same session and a
+power cycle completed the scheduled alarm and all six touch gestures. The same
+optimized WebAssembly test passed without the power cycle. A later frame capture
+showed Voice Memo recording in the foreground before the test sent its touch, so
+the probe was no longer the active application.
+
+**Repair status (2026-10-28):** After fixing the held-key loss described in
+PXA-038, the same optimized WebAssembly Zire 72 power-cycle test completed its
+sound, scheduled-alarm, MIDI and touch checks. That before/after result connects
+the failure to the key-reset fix, although the exact guest path into Voice Memo
+was not independently traced. The WebAssembly test uses a Node browser-like
+environment; a full browser runtime test remains open.
+
+### PXA-037 — Zire 72 stalls after SD insertion; TX automation cannot launch Card Info
+
+**Priority: high. Evidence: reproduced; cause not yet established.** In native
+tests using the supplied initialized Palm TX and Zire 72 sessions and copies of
+existing SD images, the emulator accepted insertion but could not prepare the
+injected syscall to launch Card Info, even after automation reported ready.
+Six launch attempts spaced ten seconds apart also failed on each device.
+Both failures also occur in an isolated comparison build using the preceding MMC
+implementation, so they were not introduced by PXA-035 alone.
+Using the same newly saved Zire launcher session, the manual card screen also
+failed to open in a comparison build with the repository's original DMA and
+MMC implementations. That comparison used the rest of the repaired core, so
+it does not identify whether another change or an older defect is responsible.
+With the cards supplied at startup, the Zire again could not prepare the Card
+Info launch, while the TX did not become automation-ready before the timeout.
+An instrumented Zire run proceeded past SDIO detection and issued repeated
+single-block reads, but that trace alone does not show that the guest mounted
+the filesystem or reached its application event loop.
+After that activity, one CPU/register sample found the guest in its idle loop,
+with zero MMC blocks remaining, both mapped MMC DMA channels stopped and no
+pending interrupt at the sampled instant. This is a snapshot, not proof that
+the earlier DMA or interrupt sequence was correct.
+In a separate manual UI check, the TX opened Card Info and displayed the
+inserted card's capacity and application directory. On the Zire, the previous
+application stayed visible and did not respond to the tested Home and Files
+taps after insertion. The same behavior occurred from a clean launcher: after
+insertion, tapping Card Info left the launcher unchanged. These checks narrow
+the failure but do not establish its cause or validate all SD operations.
+An instrumented run showed the post-insertion pen-down and pen-up events reach
+the emulated WM9712 codec, and the guest changed codec pen-interrupt settings
+during the contact. The later Palm OS event and application-launch path has not
+been traced.
+This does not establish whether card initialization, guest execution, the
+injected-call readiness check, the selected images, or another component is
+responsible. Compare with a known-good baseline, trace the Zire card command/DMA
+sequence and guest execution, and verify reads and writes from the guest before
+marking SD support as working.
+
+### PXA-038 — A held physical key is lost on sleep-exit reset
+
+**Priority: high. Evidence: reproduced.** When a queued physical power-key
+press woke the processor, resetting the keypad controller cleared its matrix
+state even though the host had not released the key. The native test command's
+separate timed-key path already reapplied its held key; browser key events did
+not. This is a reproduced input-state discrepancy; the successful post-fix
+test in PXA-036 links it to the Voice Memo behavior, although the exact guest
+path has not been independently traced.
+
+**Repair status (2026-10-28):** Track physical key events and reapply keys still
+held when the PXA270 sleep-exit reset finishes. A regression exercises a held
+power key through sleep wake, reset, manual matrix scan, and subsequent
+release. A timed key release also leaves a simultaneous physical hold intact.
+
+### PXA-039 — Intermittent Zire 72 drag failure
+
+**Priority: medium. Evidence: reproduced.** During native device
+regressions, a drag was recorded as a stationary contact or a gesture was
+missing, while the other gestures completed. Other runs passed. The observed
+failures occurred while another emulator or build was running. It is not yet established whether this
+is guest touch sampling, event scheduling, the synthetic input driver, or host
+load. Trace the queued pen points and guest sampling on a failing run, and
+repeat against the browser and a real device before declaring touch reliable.
+
+### PXA-040 — Instruction-cache tags truncate upper virtual address bits
+
+**Priority: high. Evidence: reproduced during verification.** The cache index
+and line offset consume 22 address bits, leaving a 10-bit tag. Although the
+stored tag uses the appropriate type, the fetch path narrowed the calculated
+tag to `uint_fast8_t`. On the tested native platform this is eight bits, so
+cacheable addresses 1 GiB apart could return the same cached instruction even
+when their MMU mappings point to different physical code.
+
+**Repair status (2026-10-28):** The fetch temporary now uses the same
+`CACHE_TAG_TYPE` as the stored tag. A regression alternates between two
+cacheable virtual sections 1 GiB apart with distinct instruction words; it
+failed before the repair and passes afterward. This defect predates the repair
+pass and was exposed while reviewing the modified instruction-cache path.
+
+## Coverage ledger and remaining work
+
+This ledger is the boundary of the present check, not a list of areas certified as
+correct. “Sampled” means only the stated examples were tested; “reviewed” means
+source and selected manual sections were inspected. Every unchecked item remains
+open for a complete processor verification.
+
+The highest-priority remaining implementation work is:
+
+1. Extend DMA handshake and end-of-receive validation to the remaining peripherals,
+   descriptor modes and hardware timing (PXA-003, PXA-011–013 and PXA-035).
+2. Finish standby/sleep/reset power domains, GPIO holds, all wake sources and
+   clock/voltage transitions (PXA-016–018, PXA-022 and PXA-030).
+3. Investigate the SD-insertion failure, then implement USB client endpoint
+   transport, FIFO and DMA, and determine and model the missing peripheral
+   blocks required by the target boards (PXA-024/026/037).
+4. Replace the approximate performance monitor and RTC oscillator behavior with
+   validated models, and validate I2S shutdown and audio timing (PXA-015/023/025).
+5. Expand ROM, device, save-state, errata and real-hardware coverage in the ledger.
+
+| Area / manual chapter | What was checked | What is still required |
+| --- | --- | --- |
+| ARM/Thumb ARMv5TE core | ADD/ADC/SUB/SBC flags, conditions, CLZ, one ARM-to-Thumb transition; PXA-004/008 | Instruction decode/conditions, shifts and flags, multiplication/DSP/saturation, all Thumb operations, PC, banked registers, exceptions, SWP, load/store addressing, undefined/unpredictable cases; differential boundary tests |
+| XScale CP14/CP15, caches and TLB | ID, cache-type fields, A, PID, PMU and fetched instructions during MMU transitions; PXA-005–009/025/034 | All register encodings and privilege/CPAR, CPWAIT, TLB maintenance/lockdown, cache operations and self-modifying code, debugger/PMU, actual C0 identity and cache word |
+| MMU and memory aborts | Permission modes, warm-cache fetches, domain and coprocessor aborts; PXA-001/002 | Exhaust all section/large/small/tiny page formats, coarse/fine tables and AP subpages; translation/external abort timing, TLB invalidation and fault registers |
+| Wireless MMX CP0/CP1 | WOR, byte arithmetic, coprocessor aborts and snapshot/injected-call round trips; PXA-002/019 | Obtain Intel guide; validate **every** instruction form, signed/unsigned/saturating lanes, shifts, alignment, flags, control registers, CPAR, load/store aborts and context switching against hardware or a validated oracle |
+| DMA, chapter 5 | Memory copies and faults, compare/branch descriptors, UART and SSP requests and trailing-byte handling; PXA-003/010–013/031 | Exhaust all channels, descriptor combinations, widths and burst sizes, DALGN, request mapping, priority and bus errors; extend end-of-receive, save/restore and peripheral integrations and verify timing |
+| Timers/watchdog, chapter 22 | Base and extended matches, clocks, GPIO synchronization/output, SSP frame events, watchdog and snapshots; PXA-016–018 | Exhaust modes and rollover; validate frame timing and sync, add USB frame source, low-power clock behavior and real hardware timing |
+| Clocks/power/reset, chapters 3–4 | Mode-specific entry and wake, selected retention and sleep-exit reset, GPIO/RTC/keypad wake, watchdog cause/RTC trim retention and snapshots; PXA-018/020/022/030 | Exhaust reset classes and power domains, other wake sources and GPIO holds, oscillator/clock gating and voltage/frequency transitions |
+| RTC, chapter 21 | Counter, trim, calendar, stopwatch and periodic alarms, wake and snapshots; PXA-023 | Hardware oscillator precision, asynchronous writes, full alarm edge cases, suspend/resume policy, clock jumps and trim-delete timing |
+| Interrupt controller, chapter 25 | Source and CP6/MMIO entry points reviewed | Priority ordering, masks, IRQ/FIQ routing, all 40 sources, CP6 access, sleep/wake and restored pending levels |
+| GPIO/keypad/PWM, chapters 18, 23 and 24 | PWM restore, GPIO/keypad wake, both Palm matrix inputs and scan control; PXA-020–022/028/029/032 | Complete GPIO masks and alternate functions, PWM waveforms, keypad debounce/rotary timing and interrupts |
+| SSP/UART/I2C, chapters 8–10 | SSP widths and trailing DMA, request routing and ROR; UART DMA and receiver timeouts; PXA-011–014 | All register bits, enable/disable, clocking, FIFO levels, error/interrupt and DMA modes; all three ports and power-I2C; attached Palm peripherals |
+| AC97/I2S, chapters 13–14 | I2S TX threshold PXA-015; source reviewed | Full FIFO/status/interrupt/DMA behavior, rates, sample ordering, AC97 codec link, audio and mic paths |
+| LCD controller, chapter 7 | Integration and state path reviewed | Pixel formats, palette, overlays, DMA descriptors/branching, interrupts, timing, frame buffer and snapshot |
+| MMC/SDIO, chapter 15 | DMA request deassertion and stale snapshot repair; integration and state path reviewed; PXA-035/037 | Investigate Card Info failure after insertion; command/response and data paths, FIFO thresholds and remaining DMA behavior, card states/errors, SDIO interrupts and hotplug, restore |
+| USB client/host and OTG, chapters 12 and 20 | UDC register snapshots and guest-safe FIFO fallback; host model absent; PXA-024/026 | Endpoint control/data, setup/packets, interrupts, DMA and transport; USB host/OTG functionality and policy |
+| Camera/Quick Capture, chapter 27 | Active frame and sensor snapshots, scheduled frame continuation | Formats, FIFO, frame timing, sensor control/I2C, DMA, errors/interrupts and real camera integration |
+| Memory controller/internal SRAM, chapters 4 and 6 | IMC register snapshot and memory-controller source | Reset values/masks, chip selects and remapping, SRAM retention, timing and sleep behavior |
+| FICP, Memory Stick, USIM, MSL, chapters 11, 16, 17 and 19 | No models registered in PXA270 construction; PXA-026 | Determine board relevance and supported scope; add register/device tests for any supported feature |
+| JTAG/debug, chapter 26 | ID distinction and CP14 stubs reviewed | Debug registers, breakpoints and JTAG protocol; define supported scope |
+| Physical boards and cycle accuracy | Palm TX/Zire 72 cold boots, initialized-ROM regressions and physical-key sleep/wake tested; PXA-039 | Investigate intermittent Zire drag; verify actual chip stepping, clock and remaining pin wiring, real hardware traces and timing; emulator counts instructions rather than modeling the XScale pipeline cycle by cycle |
+| Persistence and injected calls | CPU WMMX, PWM and PXA270 peripheral omissions; PXA-019–021 | Full snapshot round-trips at active I/O boundaries, all IRQ/DMA line restoration, old versions, injected-call preservation and reset interaction |
+| Errata | Correct Intel specification update identified | Check every applicable C0 erratum against the intended emulation policy and document workarounds |
+
+Suggested repair order: prevent host hangs/crashes and fix MMU permissions; correct
+CPU flags, identification and alignment; repair state persistence; fix DMA, UART,
+SSP, timer and RTC behavior; then complete the remaining peripheral and hardware
+coverage. For each repair, turn the relevant diagnostic into an assertion-based
+regression test and rerun the existing suite. A complete accuracy claim requires
+closing the ledger, the processor-specific Wireless MMX reference gap, and the
+hardware/stepping checks above.

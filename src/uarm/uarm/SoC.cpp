@@ -90,6 +90,7 @@ void SoC::Sleep() {
 
     sleeping = true;
     cpuSetSleeping(cpu);
+    OnEnteredSleep();
 
     // sleepAtTime = scheduler->GetTime();
     // printf("sleep\n");
@@ -104,6 +105,15 @@ void SoC::Wakeup(uint8_t wakeupSource) {
 
     // printf("wakeupt after %llu nsec from %u\n", scheduler->GetTime() - sleepAtTime,
     //        (int)wakeupSource);
+}
+
+void SoC::WakeupFromInterrupt(uint8_t wakeupSource, bool idleWakeEnabled) {
+    if (!sleeping) return;
+    if (MayWakeFromInterrupt()) {
+        if (idleWakeEnabled) Wakeup(wakeupSource);
+    } else {
+        OnInterruptWhileSleeping(wakeupSource);
+    }
 }
 
 void SoC::SetAudioQueue(struct AudioQueue *audioQueue) {

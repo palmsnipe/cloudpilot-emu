@@ -10,4 +10,10 @@ struct Pxa270wmmx;
 
 struct Pxa270wmmx* pxa270wmmxInit(struct ArmCpu* cpu);
 
+template <typename T>
+void pxa270wmmxSave(struct Pxa270wmmx* wmmx, T& savestate);
+
+template <typename T>
+void pxa270wmmxLoad(struct Pxa270wmmx* wmmx, T& loader);
+
 #endif

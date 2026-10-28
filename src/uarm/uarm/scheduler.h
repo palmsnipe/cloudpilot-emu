@@ -27,6 +27,9 @@ class Scheduler {
     explicit Scheduler(T& dispatchDelegate);
 
     void ScheduleTask(uint32_t taskType, uint64_t period, uint32_t batchTicks);
+    void ScheduleTaskFrequency(uint32_t taskType, uint32_t frequency, uint32_t batchTicks);
+    void EnsureTaskFrequency(uint32_t taskType, uint32_t frequency);
+    void EnsureTaskPeriod(uint32_t taskType, uint64_t period, uint32_t batchTicks);
     void RescheduleTask(uint32_t taskType, uint32_t batchTicks);
     void RescheduleTaskAtLeast(uint32_t taskType, uint32_t batchTicks);
     inline void UnscheduleTask(uint32_t taskType);
@@ -36,6 +39,7 @@ class Scheduler {
     void Advance(uint64_t cycles, uint64_t cyclesPerSecond);
 
     uint64_t GetTime() const;
+    void StopAfterCurrentTask() { stopAfterCurrentTask = true; }
 
     template <typename U>
     void Save(U& savestate);
@@ -47,12 +51,12 @@ class Scheduler {
     inline void RescheduleTaskImpl(uint32_t taskType, uint32_t batchTicks);
 
     template <typename U>
-    void DoSaveLoad(U& ChunkHelper);
+    void DoSaveLoad(U& ChunkHelper, uint32_t version);
 
    private:
     static constexpr int32_t SCHEDULER_TASK_MAX = SCHEDULER_TASK_AUX_3;
     static constexpr int32_t SCHEDULER_TASK_NONE = 0xff;
-    static constexpr uint32_t SAVESTATE_VERSION = 0;
+    static constexpr uint32_t SAVESTATE_VERSION = 2;
 
     struct Task {
         uint32_t batchedTicks{0};
@@ -60,6 +64,9 @@ class Scheduler {
         uint64_t period{0};
         uint64_t lastUpdate{0};
         uint64_t nextUpdate{0};
+        uint32_t frequency{0};
+        uint32_t phase{0};
+        uint32_t nextPhase{0};
     };
 
    private:
@@ -73,7 +80,12 @@ class Scheduler {
     uint32_t* queue{&queueBuffer[1]};
 
     uint64_t accTime{0};
+    // Fraction of a nanosecond accumulated while converting CPU cycles to time.
+    // Its denominator is the CPU frequency used for the most recent advance.
+    uint64_t cycleTimeRemainder{0};
+    uint64_t cycleTimeFrequency{0};
     uint64_t nextUpdate{1_sec};
+    bool stopAfterCurrentTask{false};
 };
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -90,10 +102,42 @@ void Scheduler<T>::ScheduleTask(uint32_t taskType, uint64_t period, uint32_t bat
     Task& task{tasks[taskType]};
 
     task.period = period;
+    task.frequency = task.phase = task.nextPhase = 0;
     task.lastUpdate = accTime;
     task.batchedTicks = 0;
 
     RescheduleTask(taskType, batchTicks);
+}
+
+template <typename T>
+void Scheduler<T>::ScheduleTaskFrequency(uint32_t taskType, uint32_t frequency,
+                                         uint32_t batchTicks) {
+    if (!frequency || frequency > 1_sec) ERR("invalid task frequency");
+    Task& task = tasks[taskType];
+    task.period = 1_sec / frequency;
+    task.frequency = frequency;
+    task.phase = task.nextPhase = 0;
+    task.lastUpdate = task.nextUpdate = accTime;
+    task.batchedTicks = 0;
+    RescheduleTask(taskType, batchTicks);
+}
+
+template <typename T>
+void Scheduler<T>::EnsureTaskFrequency(uint32_t taskType, uint32_t frequency) {
+    Task& task = tasks[taskType];
+    if (task.frequency == frequency) return;
+    if (!frequency || frequency > 1_sec) ERR("invalid task frequency");
+    task.period = 1_sec / frequency;
+    task.frequency = frequency;
+    task.phase = task.nextPhase = 0;
+    if (task.batchedTicks) RescheduleTask(taskType, task.batchedTicks);
+}
+
+template <typename T>
+void Scheduler<T>::EnsureTaskPeriod(uint32_t taskType, uint64_t period, uint32_t batchTicks) {
+    const Task& task = tasks[taskType];
+    if (task.period != period || task.frequency || !task.batchedTicks)
+        ScheduleTask(taskType, period, batchTicks);
 }
 
 template <typename T>
@@ -114,17 +158,41 @@ void Scheduler<T>::RescheduleTaskImpl(uint32_t taskType, uint32_t batchTicks) {
     Task& task{tasks[taskType]};
 
     if constexpr (atLeast) {
-        const uint64_t accumulatedTicks = (accTime - task.lastUpdate) / task.period;
+        uint64_t accumulatedTicks;
+        if (task.frequency) {
+            const __uint128_t scaled = (__uint128_t)(accTime - task.lastUpdate) * task.frequency;
+            accumulatedTicks = scaled > task.phase ? (scaled - task.phase) / 1_sec : 0;
+        } else {
+            accumulatedTicks = (accTime - task.lastUpdate) / task.period;
+        }
+        if (accumulatedTicks > UINT32_MAX) accumulatedTicks = UINT32_MAX;
         if (accumulatedTicks > batchTicks) batchTicks = accumulatedTicks;
     }
 
     if (task.batchedTicks == 0) {
-        task.lastUpdate =
-            ((accTime - task.nextUpdate) / task.period) * task.period + task.nextUpdate;
+        if (task.frequency) {
+            const __uint128_t scaled = (__uint128_t)(accTime - task.lastUpdate) * task.frequency;
+            const uint64_t ticks = scaled > task.phase ? (scaled - task.phase) / 1_sec : 0;
+            const __uint128_t fractional = (__uint128_t)ticks * (1_sec % task.frequency) + task.phase;
+            task.lastUpdate += ticks * task.period + fractional / task.frequency;
+            task.phase = fractional % task.frequency;
+        } else {
+            task.lastUpdate =
+                ((accTime - task.nextUpdate) / task.period) * task.period + task.nextUpdate;
+        }
     }
 
     task.batchedTicks = batchTicks;
-    uint64_t nextUpdate = task.nextUpdate = task.lastUpdate + batchTicks * task.period;
+    uint64_t nextUpdate;
+    if (task.frequency) {
+        const uint64_t fractional = (uint64_t)batchTicks * (1_sec % task.frequency) + task.phase;
+        task.nextPhase = fractional % task.frequency;
+        nextUpdate = task.lastUpdate + (uint64_t)batchTicks * task.period +
+                     fractional / task.frequency + (task.nextPhase != 0);
+    } else {
+        nextUpdate = task.lastUpdate + (uint64_t)batchTicks * task.period;
+    }
+    task.nextUpdate = nextUpdate;
 
     int32_t idx = -1;
     bool inserted = false;
@@ -175,12 +243,44 @@ void Scheduler<T>::UnscheduleTask(uint32_t taskType) {
 
 template <typename T>
 uint64_t Scheduler<T>::CyclesToNextUpdate(uint64_t cyclesPerSecond) {
-    return ((nextUpdate - accTime) * cyclesPerSecond) / 1_sec + 1;
+    if (!cyclesPerSecond) ERR("invalid CPU frequency");
+    if (nextUpdate <= accTime) return 1;
+
+    const uint64_t remainder = cycleTimeFrequency == cyclesPerSecond
+                                   ? cycleTimeRemainder
+                                   : (cycleTimeFrequency
+                                          ? (__uint128_t)cycleTimeRemainder * cyclesPerSecond /
+                                                cycleTimeFrequency
+                                          : 0);
+    const uint64_t delta = nextUpdate - accTime;
+    if (delta <= UINT64_MAX / cyclesPerSecond) {
+        const uint64_t remaining = delta * cyclesPerSecond - remainder;
+        const uint64_t cycles = remaining / 1_sec + (remaining % 1_sec != 0);
+        return cycles ? cycles : 1;
+    }
+    const __uint128_t remaining =
+        (__uint128_t)delta * cyclesPerSecond - remainder;
+    const __uint128_t cycles = (remaining + 1_sec - 1) / 1_sec;
+    return cycles > UINT64_MAX ? UINT64_MAX : (cycles ? (uint64_t)cycles : 1);
 }
 
 template <typename T>
 void Scheduler<T>::Advance(uint64_t cycles, uint64_t cyclesPerSecond) {
-    accTime += ((cycles * 1_sec) / cyclesPerSecond);
+    if (!cyclesPerSecond) ERR("invalid CPU frequency");
+    if (cycleTimeFrequency && cycleTimeFrequency != cyclesPerSecond) {
+        cycleTimeRemainder = (__uint128_t)cycleTimeRemainder * cyclesPerSecond /
+                             cycleTimeFrequency;
+    }
+    cycleTimeFrequency = cyclesPerSecond;
+    if (cycles <= (UINT64_MAX - cycleTimeRemainder) / 1_sec) {
+        const uint64_t elapsed = cycles * 1_sec + cycleTimeRemainder;
+        accTime += elapsed / cyclesPerSecond;
+        cycleTimeRemainder = elapsed % cyclesPerSecond;
+    } else {
+        const __uint128_t elapsed = (__uint128_t)cycles * 1_sec + cycleTimeRemainder;
+        accTime += elapsed / cyclesPerSecond;
+        cycleTimeRemainder = elapsed % cyclesPerSecond;
+    }
     if (accTime < nextUpdate) return;
 
     while (true) {
@@ -192,9 +292,14 @@ void Scheduler<T>::Advance(uint64_t cycles, uint64_t cyclesPerSecond) {
         if (task.nextUpdate > accTime) break;
 
         const uint32_t batchTicks = dispatchDelegate.DispatchTicks(taskType, task.batchedTicks);
-        task.lastUpdate += task.batchedTicks * task.period;
+        task.lastUpdate = task.nextUpdate - (task.frequency && task.nextPhase ? 1 : 0);
+        if (task.frequency) task.phase = task.nextPhase;
 
         RescheduleTaskImpl<false>(taskType, batchTicks);
+        if (stopAfterCurrentTask) {
+            stopAfterCurrentTask = false;
+            break;
+        }
     }
 
     UpdateNextUpdate();
@@ -221,23 +326,24 @@ void Scheduler<T>::Save(U& savestate) {
     if (!chunk) ERR("unable to allocate chunk");
 
     SaveChunkHelper helper(*chunk);
-    DoSaveLoad(helper);
+    DoSaveLoad(helper, SAVESTATE_VERSION);
 }
 
 template <typename T>
 void Scheduler<T>::Load(SavestateLoader<ChunkType>& loader) {
-    Chunk* chunk = loader.GetChunkOrFail(ChunkType::scheduler, SAVESTATE_VERSION, "scheduler");
+    uint32_t version;
+    Chunk* chunk = loader.GetChunkOrFail(ChunkType::scheduler, SAVESTATE_VERSION, "scheduler", version);
     if (!chunk) return;
 
     LoadChunkHelper helper(*chunk);
-    DoSaveLoad(helper);
+    DoSaveLoad(helper, version);
 
     UpdateNextUpdate();
 }
 
 template <typename T>
 template <typename U>
-void Scheduler<T>::DoSaveLoad(U& chunkHelper) {
+void Scheduler<T>::DoSaveLoad(U& chunkHelper, uint32_t version) {
     for (size_t i = 0; i <= SCHEDULER_TASK_MAX; i++) {
         Task& task(tasks[i]);
 
@@ -249,6 +355,16 @@ void Scheduler<T>::DoSaveLoad(U& chunkHelper) {
     }
 
     chunkHelper.Do32(queue[-1]).Do64(accTime);
+    for (auto& task : tasks) {
+        if (version > 0)
+            chunkHelper.Do32(task.frequency).Do32(task.phase).Do32(task.nextPhase);
+        else
+            task.frequency = task.phase = task.nextPhase = 0;
+    }
+    if (version >= 2)
+        chunkHelper.Do64(cycleTimeRemainder).Do64(cycleTimeFrequency);
+    else
+        cycleTimeRemainder = cycleTimeFrequency = 0;
 }
 
 #endif  // _SCHEDULER_H_

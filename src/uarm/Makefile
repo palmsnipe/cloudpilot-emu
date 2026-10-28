@@ -151,6 +151,11 @@ SOURCE_CXX_TEST =						\
 	$(SOURCE_CXX)						\
 	web/uarm.cpp \
 	test/scheduler.cpp 					\
+	test/pxa270_mmu.cpp 				\
+	test/pxa270_dma.cpp 				\
+	test/pxa270_cpu.cpp 				\
+	test/pxa270_state.cpp 				\
+	test/pxa270_soc.cpp 				\
 	test/queue.cpp						\
 	test/vsd.cpp \
 	test/palm_pxa_touch.cpp \

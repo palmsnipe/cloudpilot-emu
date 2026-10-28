@@ -19,7 +19,7 @@
 #define REG_CR 3   // command
 #define REG_CSR 4  // status
 
-#define SAVESTATE_VERSION 0
+#define SAVESTATE_VERSION 1
 
 struct PxaDmaChannel {
     uint32_t DAR;  // descriptor address register
@@ -48,45 +48,89 @@ struct PxaDma {
     uint32_t DINT;
     struct PxaDmaChannel channels[32];
     uint8_t CMR[75];  // channel map registers	[  we store lower 8 bits only :-)  ]
-    bool mmcReq[2];
+    // Request lines are level-sensitive and exist independently of DRCMR.
+    bool requests[75];
+    PxaDmaPeripheral peripherals[75];  // wiring, not guest state
 
     template <typename T>
-    void DoSaveLoad(T& chunkHelper) {
+    void DoSaveLoad(T& chunkHelper, uint32_t version) {
         chunkHelper.Do32(dalgn).Do32(dpcsr).Do32(DINT).DoBuffer(CMR, sizeof(CMR));
 
         for (size_t i = 0; i < 32; i++) channels[i].DoSaveLoad(chunkHelper);
+        if (version > 0) chunkHelper.DoBuffer(requests, sizeof(requests));
     }
 };
 
 static void pxaDmaPrvChannelIrqRecalc(struct PxaDma* dma, uint_fast8_t channel) {
-    dma->DINT &= ~(1 << channel);
+    dma->DINT &= ~(1u << channel);
 
     if (dma->channels[channel].CSR & 0x20000000ul) {  // stop irq enabled?
 
         if (dma->channels[channel].CSR & 0x8) {  // channel in stoped state
 
-            dma->DINT |= 1 << channel;
+            dma->DINT |= 1u << channel;
         }
     }
     if (dma->channels[channel].CSR & 4) {  // endintr requested and on?
 
-        dma->DINT |= 1 << channel;
+        dma->DINT |= 1u << channel;
     }
     if (dma->channels[channel].CSR & 2) {  // startintr requested and on?
 
-        dma->DINT |= 1 << channel;
+        dma->DINT |= 1u << channel;
     }
     if (dma->channels[channel].CSR & 1) {  // busints on?
 
-        dma->DINT |= 1 << channel;
+        dma->DINT |= 1u << channel;
     }
     if ((dma->channels[channel].CSR & 0x00800010ul) == 0x00800010ul) {
         // A peripheral request made after the channel stopped raises an
         // interrupt when RASIRQEN is enabled.
-        dma->DINT |= 1 << channel;
+        dma->DINT |= 1u << channel;
     }
+    if ((dma->channels[channel].CSR & 0x10000200u) == 0x10000200u)
+        dma->DINT |= 1u << channel;
 
     pxaIcInt(dma->ic, PXA_I_DMA, !!dma->DINT);
+}
+
+static PxaDmaPeripheral* pxaDmaPrvPeripheral(struct PxaDma* dma, uint_fast8_t channel,
+                                             uint32_t address, bool receive) {
+    for (unsigned request = 0; request < sizeof(dma->CMR); ++request) {
+        const uint8_t mapping = dma->CMR[request];
+        auto& peripheral = dma->peripherals[request];
+        if ((mapping & 0x80) && (mapping & 0x1f) == channel &&
+            peripheral.address == address &&
+            (receive ? peripheral.read != nullptr : peripheral.write != nullptr))
+            return &peripheral;
+    }
+    return nullptr;
+}
+
+static bool pxaDmaPrvReadBytes(PxaDma* dma, uint32_t address, uint32_t count, uint32_t& value) {
+    value = 0;
+    for (uint32_t offset = 0; offset < count;) {
+        const uint32_t remaining = count - offset;
+        const uint32_t piece = remaining >= 4 && !((address + offset) & 3) ? 4 :
+                               remaining >= 2 && !((address + offset) & 1) ? 2 : 1;
+        uint32_t part = 0;
+        if (!memAccess(dma->mem, address + offset, piece, false, &part)) return false;
+        value |= part << (8 * offset);
+        offset += piece;
+    }
+    return true;
+}
+
+static bool pxaDmaPrvWriteBytes(PxaDma* dma, uint32_t address, uint32_t count, uint32_t value) {
+    for (uint32_t offset = 0; offset < count;) {
+        const uint32_t remaining = count - offset;
+        const uint32_t piece = remaining >= 4 && !((address + offset) & 3) ? 4 :
+                               remaining >= 2 && !((address + offset) & 1) ? 2 : 1;
+        uint32_t part = value >> (8 * offset);
+        if (!memAccess(dma->mem, address + offset, piece, true, &part)) return false;
+        offset += piece;
+    }
+    return true;
 }
 
 static void pxaDmaPrvChannelStop(struct PxaDma* dma, struct PxaDmaChannel* ch) {
@@ -107,15 +151,24 @@ static bool pxaDmaPrvChannelRunning(struct PxaDma* dma, struct PxaDmaChannel* ch
     return pxaDmaPrvChannelRunningByCsrVal(ch->CSR);
 }
 
-static void pxaDmaPrvMmcReqRecalc(struct PxaDma* dma, uint_fast8_t channel) {
+static void pxaDmaPrvRequestRecalc(struct PxaDma* dma, uint_fast8_t channel) {
     bool requested = false;
 
-    for (uint_fast8_t i = 0; i < 2; ++i) {
-        const uint8_t mapping = dma->CMR[DMA_CMR_MMC_RX + i];
-        requested |= dma->mmcReq[i] && (mapping & 0x80) && (mapping & 0x1f) == channel;
+    for (uint_fast8_t i = 0; i < sizeof(dma->CMR); ++i) {
+        const uint8_t mapping = dma->CMR[i];
+        requested |= dma->requests[i] && (mapping & 0x80) && (mapping & 0x1f) == channel;
     }
 
-    if (requested) dma->channels[channel].CSR |= 0x100;
+    auto* ch = &dma->channels[channel];
+    if (requested) {
+        ch->CSR |= 0x100;
+        if (!pxaDmaPrvChannelRunning(dma, ch) && !(ch->CSR & 0x10)) {
+            ch->CSR |= 0x10;
+            pxaDmaPrvChannelIrqRecalc(dma, channel);
+        }
+    } else {
+        ch->CSR &= ~0x100;
+    }
 }
 
 static void pxaDmaPrvChannelDescrFetch(
@@ -138,8 +191,11 @@ static void pxaDmaPrvChannelDescrFetch(
         pxaDmaPrvChannelStop(dma, ch);
     } else {
         ch->DAR = nextD;
-        ch->SAR = nextS & ~0x03;
-        ch->TAR = nextT & ~0x03;
+        const uint32_t mask = (dma->dalgn & (1u << (ch - dma->channels))) ? ~0u : ~0x03u;
+        ch->SAR = nextS & mask;
+        // In compare-immediate mode the target field is data, not an
+        // address, and its low bits must not be aligned away.
+        ch->TAR = (nextC & 0x02800000u) == 0x02800000u ? nextT : nextT & mask;
         ch->CR = nextC;
 
         if (nextC & 0x00400000ul)  // start irq requested?
@@ -159,10 +215,23 @@ static bool pxaDmaPrvChannelCheckForEnd(
     if (!pxaDmaPrvChannelRunning(dma, ch))  // stopped? not much to do...
         return false;
 
-    if (!(ch->CR & 0x1fff)) {
+    const bool compare = (ch->CR & 0x02000000u) != 0;
+    if (compare || !(ch->CR & 0x1fff)) {
+        if (compare) {
+            uint32_t source = 0, target = ch->TAR;
+            if (!memAccess(dma->mem, ch->SAR, 4, false, &source) ||
+                (!(ch->CR & 0x00800000u) &&
+                 !memAccess(dma->mem, ch->TAR, 4, false, &target))) {
+                ch->CSR |= 1;
+                pxaDmaPrvChannelStop(dma, ch);
+                return true;
+            }
+            if (source == target) ch->CSR |= 0x400;
+            else ch->CSR &= ~0x400u;
+        }
         // fprintf(stderr, "channel %u ran out of data\n", channel);
 
-        if (ch->CR & 0x00200000ul) {  // end irq requested?
+        if (!compare && (ch->CR & 0x00200000ul)) {  // end irq requested?
 
             ch->CSR |= 4;
             irqUpdate = true;
@@ -172,11 +241,19 @@ static bool pxaDmaPrvChannelCheckForEnd(
 
             // fprintf(stderr, "end cause no descr\n");
             pxaDmaPrvChannelStop(dma, ch);
+            if (ch->CR & 0x20000000u) {
+                auto* peripheral = pxaDmaPrvPeripheral(dma, channel, ch->SAR, true);
+                if (peripheral && peripheral->endOfChain) peripheral->endOfChain(peripheral->context);
+            }
             irqUpdate = true;
         } else if (ch->DAR & 1) {  // no more descriptors?
 
             // fprintf(stderr, "end cause DAR\n");
             pxaDmaPrvChannelStop(dma, ch);
+            if (ch->CR & 0x20000000u) {
+                auto* peripheral = pxaDmaPrvPeripheral(dma, channel, ch->SAR, true);
+                if (peripheral && peripheral->endOfChain) peripheral->endOfChain(peripheral->context);
+            }
             irqUpdate = true;
         } else {  // fetch next descriptor
 
@@ -189,6 +266,31 @@ static bool pxaDmaPrvChannelCheckForEnd(
     return irqUpdate;
 }
 
+static bool pxaDmaPrvHandleEndOfReceive(PxaDma* dma, uint_fast8_t channel) {
+    auto* ch = &dma->channels[channel];
+    ch->CSR |= 0x200;
+    if (!(ch->CSR & 0x40000000u)) {
+        if (ch->CSR & 0x04000000u) { // EORSTOPEN takes priority over EORJMPEN.
+            if (!(ch->CR & 0x1fff) && (ch->CR & 0x00200000u)) ch->CSR |= 4;
+            pxaDmaPrvChannelStop(dma, ch);
+            return true;
+        }
+        if (ch->CSR & 0x08000000u) {
+            if (!(ch->CR & 0x1fff) && (ch->CR & 0x00200000u)) ch->CSR |= 4;
+            if (ch->DAR & 1) {
+                pxaDmaPrvChannelStop(dma, ch);
+                auto* peripheral = pxaDmaPrvPeripheral(dma, channel, ch->SAR, true);
+                if (peripheral && peripheral->endOfChain) peripheral->endOfChain(peripheral->context);
+            } else {
+                pxaDmaPrvChannelDescrFetch(dma, ch);
+            }
+            return true;
+        }
+    }
+    if (!(ch->CR & 0x1fff)) pxaDmaPrvChannelCheckForEnd(dma, channel);
+    return true;
+}
+
 static bool pxaDmaPrvChannelDoBurst(
     struct PxaDma* dma, uint_fast8_t channel)  // return true if irq need updating after what we did
 {
@@ -196,45 +298,80 @@ static bool pxaDmaPrvChannelDoBurst(
     const uint32_t width = (ch->CR >> 14) & 3;
     const bool quickCaptureFifo =
         ch->SAR == 0x50000028 || ch->SAR == 0x50000030 || ch->SAR == 0x50000038;
+    // WIDTH=0 is the documented memory-to-memory/internal-bus mode.  For
+    // memory, select naturally aligned pieces and handle a trailing byte count.
+    // Quick Capture FIFO accesses must remain word-sized.
     uint32_t each = width ? 1u << (width - 1) : (quickCaptureFifo ? 4u : 0u);
     uint32_t num = 4 << ((ch->CR >> 16) & 3);
+    auto* sourcePeripheral = (ch->CR & 0x20000000u)
+                                 ? pxaDmaPrvPeripheral(dma, channel, ch->SAR, true) : nullptr;
+    auto* targetPeripheral = (ch->CR & 0x10000000u)
+                                 ? pxaDmaPrvPeripheral(dma, channel, ch->TAR, false) : nullptr;
 
-    if (!each) {
+    // we never transfer more than there is left
+    if (num > (ch->CR & 0x1fff)) num = ch->CR & 0x1fff;
+
+    if (each && num % each && !sourcePeripheral && !targetPeripheral) {
+
+        fprintf(stderr, "cannot xfer %u bytes using %u-byte piece. Halting\n", (unsigned)num,
+                (unsigned)each);
         ch->CSR |= 1;
         pxaDmaPrvChannelStop(dma, ch);
         return true;
     }
 
-    // we never transfer more than there is left
-    if (num > (ch->CR & 0x1fff)) num = ch->CR & 0x1fff;
-
-    if (num % each) {  // xfer size not multiple of xfer item sz?
-
-        fprintf(stderr, "cannot xfer %u bytes using %u-byte piece. Halting\n", (unsigned)num,
-                (unsigned)each);
-        uarmAbort();
-    }
-
-    num /= each;  // convert from bytes to transfers
-
     // fprintf(stderr, "dma ch %u burst, %u bytes left before it\n", channel, ch->CR & 0x1fff);
 
-    while (num--) {
+    while (num) {
         uint32_t src = ch->SAR;
         uint32_t dst = ch->TAR;
-        uint32_t t;
+        uint32_t t = 0;
+        uint32_t transferSize = each;
+        bool endOfReceive = false;
+        if (transferSize > num) transferSize = num;
+        if (!transferSize) {
+            if (num >= 4 && !((src | dst) & 3))
+                transferSize = 4;
+            else if (num >= 2 && !((src | dst) & 1))
+                transferSize = 2;
+            else
+                transferSize = 1;
+        }
 
-        if (!memAccess(dma->mem, src, each, false, &t) ||
-            !memAccess(dma->mem, dst, each, true, &t)) {
+        uint32_t validBytes = transferSize;
+        bool ok;
+        if (sourcePeripheral) {
+            ok = sourcePeripheral->read(sourcePeripheral->context, transferSize, &t,
+                                        &validBytes, &endOfReceive);
+            if (ok && validBytes > transferSize) ok = false;
+            if (ok && validBytes) ok = pxaDmaPrvWriteBytes(dma, dst, validBytes, t);
+        } else if (targetPeripheral) {
+            ok = pxaDmaPrvReadBytes(dma, src, transferSize, t) &&
+                 targetPeripheral->write(targetPeripheral->context, t, transferSize);
+        } else if (!(ch->CR & 0x30000000u)) {
+            ok = pxaDmaPrvReadBytes(dma, src, transferSize, t) &&
+                 pxaDmaPrvWriteBytes(dma, dst, transferSize, t);
+        } else {
+            ok = memAccess(dma->mem, src, transferSize, false, &t) &&
+                 memAccess(dma->mem, dst, transferSize, true, &t);
+        }
+        if (!ok) {
             fprintf(stderr, "DMA xfer bus error\n");
             dma->channels[channel].CSR |= 1;  // signl bus error, not running
             pxaDmaPrvChannelStop(dma, ch);
             return true;
         }
 
-        if (ch->CR & 0x80000000ul) ch->SAR += each;
-        if (ch->CR & 0x40000000ul) ch->TAR += each;
-        ch->CR -= each;
+        if (validBytes == 0) {
+            // SSP can signal end-of-receive after its FIFO has already drained.
+            if (endOfReceive) return pxaDmaPrvHandleEndOfReceive(dma, channel);
+            break;
+        }
+        if (ch->CR & 0x80000000ul) ch->SAR += validBytes;
+        if (ch->CR & 0x40000000ul) ch->TAR += validBytes;
+        ch->CR -= validBytes;
+        num -= validBytes;
+        if (endOfReceive) return pxaDmaPrvHandleEndOfReceive(dma, channel);
     }
 
     // check for end
@@ -248,12 +385,18 @@ static void pxaDmaPrvChannelActIfNeeded(struct PxaDma* dma, uint_fast8_t channel
     if (!pxaDmaPrvChannelRunning(dma, ch))  // stopped? not much to do...
         return;
 
-    // check for end
-    if (pxaDmaPrvChannelCheckForEnd(dma, channel)) irqUpdate = true;
+    // Empty and compare descriptors do not wait for a peripheral request.
+    // Bound chains of such descriptors just like data bursts.
+    unsigned descriptorsRemaining = 256;
+    while (descriptorsRemaining-- && pxaDmaPrvChannelRunning(dma, ch) &&
+           ((ch->CR & 0x02000000u) || !(ch->CR & 0x1fff))) {
+        if (pxaDmaPrvChannelCheckForEnd(dma, channel)) irqUpdate = true;
+    }
 
     // CSR.8 might change from above call, so this cannot be removed despite the earlier check
 
-    if (pxaDmaPrvChannelRunning(dma, ch)) {  // if we are running, get working...
+    if (pxaDmaPrvChannelRunning(dma, ch) && !(ch->CR & 0x02000000u) &&
+        (ch->CR & 0x1fff)) {  // if we are running, get working...
 
         // check for work
         if (ch->CSR & 0x100)  // request?
@@ -266,10 +409,14 @@ static void pxaDmaPrvChannelActIfNeeded(struct PxaDma* dma, uint_fast8_t channel
         }
 
         if (doWork) {
+            // A descriptor chain may intentionally form a ring.  Bound the work
+            // per scheduler invocation so it cannot monopolize the emulator.
+            unsigned burstsRemaining = 256;
             do {
                 if (pxaDmaPrvChannelDoBurst(dma, channel)) irqUpdate = true;
 
-            } while ((ch->CR & 0x1fff) && !justOne);
+            } while (--burstsRemaining && (ch->CR & 0x1fff) && !(ch->CR & 0x02000000u) && !justOne &&
+                     pxaDmaPrvChannelRunning(dma, ch));
         }
     }
 
@@ -292,6 +439,12 @@ static void pxaDmaPrvChannelMaybeStart(struct PxaDma* dma, struct PxaDmaChannel*
 
             pxaDmaPrvChannelDescrFetch(dma, ch);
         }
+        if (pxaDmaPrvChannelRunning(dma, ch)) {
+            auto* peripheral = (ch->CR & 0x20000000u)
+                                   ? pxaDmaPrvPeripheral(dma, ch - dma->channels, ch->SAR, true)
+                                   : nullptr;
+            if (peripheral && peripheral->start) peripheral->start(peripheral->context);
+        }
     }
 }
 
@@ -310,11 +463,11 @@ static bool pxaDmaPrvChannelRegWrite(struct PxaDma* dma, uint_fast8_t channel, u
     } else if (reg == REG_SAR) {
         if (ch->CSR & 0x40000000ul) checkForStart = true;
         ch->dsAddrWriten = true;
-        ch->SAR = val & ~0x03;
+        ch->SAR = val & ((dma->dalgn & (1u << channel)) ? ~0u : ~0x03u);
     } else if (reg == REG_TAR) {
         if (ch->CSR & 0x40000000ul) checkForStart = true;
         ch->dtAddrWriten = true;
-        ch->TAR = val & ~0x03;
+        ch->TAR = val & ((dma->dalgn & (1u << channel)) ? ~0u : ~0x03u);
     } else if (reg == REG_CR) {
         if (ch->CSR & 0x40000000ul) checkForStart = true;
         ch->dcmdAddrWritten = true;
@@ -401,38 +554,18 @@ static bool pxaDmaPrvChannelRegRead(struct PxaDma* dma, uint_fast8_t channel, ui
 void pxaDmaExternalReq(struct PxaDma* dma, uint_fast8_t chNum, bool requested) {
     if (chNum >= sizeof(dma->CMR)) return;
 
-    if (chNum == DMA_CMR_MMC_RX || chNum == DMA_CMR_MMC_TX)
-        dma->mmcReq[chNum - DMA_CMR_MMC_RX] = requested;
+    dma->requests[chNum] = requested;
+    const uint8_t cfg = dma->CMR[chNum];
+    if (cfg & 0x80) pxaDmaPrvRequestRecalc(dma, cfg & 0x1f);
+}
 
-    uint32_t cfg = dma->CMR[chNum];
-
-    if (cfg & 0x80) {
-        const uint_fast8_t channel = cfg & 0x1f;
-        struct PxaDmaChannel* ch = &dma->channels[channel];
-
-        if (!requested) {
-            ch->CSR &= ~0x100;
-        } else {
-            ch->CSR |= 0x100;
-
-            // PXA270 latches RASIntr whenever a mapped peripheral requests
-            // service after its channel has stopped. The status bit is
-            // independent of RASIRQEN and remains set until software clears it.
-            if (!pxaDmaPrvChannelRunning(dma, ch) && !(ch->CSR & 0x10)) {
-                ch->CSR |= 0x10;
-                pxaDmaPrvChannelIrqRecalc(dma, channel);
-            }
-        }
-    }
+void pxaDmaSetPeripheral(struct PxaDma* dma, uint_fast8_t request,
+                         const struct PxaDmaPeripheral& peripheral) {
+    if (request < sizeof(dma->CMR)) dma->peripherals[request] = peripheral;
 }
 
 void pxaDmaPeriodic(struct PxaDma* dma) {
     uint32_t i;
-
-    for (i = 0; i < 2; ++i) {
-        const uint8_t mapping = dma->CMR[DMA_CMR_MMC_RX + i];
-        if (mapping & 0x80) pxaDmaPrvMmcReqRecalc(dma, mapping & 0x1f);
-    }
 
     for (i = 0; i < 32; i++) pxaDmaPrvChannelActIfNeeded(dma, i);
 }
@@ -459,8 +592,8 @@ static bool pxaDmaPrvMemAccessF(void* userData, uint32_t pa, uint_fast8_t size, 
                 if (pa == 0x28) {
                     dma->dalgn = val;
                     break;
-                } else if (pa == 0x28) {
-                    dma->dpcsr = val;
+                } else if (pa == 0x29) {
+                    dma->dpcsr = val & 0x80000000u;
                     break;
                 } else if (pa == 0x3c) {
                     // no part of DINT is writeable but it MUST accept writes
@@ -484,7 +617,12 @@ static bool pxaDmaPrvMemAccessF(void* userData, uint32_t pa, uint_fast8_t size, 
             case 1:
                 pa -= 64;
                 if (pa >= 75) return false;
+                {
+                const uint8_t oldMapping = dma->CMR[pa];
                 dma->CMR[pa] = val;
+                if (oldMapping & 0x80) pxaDmaPrvRequestRecalc(dma, oldMapping & 0x1f);
+                if (val & 0x80) pxaDmaPrvRequestRecalc(dma, val & 0x1f);
+                }
                 break;
 
             case 2:
@@ -505,7 +643,7 @@ static bool pxaDmaPrvMemAccessF(void* userData, uint32_t pa, uint_fast8_t size, 
                 if (pa == 0x28) {
                     val = dma->dalgn;
                     break;
-                } else if (pa == 0x28) {
+                } else if (pa == 0x29) {
                     val = dma->dpcsr;
                     break;
                 } else if (pa == 0x3c) {
@@ -563,6 +701,7 @@ struct PxaDma* pxaDmaInit(struct ArmMem* physMem, struct Reschedule reschedule, 
     dma->ic = ic;
     dma->reschedule = reschedule;
     dma->mem = physMem;
+    dma->dpcsr = 0x80000000u;  // BrgSplit is set after reset; BrgBusy is clear.
 
     for (i = 0; i < 32; i++) dma->channels[i].CSR = 8;  // stopped or uninitialized
 
@@ -586,16 +725,26 @@ void pxaDmaSave(PxaDma* dma, T& savestate) {
     if (!chunk) ERR("unable to allocate chunk");
 
     SaveChunkHelper helper(*chunk);
-    dma->DoSaveLoad(helper);
+    dma->DoSaveLoad(helper, SAVESTATE_VERSION);
 }
 
 template <typename T>
 void pxaDmaLoad(PxaDma* dma, T& loader) {
-    auto chunk = loader.GetChunkOrFail(ChunkType::pxaDma, SAVESTATE_VERSION, "pxaDma");
+    uint32_t version;
+    auto chunk = loader.GetChunkOrFail(ChunkType::pxaDma, SAVESTATE_VERSION, "pxaDma", version);
     if (!chunk) return;
 
     LoadChunkHelper helper(*chunk);
-    dma->DoSaveLoad(helper);
+    dma->DoSaveLoad(helper, version);
+    if (version == 0) {
+        // Older snapshots retained only the mapped channel's REQPEND bit.
+        // Reconstruct the best available line state until each peripheral
+        // next updates its request.
+        for (size_t i = 0; i < sizeof(dma->CMR); ++i) {
+            const uint8_t mapping = dma->CMR[i];
+            dma->requests[i] = (mapping & 0x80) && (dma->channels[mapping & 0x1f].CSR & 0x100);
+        }
+    }
 }
 
 template void pxaDmaSave<Savestate<ChunkType>>(PxaDma* dma, Savestate<ChunkType>& savestate);

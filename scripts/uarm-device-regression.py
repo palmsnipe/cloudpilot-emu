@@ -325,6 +325,24 @@ def prepare_probe(emulator, args):
         emulator.send(f"tap {args.initial_tap[0]} {args.initial_tap[1]}", "tap queued")
         time.sleep(4)
     emulator.send("automation-status", "automation ready", timeout=60)
+    if args.power_cycle:
+        def wait_for_display(desired):
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                status = emulator.send("display-status", ("display on", "display off"))
+                if f"display {desired}" in status:
+                    return
+                time.sleep(0.5)
+            raise RuntimeError(f"display did not turn {desired}; see {emulator.log_path}")
+
+        wait_for_display("on")
+        emulator.send("press-power", "power button queued")
+        wait_for_display("off")
+        time.sleep(3)
+        emulator.send("press-power", "power button queued")
+        wait_for_display("on")
+        time.sleep(4)
+        emulator.send("automation-status", "automation ready", timeout=60)
     for attempt in range(10):
         response = emulator.send(
             f"install {quote(PROBE / 'build/DeviceProbe.prc')}",
@@ -347,6 +365,8 @@ def main():
     parser.add_argument("--emulator", type=Path, default=ROOT / "src/uarm/cp-uarm")
     parser.add_argument("--initial-tap", nargs=2, type=int, metavar=("X", "Y"),
                         help="optional tap to dismiss a dialog in the supplied session")
+    parser.add_argument("--power-cycle", action="store_true",
+                        help="switch the device off and wake it before testing the app")
     parser.add_argument("--output-dir", type=Path,
                         help="private directory for logs, audio and a session snapshot")
     args = parser.parse_args()

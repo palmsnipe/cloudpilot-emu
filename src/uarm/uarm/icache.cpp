@@ -110,46 +110,42 @@ void icacheInvalRange(struct icache* ic, uint32_t addr, uint32_t size) {
 }
 
 template <int msys, int sz, int tier>
-bool icacheFetch(struct icache* ic, uint32_t va, uint_fast8_t* fsrP, uint32_t& instr,
-                 uint32_t& decoded) {
+bool icacheFetch(struct icache* ic, uint32_t va, bool privileged, uint_fast8_t* fsrP,
+                 uint32_t& instr, uint32_t& decoded) {
     if (va & (sz - 1)) {  // alignment issue
 
         *fsrP = 3;
         return false;
     }
 
-    struct icacheline* line = ic->cache + calculateIndex(va);
-    const uint_fast8_t tag = calculateTag(va);
-
-    if (line->revision != ic->revision || line->tag != tag) {
-        uint8_t data[sizeof(line->data)];
-        bool cacheable;
-        uint32_t pa = va;
-
-        if constexpr (msys == ARM_MEMORY_SYSTEM_MMU) {
-            cacheable = mmuIsOn(ic->memorySystem.mmu);
-
-            if (cacheable) {
-                MMUTranslateResult translateResult =
-                    mmuTranslate(ic->memorySystem.mmu, va, true, false);
-                if (!MMU_TRANSLATE_RESULT_OK(translateResult)) {
-                    *fsrP = MMU_TRANSLATE_RESULT_FSR(translateResult);
-                    return false;
-                }
-
-                pa = MMU_TRANSLATE_RESULT_PA(translateResult);
-                cacheable = MMU_TRANSLATE_RESULT_CACHEABLE(translateResult);
-            }
-        } else {
-            MPUTestResult mpuTestResult = mpuTestAddress(ic->memorySystem.mpu, pa, true, false);
-
-            if (!MPU_TEST_RESULT_OK(mpuTestResult)) {
-                *fsrP = 1;
+    // Permissions can change while an instruction cache line remains warm.  Check
+    // each fetch against the current privilege and domain, including cache hits.
+    uint32_t pa = va;
+    bool cacheable = false;
+    if constexpr (msys == ARM_MEMORY_SYSTEM_MMU) {
+        if (mmuIsOn(ic->memorySystem.mmu)) {
+            MMUTranslateResult result = mmuTranslate(ic->memorySystem.mmu, va, privileged, false);
+            if (!MMU_TRANSLATE_RESULT_OK(result)) {
+                *fsrP = MMU_TRANSLATE_RESULT_FSR(result);
                 return false;
             }
-
-            cacheable = MPU_TEST_RESULT_CACHEABLE(mpuTestResult);
+            pa = MMU_TRANSLATE_RESULT_PA(result);
+            cacheable = MMU_TRANSLATE_RESULT_CACHEABLE(result);
         }
+    } else {
+        MPUTestResult result = mpuTestAddress(ic->memorySystem.mpu, pa, privileged, false);
+        if (!MPU_TEST_RESULT_OK(result)) {
+            *fsrP = 1;
+            return false;
+        }
+        cacheable = MPU_TEST_RESULT_CACHEABLE(result);
+    }
+
+    struct icacheline* line = ic->cache + calculateIndex(va);
+    const CACHE_TAG_TYPE tag = calculateTag(va);
+
+    if (!cacheable || line->revision != ic->revision || line->tag != tag) {
+        uint8_t data[sizeof(line->data)];
 
         if (!cacheable) {
             bool ok = memInstructionFetch<sz>(ic->mem, pa, &instr);
@@ -253,8 +249,9 @@ bool icacheFetch(struct icache* ic, uint32_t va, uint_fast8_t* fsrP, uint32_t& i
 }
 
 #define DEFINE_FETCH_MSYS_SZ_TIER(msys, sz, tier)                                                  \
-    template bool icacheFetch<msys, sz, tier>(struct icache * ic, uint32_t va, uint_fast8_t* fsrP, \
-                                              uint32_t& instr, uint32_t& decoded);
+    template bool icacheFetch<msys, sz, tier>(struct icache * ic, uint32_t va, bool privileged,   \
+                                              uint_fast8_t* fsrP, uint32_t& instr,                 \
+                                              uint32_t& decoded);
 
 #define DEFINE_FETCH_MSYS_SZ(msys, sz)      \
     DEFINE_FETCH_MSYS_SZ_TIER(msys, sz, 0); \

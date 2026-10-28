@@ -32,6 +32,7 @@
 #define UART_CHAR_NONE 0x100
 
 struct PxaUart;
+struct PxaDma;
 
 typedef uint_fast16_t (*PxaUartReadF)(void *userData);
 typedef void (*PxaUartWriteF)(uint_fast16_t chr, void *userData);
@@ -39,7 +40,8 @@ typedef bool (*PxaUartClientIsActive)(void *userData);
 typedef void (*PxaUartClientTick)(void *userData);
 
 struct PxaUart *pxaUartInit(struct ArmMem *physMem, struct Reschedule reschedule, struct PxaIc *ic,
-                            uint32_t baseAddr, uint8_t irq);
+                            struct PxaDma *dma, uint32_t baseAddr, uint8_t irq,
+                            int8_t dmaRxRequest);
 void pxaUartProcess(struct PxaUart *uart);  // write out data in TX fifo and read data into RX fifo
 
 void pxaUartSetFuncs(struct PxaUart *uart, PxaUartReadF readF, PxaUartWriteF writeF,

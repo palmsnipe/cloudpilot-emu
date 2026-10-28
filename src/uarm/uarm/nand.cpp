@@ -504,10 +504,9 @@ struct NAND *nandInit(uint8_t *nandContent, const struct MemoryBuffer *pageBuffe
 
         nand->data = nandContent;
     } else {
-        memset(nand->data, 0xff, nandSz);
-
         nand->data = (uint8_t *)malloc(nandSz);
         if (!nand->data) ERR("canont allcoate NAND data buffer\n");
+        memset(nand->data, 0xff, nandSz);
     }
 
     nand->dataSize = nandSz;

@@ -7,12 +7,15 @@
 
 #include "cputil.h"
 #include "pxa_IC.h"
+#include "pxa_GPIO.h"
+#include "savestate/savestateAll.h"
 
 #define PXA270_KPC_BASE 0x41500000ul
 #define PXA270_KPC_SIZE 0x4c
 
 struct PxaKpc {
     struct PxaIc *ic;
+    struct PxaGpio *gpio;
 
     // regs
     uint32_t kpc, kpmk, kpas, kpasmkp[4];
@@ -27,7 +30,48 @@ struct PxaKpc {
     uint8_t numMatrixKeysPressed;
     uint16_t jogSta[2];  // same format as KPREC reg, except we use bits 12..13 for jog sensor
                          // status
+
+    template <typename T> void DoSaveLoad(T &helper) {
+        bool changed = kpdkChanged;
+        helper.Do32(kpc).Do32(kpmk).Do32(kpas).DoBuffer32(kpasmkp, 4).Do16(kpkdi)
+            .DoBool(changed).Do64(prevKeys).DoBuffer(matrixKeys, sizeof(matrixKeys))
+            .Do8(directKeys).Do8(numMatrixKeysPressed).DoBuffer16(jogSta, 2);
+        kpdkChanged = changed;
+    }
 };
+
+void pxaKpcRefreshMatrixPins(struct PxaKpc *kpc) {
+    if (!kpc->gpio) return;
+    struct Pin { uint8_t pin, alt, index; };
+    static constexpr Pin outputs[] = {
+        {103, 2, 0}, {104, 2, 1}, {105, 2, 2}, {106, 2, 3}, {107, 2, 4},
+        {108, 2, 5}, {35, 2, 6}, {40, 1, 6}, {96, 3, 6}, {22, 1, 7}, {41, 1, 7},
+    };
+    static constexpr Pin inputs[] = {
+        {100, 1, 0}, {101, 1, 1}, {102, 1, 2}, {34, 2, 3}, {37, 3, 3},
+        {97, 3, 3}, {38, 2, 4}, {39, 1, 4}, {98, 3, 4}, {16, 1, 5},
+        {90, 1, 5}, {99, 3, 5}, {17, 1, 6}, {91, 1, 6}, {95, 3, 6},
+        {13, 3, 7}, {36, 3, 7},
+    };
+    uint8_t columns = 0, rows = 0;
+    if (kpc->kpc & (1u << 12)) {
+        for (const auto &pin : outputs) {
+            if ((kpc->kpc & (1u << (13 + pin.index))) &&
+                pin.index <= ((kpc->kpc >> 23) & 7) &&
+                pxaGpioAltConfigured(kpc->gpio, pin.pin, pin.alt, true))
+                columns |= 1u << pin.index;
+        }
+        for (unsigned col = 0; col < 8; ++col)
+            if (columns & (1u << col)) rows |= kpc->matrixKeys[col];
+        rows &= (1u << (((kpc->kpc >> 26) & 7) + 1)) - 1;
+    }
+    for (const auto &pin : inputs) {
+        if (pxaGpioAltConfigured(kpc->gpio, pin.pin, pin.alt, false))
+            pxaGpioSetState(kpc->gpio, pin.pin, (rows & (1u << pin.index)) != 0);
+    }
+}
+
+void pxaKpcSetGpio(struct PxaKpc *kpc, struct PxaGpio *gpio) { kpc->gpio = gpio; }
 
 static void pxaKpcPrvDoAutoScan(struct PxaKpc *kpc, bool causeIrq) {
     uint64_t nowKeys = 0;
@@ -97,7 +141,7 @@ static void pxaKpcPrvMatrixRecalc(struct PxaKpc *kpc, bool lastKeyChangeWasDown)
 
         // calculate
         for (c = 0; c <= ((kpc->kpc >> 23) & 7); c++) {
-            if (!(kpc->kpc & (1 << (12 + c)))) continue;
+            if (!(kpc->kpc & (1u << (13 + c)))) continue;
 
             val |= kpc->matrixKeys[c];
         }
@@ -147,9 +191,11 @@ static bool pxaKpcPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size, 
         case 0x00 / 8:
             if (write) {
                 kpc->kpc = (kpc->kpc & 0x00400020ul) | (val & 0x7fbffbdful);
-                if (val & 0x80000000ul)
+                pxaKpcRefreshMatrixPins(kpc);
+                if (val & 0x40000000ul) {
+                    kpc->kpc &= ~0x40000000ul;
                     pxaKpcPrvDoAutoScan(kpc, false);
-                else
+                } else
                     pxaKpcPrvMatrixRecalc(kpc, false);  // manual mode?
             } else {
                 val = kpc->kpc;
@@ -264,6 +310,7 @@ void pxaKpcMatrixKeyChange(struct PxaKpc *kpc, uint_fast8_t row, uint_fast8_t co
 
         kpc->kpmk |= 0x80000000ul;
 
+        pxaKpcRefreshMatrixPins(kpc);
         pxaKpcPrvMatrixRecalc(kpc, isDown);
     }
 }
@@ -315,3 +362,50 @@ void pxaKpcJogInput(struct PxaKpc *kpc, uint_fast8_t jogIdx, bool up) {
     }
     pxaKpcPrvJogRecalcRecalc(kpc);
 }
+
+template <typename T> void pxaKpcSave(struct PxaKpc *kpc, T &state) {
+    auto *chunk = state.GetChunk(ChunkType::pxa270kpc, 0);
+    if (!chunk) ERR("unable to allocate PXA270 keypad chunk");
+    SaveChunkHelper helper(*chunk);
+    kpc->DoSaveLoad(helper);
+}
+
+template <typename T> void pxaKpcLoad(struct PxaKpc *kpc, T &loader) {
+    if (!loader.HasChunk(ChunkType::pxa270kpc)) {
+        auto *ic = kpc->ic;
+        auto *gpio = kpc->gpio;
+        memset(kpc, 0, sizeof(*kpc));
+        kpc->ic = ic;
+        kpc->gpio = gpio;
+        kpc->kpkdi = 0x0064;
+        kpc->kpas = 0xff;
+    } else {
+        auto *chunk = loader.GetChunkOrFail(ChunkType::pxa270kpc, 0, "PXA270 keypad");
+        if (!chunk) return;
+        LoadChunkHelper helper(*chunk);
+        kpc->DoSaveLoad(helper);
+    }
+    pxaKpcPrvIrqRecals(kpc);
+}
+
+bool pxaKpcRestoreLegacyPalmMatrix(struct PxaKpc *kpc) {
+    if (!kpc->gpio || kpc->kpc) return false;
+    struct Pin { uint8_t number, alt; bool output; };
+    static constexpr Pin pins[] = {
+        {100, 1, false}, {101, 1, false}, {102, 1, false}, {97, 3, false},
+        {103, 2, true}, {104, 2, true}, {105, 2, true},
+    };
+    for (const auto &pin : pins)
+        if (!pxaGpioAltConfigured(kpc->gpio, pin.number, pin.alt, pin.output)) return false;
+    // Old sessions did not save this controller. Both stock Palm ROMs program
+    // the same four-row, three-column automatic scan on these pins. Recover
+    // that common configuration only when the saved GPIO state matches.
+    kpc->kpc = 0x2d00f800u;
+    pxaKpcRefreshMatrixPins(kpc);
+    pxaKpcPrvIrqRecals(kpc);
+    return true;
+}
+
+template void pxaKpcSave<Savestate<ChunkType>>(PxaKpc*, Savestate<ChunkType>&);
+template void pxaKpcSave<SavestateProbe<ChunkType>>(PxaKpc*, SavestateProbe<ChunkType>&);
+template void pxaKpcLoad<SavestateLoader<ChunkType>>(PxaKpc*, SavestateLoader<ChunkType>&);

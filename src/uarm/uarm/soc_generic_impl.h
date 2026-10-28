@@ -93,6 +93,7 @@ void SocGeneric<T>::DumpMMU() {
 
 template <class T>
 bool SocGeneric<T>::Save() {
+    OnPrepareSave(*savestate);
     return savestate->Save(*this);
 }
 
@@ -172,6 +173,7 @@ uint64_t SocGeneric<T>::RunUntil(uint64_t maxCycles, uint64_t cyclesPerSecond) {
     uint64_t cycles = 0;
 
     while (cycles < maxCycles) {
+        OnPendingReset();
         uint64_t cyclesToAdvance = scheduler->CyclesToNextUpdate(cyclesPerSecond);
 
         if (cyclesToAdvance + cycles > maxCycles) cyclesToAdvance = maxCycles - cycles;
@@ -188,6 +190,11 @@ uint64_t SocGeneric<T>::RunUntil(uint64_t maxCycles, uint64_t cyclesPerSecond) {
 
         scheduler->Advance(cyclesAdvanced, cyclesPerSecond);
         cycles += cyclesAdvanced;
+
+        if (watchdogResetRequested) {
+            watchdogResetRequested = false;
+            OnWatchdogReset();
+        }
 
         if constexpr (breakReason > 0) {
             if (cpuGetSlowPathReason(cpu) & breakReason) break;
@@ -257,12 +264,17 @@ void SocGeneric<T>::PumpPenEventQueue() {
 template <class T>
 void SocGeneric<T>::PumpKeyEventQueue() {
     if (jammedKey != keyInvalid && scheduler->GetTime() >= releaseJammedKeyAt) {
-        static_cast<T&>(*this).OnEngageKey(jammedKey, false);
+        if (!(heldPhysicalKeys & (1u << jammedKey)))
+            static_cast<T&>(*this).OnEngageKey(jammedKey, false);
         jammedKey = keyInvalid;
     }
 
     if (keyEventQueue->GetSize() > 0) {
         KeyEvent evt(keyEventQueue->Pop());
+        if (evt.key > keyInvalid && evt.key <= keyIdPower) {
+            if (evt.keyDown) heldPhysicalKeys |= 1u << evt.key;
+            else heldPhysicalKeys &= ~(1u << evt.key);
+        }
         if (evt.key == jammedKey) return;
 
         static_cast<T&>(*this).OnEngageKey(evt.key, evt.keyDown);

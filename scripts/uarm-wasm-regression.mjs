@@ -8,7 +8,10 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const [sessionPath, outputDirectory, device, tapX, tapY] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const skipPowerCycle = args.includes('--skip-power-cycle');
+const [sessionPath, outputDirectory, device, tapX, tapY] =
+    args.filter((arg) => arg !== '--skip-power-cycle');
 if (!sessionPath || !outputDirectory || !['zire72', 'tx'].includes(device) ||
     (tapX === undefined) !== (tapY === undefined)) {
     throw new Error('usage: node uarm-wasm-regression.mjs SESSION OUTPUT_DIR <zire72|tx> [TAP_X TAP_Y]');
@@ -71,6 +74,7 @@ uarm.SetCyclesPerSecondLimit(50000000);
 
 let capture = false;
 let lastFrame;
+let lastFrameData;
 const audio = [];
 async function runFor(seconds) {
     const deadline = performance.now() + seconds * 1000;
@@ -83,12 +87,22 @@ async function runFor(seconds) {
         }
         const framePtr = module.getPointer(uarm.GetFrame());
         if (framePtr) {
-            lastFrame = createHash('sha256')
-                .update(module.HEAPU8.subarray(framePtr, framePtr + uarm.GetFrameSize())).digest('hex');
+            lastFrameData = Buffer.from(module.HEAPU8.subarray(framePtr, framePtr + uarm.GetFrameSize()));
+            lastFrame = createHash('sha256').update(lastFrameData).digest('hex');
             uarm.ResetFrame();
         }
         await new Promise((resolve) => setTimeout(resolve, 20));
     }
+}
+
+async function waitForDisplay(enabled, timeoutSeconds) {
+    const deadline = performance.now() + timeoutSeconds * 1000;
+    while (performance.now() < deadline) {
+        if (uarm.IsLcdEnabled() === enabled) return;
+        await runFor(0.25);
+    }
+    assert.equal(uarm.IsLcdEnabled(), enabled,
+        `display did not turn ${enabled ? 'on' : 'off'} after the power key`);
 }
 
 await runFor(3);
@@ -101,13 +115,32 @@ if (tapX !== undefined) {
     assert(before && lastFrame && before !== lastFrame, 'initial tap did not change the screen');
 }
 
+// Exercise the physical power key before installing the probe. Continuing to
+// launch and run the probe after wake also checks that Palm OS resumed.
+if (!skipPowerCycle) {
+    const powerKey = 10; // KeyId::keyIdPower
+    assert(uarm.IsLcdEnabled(), 'display was not on before the power test');
+    uarm.KeyDown(powerKey);
+    await runFor(0.5);
+    uarm.KeyUp(powerKey);
+    await waitForDisplay(false, 20);
+    await runFor(3);
+    uarm.KeyDown(powerKey);
+    await runFor(0.5);
+    uarm.KeyUp(powerKey);
+    await waitForDisplay(true, 30);
+    await runFor(4);
+}
+
 const probe = readFileSync(`${wasmRoot}/test/device_probe/build/DeviceProbe.prc`);
 const probePtr = copyIn(probe);
 assert.equal(uarm.InstallDatabase(probe.length, probePtr), 0, 'probe installation failed');
 bridge.Free(probePtr);
 assert(uarm.LaunchAppByName('uARM Device Probe'), 'probe launch failed');
 capture = true;
-await runFor(23);
+await runFor(40);
+if (lastFrameData) writeFileSync(`${outputDirectory}/probe-frame.raw`, lastFrameData, { mode: 0o600 });
+assert(uarm.IsLcdEnabled(), 'display turned off before the probe completed');
 // The probe checks that it receives this contact while playing a ROM sound.
 uarm.PenDown(50, 100);
 await runFor(0.2);

@@ -7,6 +7,7 @@
 
 #include "cputil.h"
 #include "mem.h"
+#include "pxa_DMA.h"
 #include "savestate/savestateAll.h"
 
 #define UART_FIFO_DEPTH 64
@@ -15,7 +16,7 @@
 
 #define UART_FIFO_EMPTY 0xFF
 
-#define SAVESTATE_VERSION 0
+#define SAVESTATE_VERSION 2
 
 struct UartFifo {
     uint8_t read;
@@ -30,7 +31,9 @@ struct UartFifo {
 
 struct PxaUart {
     struct PxaIc *ic;
+    struct PxaDma *dma;
     uint32_t baseAddr;
+    int8_t dmaRxRequest;
 
     struct Reschedule reschedule;
 
@@ -61,9 +64,13 @@ struct PxaUart {
     uint8_t DLL;  // divisor latch low
     uint8_t DLH;  // divior latch high;
     uint8_t ISR;  // infrared selection register
+    bool eorPending;
+    bool dmaChainEnded;
+    bool dmaEoc;
+    uint32_t receiveIdleTicks;
 
     template <typename T>
-    void DoSaveLoad(T &chunkHelper) {
+    void DoSaveLoad(T &chunkHelper, uint32_t version) {
         TX.DoSaveLoad(chunkHelper);
         RX.DoSaveLoad(chunkHelper);
 
@@ -73,19 +80,23 @@ struct PxaUart {
             .Do(typename T::Pack8() << FCR << LCR << LSR << MCR)
             .Do(typename T::Pack8() << MSR << SPR << DLL << DLH)
             .Do8(ISR);
+        if (version > 0)
+            chunkHelper.Do(typename T::BoolPack() << eorPending << dmaChainEnded << dmaEoc);
+        if (version > 1) chunkHelper.Do32(receiveIdleTicks);
     }
 };
 
 #define UART_IER_DMAE 0x80   // DMA enable
 #define UART_IER_UUE 0x40    // Uart unit enable
 #define UART_IER_NRZE 0x20   // NRZI enable
-#define UART_IER_RTOIE 0x10  // transmit timeout interrupt enable
+#define UART_IER_RTOIE 0x10  // receive timeout interrupt enable
 #define UART_IER_MIE 0x08    // modem interrupt enable
 #define UART_IER_RLSE 0x04   // receiver line status interrupt enable
 #define UART_IER_TIE 0x02    // transmit data request interrupt enable
 #define UART_IER_RAVIE 0x01  // receiver data available interrupt enable
 
 #define UART_IIR_FIFOES 0xC0       // fifo enable status
+#define UART_IIR_EOC 0x20          // DMA receive descriptor chain ended
 #define UART_IIR_TOD 0x08          // character timout interrupt pending
 #define UART_IIR_RECV_ERR 0x06     // receive error(overrun, parity, framing, break)
 #define UART_IIR_RECV_DATA 0x04    // receive data available
@@ -102,6 +113,9 @@ struct PxaUart {
 #define UART_FCR_RESETTF 0x04   // reset tranmitter fifo
 #define UART_FCR_RESETRF 0x02   // reset receiver fifo
 #define UART_FCR_TRFIFOE 0x01   // transmit and receive fifo enable
+#define UART_FCR_TIL 0x08       // transmit request when empty rather than below half full
+#define UART_FCR_TRAIL 0x10     // DMA services trailing receive bytes after timeout
+#define UART_FCR_BUS 0x20       // 32-bit peripheral bus mode
 
 #define UART_LCR_DLAB 0x80      // divisor latch access bit
 #define UART_LCR_SB 0x40        // send break
@@ -143,6 +157,18 @@ struct PxaUart {
 #define UART_MSR_DCTS 0x01  // cts changed since last read
 
 static void pxaUartPrvRecalc(struct PxaUart *uart);
+
+static uint32_t pxaUartPrvTimeoutTicks(const PxaUart *uart) {
+    const uint32_t divisor = uart->DLL | (uart->DLH << 8);
+    if (!divisor) return 4;  // Legacy fallback when the baud divisor is not programmed.
+    const uint32_t dataBits = 5 + (uart->LCR & UART_LCR_WLS_MASK);
+    const uint32_t halfBits = 2 * (1 + dataBits + !!(uart->LCR & UART_LCR_PEN)) +
+                              ((uart->LCR & UART_LCR_STB) ? (dataBits == 5 ? 3 : 4) : 2);
+    // Four character times at the PXA27x nominal UART clock, 312 MHz / 21.
+    // Batch 0 is serviced at 102.4 kHz. Round up so it cannot expire early.
+    const uint64_t clocks = 32ull * halfBits * divisor * 102400 * 21;
+    return static_cast<uint32_t>((clocks + 312000000 - 1) / 312000000);
+}
 
 static void pxaUartPrvIrq(struct PxaUart *uart, bool raise) {
     pxaIcInt(uart->ic, uart->irq,
@@ -274,6 +300,47 @@ static void pxaUartPrvSendChar(struct PxaUart *uart, uint_fast16_t v) {
     }
 }
 
+static bool pxaUartDmaRead(void *context, uint32_t maxBytes, uint32_t *value,
+                           uint32_t *validBytes, bool *endOfReceive) {
+    auto *uart = static_cast<PxaUart *>(context);
+    const unsigned available = pxaUartPrvFifoUsed(&uart->RX);
+    const unsigned busBytes = (uart->FCR & UART_FCR_BUS) ? maxBytes : 1;
+    *validBytes = available < busBytes ? available : busBytes;
+    *value = 0;
+    for (unsigned i = 0; i < *validBytes; ++i)
+        *value |= (pxaUartPrvFifoGet(&uart->RX) & 0xffu) << (8 * i);
+    *endOfReceive = uart->eorPending && *validBytes && !pxaUartPrvFifoUsed(&uart->RX);
+    if (*endOfReceive) uart->eorPending = false;
+    if (!pxaUartPrvFifoUsed(&uart->RX)) uart->LSR &= ~UART_LSR_DR;
+    pxaUartPrvRecalc(uart);
+    return true;
+}
+
+static bool pxaUartDmaWrite(void *context, uint32_t value, uint32_t validBytes) {
+    auto *uart = static_cast<PxaUart *>(context);
+    const unsigned count = (uart->FCR & UART_FCR_BUS) ? validBytes : 1;
+    for (unsigned i = 0; i < count; ++i)
+        pxaUartPrvSendChar(uart, (value >> (8 * i)) & 0xff);
+    pxaUartPrvRecalc(uart);
+    return true;
+}
+
+static void pxaUartDmaEndOfChain(void *context) {
+    auto *uart = static_cast<PxaUart *>(context);
+    uart->dmaChainEnded = true;
+    if ((uart->FCR & UART_FCR_TRAIL) && (uart->IER & UART_IER_DMAE) &&
+        pxaUartPrvFifoUsed(&uart->RX))
+        uart->dmaEoc = true;
+    pxaUartPrvRecalc(uart);
+}
+
+static void pxaUartDmaStart(void *context) {
+    auto *uart = static_cast<PxaUart *>(context);
+    uart->dmaChainEnded = false;
+    uart->dmaEoc = false;
+    pxaUartPrvRecalc(uart);
+}
+
 static bool pxaUartPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size, bool write,
                                  void *buf) {
     struct PxaUart *uart = (struct PxaUart *)userData;
@@ -299,7 +366,10 @@ static bool pxaUartPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
                     uart->DLL = val;
                     recalcValues = false;
                 } else {
-                    pxaUartPrvSendChar(uart, val);
+                    const uint32_t word = size == 4 ? *(uint32_t *)buf : val;
+                    const unsigned count = size == 4 && (uart->FCR & UART_FCR_BUS) ? 4 : 1;
+                    for (unsigned i = 0; i < count; ++i)
+                        pxaUartPrvSendChar(uart, (word >> (8 * i)) & 0xff);
                 }
                 break;
 
@@ -309,12 +379,6 @@ static bool pxaUartPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
                     recalcValues = false;
                 } else {
                     t = uart->IER ^ val;
-
-                    if (t & UART_IER_DMAE) {
-                        // we could support this...later
-                        ERR("pxaUART: DMA mode cannot be enabled");
-                        t &= ~UART_IER_DMAE;  // undo the change
-                    }
 
                     if (t & UART_IER_UUE) {
                         if (val & UART_IER_UUE) {
@@ -332,22 +396,27 @@ static bool pxaUartPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
                     if (val & UART_FCR_TRFIFOE) {  // fifos are now on - perform other actions as
                                                    // requested
 
-                        if (val & UART_FCR_RESETRF) {
-                            pxaUartPrvFifoFlush(&uart->RX);  // clear the RX fifo now
-                        }
-                        if (val & UART_FCR_RESETTF) {
-                            pxaUartPrvFifoFlush(&uart->TX);  // clear the TX fifo now
-                            uart->LSR = UART_LSR_TEMT | UART_LSR_TDRQ;
-                        }
                         uart->IIR = UART_IIR_FIFOES | UART_IIR_NOINT;
                     } else {
                         pxaUartPrvFifoFlush(&uart->TX);
                         pxaUartPrvFifoFlush(&uart->RX);
+                        uart->eorPending = uart->dmaEoc = false;
                         uart->LSR = UART_LSR_TEMT | UART_LSR_TDRQ;
                         uart->IIR = UART_IIR_NOINT;
                     }
                 }
                 uart->FCR = val;
+                if (val & UART_FCR_TRFIFOE) {
+                    if (val & UART_FCR_RESETRF) {
+                        pxaUartPrvFifoFlush(&uart->RX);
+                        uart->LSR &= ~UART_LSR_DR;
+                        uart->eorPending = uart->dmaEoc = false;
+                    }
+                    if (val & UART_FCR_RESETTF) {
+                        pxaUartPrvFifoFlush(&uart->TX);
+                        uart->LSR |= UART_LSR_TDRQ;
+                    }
+                }
                 break;
 
             case 3:
@@ -388,14 +457,29 @@ static bool pxaUartPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
 
                     val = 0;
                 } else if (uart->FCR & UART_FCR_TRFIFOE) {  // fifo mode -> read fifo
-
-                    val = pxaUartPrvFifoGet(&uart->RX);
+                    uint32_t word = 0;
+                    const unsigned count = size == 4 && (uart->FCR & UART_FCR_BUS) ? 4 : 1;
+                    for (unsigned i = 0; i < count && pxaUartPrvFifoUsed(&uart->RX); ++i)
+                        word |= (pxaUartPrvFifoGet(&uart->RX) & 0xff) << (8 * i);
+                    uart->cyclesSinceRecv = 0;
+                    uart->receiveIdleTicks = 0;
+                    uart->eorPending = false;
+                    if (pxaUartPrvFifoUsed(&uart->RX))
+                        uart->reschedule.rescheduleCb(uart->reschedule.ctx, RESCHEDULE_TASK_UART);
+                    if (size == 4 && count == 4) {
+                        *(uint32_t *)buf = word;
+                        if (!pxaUartPrvFifoUsed(&uart->RX)) uart->LSR &= ~UART_LSR_DR;
+                        pxaUartPrvRecalc(uart);
+                        return true;
+                    }
+                    val = word;
                     if (!pxaUartPrvFifoUsed(&uart->RX)) uart->LSR &= ~UART_LSR_DR;
                     recalcValues = true;  // error bits might have changed
                 } else {                  // polled mode -> read rx polled reg
 
                     val = uart->receiveHolding;
                     uart->LSR &= ~UART_LSR_DR;
+                    recalcValues = true;
                 }
                 break;
 
@@ -408,6 +492,8 @@ static bool pxaUartPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
 
             case 2:
                 val = uart->IIR;
+                uart->dmaEoc = false;
+                recalcValues = true;
                 break;
 
             case 3:
@@ -433,6 +519,10 @@ static bool pxaUartPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
             case 8:
                 val = uart->ISR;
                 break;
+
+            case 9:
+                val = pxaUartPrvFifoUsed(&uart->RX) & 0x3f;
+                break;
         }
         if (size == 1)
             *(uint8_t *)buf = val;
@@ -440,7 +530,11 @@ static bool pxaUartPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
             *(uint32_t *)buf = val;
     }
 
-    if (recalcValues) pxaUartPrvRecalc(uart);
+    if (recalcValues) {
+        pxaUartPrvRecalc(uart);
+        if (pxaUartPrvFifoUsed(&uart->RX) && pxaUartTaskRequired(uart))
+            uart->reschedule.rescheduleCb(uart->reschedule.ctx, RESCHEDULE_TASK_UART);
+    }
 
     return true;
 }
@@ -461,13 +555,16 @@ void pxaUartSetFuncs(struct PxaUart *uart, PxaUartReadF readF, PxaUartWriteF wri
 }
 
 struct PxaUart *pxaUartInit(struct ArmMem *physMem, struct Reschedule reschedule, struct PxaIc *ic,
-                            uint32_t baseAddr, uint8_t irq) {
+                            struct PxaDma *dma, uint32_t baseAddr, uint8_t irq,
+                            int8_t dmaRxRequest) {
     struct PxaUart *uart = (struct PxaUart *)malloc(sizeof(*uart));
 
     if (!uart) ERR("cannot alloc UART at 0x%08x", baseAddr);
 
     memset(uart, 0, sizeof(*uart));
     uart->ic = ic;
+    uart->dma = dma;
+    uart->dmaRxRequest = dmaRxRequest;
     uart->reschedule = reschedule;
     uart->irq = irq;
     uart->baseAddr = baseAddr;
@@ -482,6 +579,14 @@ struct PxaUart *pxaUartInit(struct ArmMem *physMem, struct Reschedule reschedule
 
     if (!memRegionAdd(physMem, baseAddr, PXA_UART_SIZE, pxaUartPrvMemAccessF, uart))
         ERR("cannot add UART at 0x%08x to MEM\n", baseAddr);
+
+    if (dma && dmaRxRequest >= 0) {
+        pxaDmaSetPeripheral(dma, dmaRxRequest,
+                            {baseAddr, uart, pxaUartDmaRead, nullptr, pxaUartDmaEndOfChain,
+                             pxaUartDmaStart});
+        pxaDmaSetPeripheral(dma, dmaRxRequest + 1,
+                            {baseAddr, uart, nullptr, pxaUartDmaWrite, nullptr, nullptr});
+    }
 
     return uart;
 }
@@ -520,7 +625,7 @@ void pxaUartProcess(struct PxaUart *uart)  // send and rceive up to one characte
     v = pxaUartPrvGetchar(uart);
     if (v != UART_CHAR_NONE) {
         uart->cyclesSinceRecv = 0;
-        uart->LSR |= UART_LSR_DR;
+        uart->receiveIdleTicks = 0;
 
         if (uart->FCR & UART_FCR_TRFIFOE) {  // fifo mode
 
@@ -533,9 +638,15 @@ void pxaUartProcess(struct PxaUart *uart)  // send and rceive up to one characte
             else
                 uart->receiveHolding = v;
         }
+        uart->LSR |= UART_LSR_DR;
+        if (uart->dmaChainEnded && (uart->FCR & UART_FCR_TRAIL) &&
+            (uart->IER & UART_IER_DMAE))
+            uart->dmaEoc = true;
     } else if (uart->cyclesSinceRecv <= 4) {
         uart->cyclesSinceRecv++;
     }
+    if (v == UART_CHAR_NONE && uart->receiveIdleTicks < pxaUartPrvTimeoutTicks(uart))
+        ++uart->receiveIdleTicks;
 
     pxaUartPrvRecalc(uart);
 }
@@ -550,6 +661,8 @@ static void pxaUartPrvRecalcCharBits(struct PxaUart *uart, uint_fast16_t c) {
 
 static void pxaUartPrvRecalc(struct PxaUart *uart) {
     bool errorSet = false;
+    bool fifoError = false;
+    bool rxThreshold = false;
     uint_fast8_t v;
 
     uart->LSR &= ~UART_LSR_FIFOE;
@@ -560,11 +673,13 @@ static void pxaUartPrvRecalc(struct PxaUart *uart) {
 
         // check rx fifo for errors
         for (v = 0; v < pxaUartPrvFifoUsed(&uart->RX); v++) {
-            if ((pxaUartPrvFifoPeekNth(&uart->RX, v) >> 8) && (uart->IER & UART_IER_RLSE)) {
-                uart->LSR |= UART_LSR_FIFOE;
-                uart->IIR |= UART_IIR_RECV_ERR;
-                errorSet = true;
-                break;
+            if (pxaUartPrvFifoPeekNth(&uart->RX, v) >> 8) {
+                fifoError = true;
+                if (uart->IER & UART_IER_RLSE) {
+                    uart->LSR |= UART_LSR_FIFOE;
+                    uart->IIR |= UART_IIR_RECV_ERR;
+                    errorSet = true;
+                }
             }
         }
 
@@ -588,12 +703,20 @@ static void pxaUartPrvRecalc(struct PxaUart *uart) {
                 v = v >= 32;
                 break;
         }
+        rxThreshold = v;
+        if (rxThreshold || !(uart->FCR & UART_FCR_TRAIL) || !pxaUartPrvFifoUsed(&uart->RX))
+            uart->eorPending = false;
+        else if ((uart->IER & (UART_IER_UUE | UART_IER_DMAE)) ==
+                     (UART_IER_UUE | UART_IER_DMAE) &&
+                 uart->receiveIdleTicks >= pxaUartPrvTimeoutTicks(uart))
+            uart->eorPending = true;
         if (v && (uart->IER & UART_IER_RAVIE) && !errorSet) {
             errorSet = true;
             uart->IIR |= UART_IIR_RECV_DATA;
         }
-        if (pxaUartPrvFifoUsed(&uart->RX) && uart->cyclesSinceRecv >= 4 &&
-            (uart->IER & UART_IER_RAVIE) && !errorSet) {
+        if (pxaUartPrvFifoUsed(&uart->RX) &&
+            uart->receiveIdleTicks >= pxaUartPrvTimeoutTicks(uart) &&
+            (uart->IER & UART_IER_RTOIE) && !errorSet) {
             errorSet = true;
             uart->IIR |= UART_IIR_RCV_TIMEOUT;
         }
@@ -619,14 +742,28 @@ static void pxaUartPrvRecalc(struct PxaUart *uart) {
         uart->IIR |= UART_IIR_SEND_DATA;
     }
 
-    if (!errorSet) uart->IIR |= UART_IIR_NOINT;
+    if (uart->dmaEoc) uart->IIR |= UART_IIR_EOC;
+    if (!errorSet && !uart->dmaEoc) uart->IIR |= UART_IIR_NOINT;
 
-    pxaUartPrvIrq(uart, errorSet);
+    pxaUartPrvIrq(uart, errorSet || uart->dmaEoc);
+    if (uart->dma && uart->dmaRxRequest >= 0) {
+        const bool enabled = (uart->IER & (UART_IER_UUE | UART_IER_DMAE)) ==
+                                 (UART_IER_UUE | UART_IER_DMAE) &&
+                             (uart->FCR & UART_FCR_TRFIFOE);
+        const unsigned txCount = pxaUartPrvFifoUsed(&uart->TX);
+        const bool txReady = (uart->FCR & UART_FCR_TIL) ? txCount == 0 : txCount < UART_FIFO_DEPTH / 2;
+        pxaDmaExternalReq(uart->dma, uart->dmaRxRequest, enabled && !fifoError &&
+                          (rxThreshold || uart->eorPending));
+        pxaDmaExternalReq(uart->dma, uart->dmaRxRequest + 1, enabled && txReady);
+    }
 }
 
 bool pxaUartTaskRequired(struct PxaUart *uart) {
     return (uart->clientIsActiveF ? uart->clientIsActiveF(uart->callbackData) : false) ||
-           (uart->LSR & UART_LSR_TEMT) == 0;
+           (uart->LSR & UART_LSR_TEMT) == 0 ||
+           ((uart->FCR & UART_FCR_TRFIFOE) && pxaUartPrvFifoUsed(&uart->RX) &&
+            uart->receiveIdleTicks < pxaUartPrvTimeoutTicks(uart) &&
+            ((uart->IER & UART_IER_RTOIE) || (uart->FCR & UART_FCR_TRAIL)));
 }
 
 template <typename T>
@@ -635,16 +772,22 @@ void pxaUartSave(PxaUart *uart, T &savestate, uint32_t index) {
     if (!chunk) ERR("unable to allocate chunk");
 
     SaveChunkHelper helper(*chunk);
-    uart->DoSaveLoad(helper);
+    uart->DoSaveLoad(helper, SAVESTATE_VERSION);
 }
 
 template <typename T>
 void pxaUartLoad(struct PxaUart *uart, T &loader, uint32_t index) {
-    auto chunk = loader.GetChunkOrFail(ChunkType::pxaUart + index, SAVESTATE_VERSION, "uart");
+    uint32_t version;
+    auto chunk = loader.GetChunkOrFail(ChunkType::pxaUart + index, SAVESTATE_VERSION, "uart", version);
     if (!chunk) return;
 
     LoadChunkHelper helper(*chunk);
-    uart->DoSaveLoad(helper);
+    uart->eorPending = uart->dmaChainEnded = uart->dmaEoc = false;
+    uart->DoSaveLoad(helper, version);
+    if (version < 2) uart->receiveIdleTicks = uart->cyclesSinceRecv;
+    pxaUartPrvRecalc(uart);
+    if (pxaUartPrvFifoUsed(&uart->RX) && pxaUartTaskRequired(uart))
+        uart->reschedule.rescheduleCb(uart->reschedule.ctx, RESCHEDULE_TASK_UART);
 }
 
 template void pxaUartSave<Savestate<ChunkType>>(PxaUart *uart, Savestate<ChunkType> &savestate,

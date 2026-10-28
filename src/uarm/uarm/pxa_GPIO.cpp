@@ -8,6 +8,8 @@
 #include "cputil.h"
 #include "mem.h"
 #include "pxa_IC.h"
+#include "pxa_PwrClk.h"
+#include "pxa_TIMR.h"
 #include "savestate/savestateAll.h"
 
 #define PXA_GPIO_BASE 0x40E00000UL
@@ -17,6 +19,8 @@
 
 struct PxaGpio {
     struct PxaIc *ic;
+    struct PxaPwrClk *power;
+    struct PxaTimr *timer;
     uint8_t socRev, nGpios;
 
     uint32_t latches[4];    // what pxa wants to be outputting
@@ -48,26 +52,39 @@ struct PxaGpio {
 };
 
 static void pxaGpioPrvRecalcValues(struct PxaGpio *gpio, uint_fast8_t which) {
-    uint32_t val, newVal, oldVal = gpio->levels[which], t;
-
     if (which >= 4) {
         fprintf(stderr, "gpio overflow. halt\n");
         uarmAbort();
     }
+    uint32_t val, newVal, oldVal = gpio->levels[which], t;
 
     val = gpio->dirs[which];
     newVal = (gpio->latches[which] & val) | (gpio->inputs[which] & (~val));
+
+    if (gpio->timer) {
+        struct OutputPin { uint8_t pin, alt, output; };
+        static constexpr OutputPin pins[] = {
+            {9, 3, 0}, {11, 1, 0}, {108, 1, 0}, {10, 3, 1}, {12, 1, 1},
+        };
+        for (const auto &pin : pins) {
+            if (pin.pin / 32 != which || !pxaGpioAltConfigured(gpio, pin.pin, pin.alt, true))
+                continue;
+            const uint32_t bit = 1u << (pin.pin & 31);
+            if (pxaTimrOutputLevel(gpio->timer, pin.output)) newVal |= bit;
+            else newVal &= ~bit;
+        }
+    }
 
     // process change notifs
     t = newVal ^ oldVal;
     while (t) {
         uint32_t bit = 31 - __builtin_clz(t), num = 32 * which + bit;
 
-        t &= ~(1 << bit);
+        t &= ~(1u << bit);
 
-        if (gpio->notifF[num])
-            gpio->notifF[num](gpio->notifD[num], num, !!(oldVal & (1 << bit)),
-                              !!(newVal & (1 << bit)));
+        if (num < gpio->nGpios && gpio->notifF[num])
+            gpio->notifF[num](gpio->notifD[num], num, !!(oldVal & (1u << bit)),
+                              !!(newVal & (1u << bit)));
     }
 
     // -- even AFRs read input value
@@ -210,7 +227,7 @@ static bool pxaGpioPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
             case 25:
             case 26:
             case 27:
-            case 29:
+            case 28:
                 pa -= 21;
                 gpio->AFRs[pa] = val;
                 pa /= 2;
@@ -346,13 +363,51 @@ void pxaGpioSetState(struct PxaGpio *gpio, uint_fast8_t gpioNum, bool on) {
     if (gpioNum >= gpio->nGpios) return;
 
     p = gpio->inputs + set;
+    const bool wasOn = (*p & v) != 0;
     if (on)
         *p |= v;
     else
         *p &= ~v;
 
     pxaGpioPrvRecalcValues(gpio, set);
+    if (gpio->power && wasOn != on && !(gpio->dirs[set] & v))
+        pxaPwrClkGpioEdge(gpio->power, gpioNum, on);
+    if (on && gpio->power) pxaPwrClkCheckKeyboardWake(gpio->power);
+    if (gpio->timer && on && !wasOn && pxaGpioAltConfigured(gpio, gpioNum, 1, false)) {
+        if (gpioNum == 13) pxaTimrClockEvent(gpio->timer, 5);
+        if (gpioNum == 11 || gpioNum == 12) pxaTimrExternalSync(gpio->timer, gpioNum - 11);
+    }
     pxaGpioPrvRecalcIntrs(gpio);
+}
+
+void pxaGpioSetPowerManager(struct PxaGpio *gpio, struct PxaPwrClk *power) {
+    gpio->power = power;
+}
+
+void pxaGpioSetTimer(struct PxaGpio *gpio, struct PxaTimr *timer) {
+    gpio->timer = timer;
+    if (timer) pxaTimrSetGpio(timer, gpio);
+}
+
+void pxaGpioTimerOutputsChanged(struct PxaGpio *gpio) {
+    pxaGpioPrvRecalcValues(gpio, 0);
+    pxaGpioPrvRecalcValues(gpio, 3);
+    pxaGpioPrvRecalcIntrs(gpio);
+}
+
+bool pxaGpioHighInputWithAlt(struct PxaGpio *gpio, uint_fast8_t pin, uint8_t altMask) {
+    if (pin >= gpio->nGpios) return false;
+    const uint32_t bit = 1u << (pin & 31);
+    const uint_fast8_t alt = (gpio->AFRs[pin >> 4] >> (2 * (pin & 15))) & 3;
+    return !(gpio->dirs[pin >> 5] & bit) && (gpio->levels[pin >> 5] & bit) &&
+           (altMask & (1u << alt));
+}
+
+bool pxaGpioAltConfigured(struct PxaGpio *gpio, uint_fast8_t pin, uint8_t alt, bool output) {
+    if (pin >= gpio->nGpios) return false;
+    const bool isOutput = (gpio->dirs[pin >> 5] & (1u << (pin & 31))) != 0;
+    const uint_fast8_t selected = (gpio->AFRs[pin >> 4] >> (2 * (pin & 15))) & 3;
+    return isOutput == output && selected == alt;
 }
 
 enum PxaGpioState pxaGpioGetState(struct PxaGpio *gpio, uint_fast8_t gpioNum) {

@@ -29,6 +29,7 @@ bool mmuIsOn(struct ArmMmu *mmu);
 
 uint32_t mmuGetTTP(struct ArmMmu *mmu);
 void mmuSetTTP(struct ArmMmu *mmu, uint32_t ttp);
+void mmuSetPid(struct ArmMmu *mmu, uint32_t pid);
 
 void mmuSetS(struct ArmMmu *mmu, bool on);
 void mmuSetR(struct ArmMmu *mmu, bool on);

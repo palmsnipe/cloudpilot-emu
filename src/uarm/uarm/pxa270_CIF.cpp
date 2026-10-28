@@ -9,6 +9,7 @@
 #include "pxa_DMA.h"
 #include "pxa_IC.h"
 #include "pxa_I2C.h"
+#include "savestate/savestateAll.h"
 
 namespace {
 constexpr uint32_t kBase = 0x50000000;
@@ -47,6 +48,7 @@ struct PxaCif {
     uint32_t frameCooldown;
     bool frameComplete;
     bool captureStarted;
+    bool frameFallback;
     uint8_t* rgbImage;
     uint32_t imageWidth;
     uint32_t imageHeight;
@@ -57,6 +59,7 @@ struct PxaCif {
     bool frameDataDirty;
     struct PxaDma* dma;
     struct PxaIc* ic;
+    struct Reschedule reschedule;
 };
 
 static uint32_t pxaCifChannelBytes(const PxaCif* cif, uint32_t channel) {
@@ -137,8 +140,6 @@ static const uint8_t* pxaCifSampleRgb(const PxaCif* cif, const PxaCifCrop& crop,
 }
 
 static bool pxaCifPrepareFrame(PxaCif* cif) {
-    if (!cif->rgbImage) return false;
-
     const uint32_t width = ((cif->registers[0x04 / 4] >> 15) & 0x7ff) + 1;
     const uint32_t height = (cif->registers[0x0c / 4] & 0x7ff) + 1;
     const bool planar = cif->registers[0x04 / 4] & kCicr1PlanarYcbcr;
@@ -146,6 +147,7 @@ static bool pxaCifPrepareFrame(PxaCif* cif) {
         cif->framePlanar == planar)
         return true;
 
+    if (!cif->rgbImage) return false;
     pxaCifClearFrame(cif);
 
     const size_t pixels = static_cast<size_t>(width) * height;
@@ -305,6 +307,7 @@ static bool pxaCifAccess(void* userData, uint32_t pa, uint_fast8_t size, bool wr
                     cif->frameCooldown = 0;
                     cif->frameComplete = false;
                     cif->captureStarted = false;
+                    cif->frameFallback = false;
                 }
                 if (value & kCicr0Disable) {
                     cif->registers[offset / 4] &= ~kCicr0Enable;
@@ -347,13 +350,16 @@ static bool pxaCifAccess(void* userData, uint32_t pa, uint_fast8_t size, bool wr
                 const uint32_t channelBytes = pxaCifChannelBytes(cif, channel);
                 const bool hasData = cif->fifoBytes[channel] < channelBytes;
                 static constexpr uint32_t values[] = {kPurpleY, kPurpleCb, kPurpleCr};
-                if (hasData && pxaCifPrepareFrame(cif))
+                const bool hasFrame = hasData && !cif->frameFallback && pxaCifPrepareFrame(cif);
+                if (hasFrame)
                     value = pxaCifFrameWord(cif, channel);
-                else
+                else {
+                    if (hasData) cif->frameFallback = true;
                     value = channel == 0 &&
                                     !(cif->registers[0x04 / 4] & kCicr1PlanarYcbcr)
                                 ? kPurpleUyvy
                                 : values[channel];
+                }
                 cif->captureStarted = true;
                 if (hasData)
                     cif->fifoBytes[channel] =
@@ -367,6 +373,8 @@ static bool pxaCifAccess(void* userData, uint32_t pa, uint_fast8_t size, bool wr
                     cif->fifoBytes[2] >= pxaCifChannelBytes(cif, 2)) {
                     cif->frameComplete = true;
                     cif->frameCooldown = kFrameCooldownTicks;
+                    if (cif->reschedule.rescheduleCb)
+                        cif->reschedule.rescheduleCb(cif->reschedule.ctx, RESCHEDULE_TASK_CIF);
                     cif->registers[kCisr / 4] |= kCisrEndOfFrame;
                     pxaCifUpdateDma(cif);
                     pxaCifUpdateIrq(cif);
@@ -399,6 +407,7 @@ void pxaCifReset(struct PxaCif* cif) {
     cif->frameCooldown = 0;
     cif->frameComplete = false;
     cif->captureStarted = false;
+    cif->frameFallback = false;
     cif->frameDataDirty = false;
     pxaCifUpdateDma(cif);
     pxaCifUpdateIrq(cif);
@@ -412,10 +421,15 @@ void pxaCifPeriodic(struct PxaCif* cif) {
         }
         memset(cif->fifoBytes, 0, sizeof(cif->fifoBytes));
         cif->frameComplete = false;
+        cif->frameFallback = false;
         cif->registers[kCisr / 4] |= kCisrStartOfFrame;
         pxaCifUpdateIrq(cif);
     }
     pxaCifUpdateDma(cif);
+}
+
+bool pxaCifTaskRequired(const struct PxaCif* cif) {
+    return cif->frameComplete && cif->frameCooldown > 0;
 }
 
 bool pxaCifSetRgbImage(struct PxaCif* cif, const uint8_t* pixels, uint32_t width,
@@ -446,12 +460,13 @@ bool pxaCifSetRgbImage(struct PxaCif* cif, const uint8_t* pixels, uint32_t width
 }
 
 struct PxaCif* pxaCifInit(struct ArmMem* physMem, struct PxaDma* dma, struct PxaIc* ic,
-                          struct PxaI2c* i2c, bool attachSensor) {
+                          struct PxaI2c* i2c, bool attachSensor, struct Reschedule reschedule) {
     auto* cif = static_cast<PxaCif*>(calloc(1, sizeof(PxaCif)));
     if (!cif) ERR("cannot allocate PXA270 CIF");
 
     cif->dma = dma;
     cif->ic = ic;
+    cif->reschedule = reschedule;
     pxaCifReset(cif);
 
     if (!memRegionAdd(physMem, kBase, kSize, pxaCifAccess, cif))
@@ -461,3 +476,65 @@ struct PxaCif* pxaCifInit(struct ArmMem* physMem, struct PxaDma* dma, struct Pxa
 
     return cif;
 }
+
+size_t pxaCifSavestateFrameBytes(const struct PxaCif* cif) {
+    return cif->frameData ? static_cast<size_t>(cif->frameWidth) * cif->frameHeight * 2 : 0;
+}
+
+template <typename T> void pxaCifSave(struct PxaCif* cif, T& state) {
+    auto* chunk = state.GetChunk(ChunkType::pxa270cif, 0);
+    if (!chunk) ERR("unable to allocate PXA270 camera chunk");
+    SaveChunkHelper helper(*chunk);
+    const uint32_t bytes = pxaCifSavestateFrameBytes(cif);
+    helper.DoBuffer32(cif->registers, 16).DoBuffer(cif->sensorRegisters, 256)
+        .Do8(cif->sensorRegister).Do8(cif->sensorPhase).DoBool(cif->sensorSelected)
+        .DoBool(cif->sensorRead).DoBuffer32(cif->fifoBytes, 3).Do32(cif->frameCooldown)
+        .DoBool(cif->frameComplete).DoBool(cif->captureStarted).DoBool(cif->frameFallback)
+        .DoBool(cif->frameDataDirty).Do32(cif->frameWidth).Do32(cif->frameHeight)
+        .DoBool(cif->framePlanar).Do32(bytes);
+    if (bytes) helper.DoBuffer(cif->frameData, bytes);
+}
+
+template <typename T> void pxaCifLoad(struct PxaCif* cif, T& loader) {
+    if (!loader.HasChunk(ChunkType::pxa270cif)) {
+        pxaCifReset(cif);
+        return;
+    }
+    auto* chunk = loader.GetChunkOrFail(ChunkType::pxa270cif, 0, "PXA270 camera");
+    if (!chunk) return;
+    uint32_t width = 0, height = 0, bytes = 0;
+    bool planar = false;
+    LoadChunkHelper helper(*chunk);
+    helper.DoBuffer32(cif->registers, 16).DoBuffer(cif->sensorRegisters, 256)
+        .Do8(cif->sensorRegister).Do8(cif->sensorPhase).DoBool(cif->sensorSelected)
+        .DoBool(cif->sensorRead).DoBuffer32(cif->fifoBytes, 3).Do32(cif->frameCooldown)
+        .DoBool(cif->frameComplete).DoBool(cif->captureStarted).DoBool(cif->frameFallback)
+        .DoBool(cif->frameDataDirty).Do32(width).Do32(height).DoBool(planar).Do32(bytes);
+    if (width > 2048 || height > 2048 ||
+        (bytes != 0 && (width == 0 || height == 0 ||
+                        bytes != static_cast<uint64_t>(width) * height * 2)) ||
+        (bytes == 0 && (width != 0 || height != 0))) {
+        loader.NotifyError();
+        return;
+    }
+    pxaCifClearFrame(cif);
+    if (bytes) {
+        cif->frameData = static_cast<uint8_t*>(calloc(static_cast<size_t>(bytes) + 4, 1));
+        if (!cif->frameData) {
+            loader.NotifyError();
+            return;
+        }
+        cif->frameWidth = width;
+        cif->frameHeight = height;
+        cif->framePlanar = planar;
+        helper.DoBuffer(cif->frameData, bytes);
+    }
+    pxaCifUpdateDma(cif);
+    pxaCifUpdateIrq(cif);
+    if (pxaCifTaskRequired(cif) && cif->reschedule.rescheduleCb)
+        cif->reschedule.rescheduleCb(cif->reschedule.ctx, RESCHEDULE_TASK_CIF);
+}
+
+template void pxaCifSave<Savestate<ChunkType>>(PxaCif*, Savestate<ChunkType>&);
+template void pxaCifSave<SavestateProbe<ChunkType>>(PxaCif*, SavestateProbe<ChunkType>&);
+template void pxaCifLoad<SavestateLoader<ChunkType>>(PxaCif*, SavestateLoader<ChunkType>&);

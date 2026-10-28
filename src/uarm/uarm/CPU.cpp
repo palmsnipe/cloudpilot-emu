@@ -23,6 +23,8 @@
 #include "patch68k.h"
 #include "patch_dispatch.h"
 #include "peephole.h"
+#include "pxa270_WMMX.h"
+#include "pxa_PwrClk.h"
 #include "savestate/savestateAll.h"
 #include "system_state.h"
 
@@ -34,7 +36,6 @@
 #define unlikely(x) __builtin_expect((x), 0)
 #define likely(x) __builtin_expect((x), 1)
 
-#define NO_SUPPORT_FCSE
 #define NO_STRICT_CPU
 #define NO_TRACE_PACE
 
@@ -72,7 +73,7 @@
 
 #define EXEC_FN_PREFIX_VALUE 0x53ae0000
 
-#define SAVESTATE_VERSION 3
+#define SAVESTATE_VERSION 4
 
 #ifdef __EMSCRIPTEN__
     #define PREFIX_EXEC_FN(...) (ExecFn((uint32_t)__VA_ARGS__ + EXEC_FN_PREFIX_VALUE))
@@ -117,6 +118,10 @@ struct ArmCpu {
     bool privileged;
 
     uint32_t curInstrPC;
+    // Instructions already fetched from the current 32-byte line when the
+    // XScale MMU control changes. A control-flow change discards them.
+    uint32_t transitionPc, transitionWords[7];
+    uint8_t transitionCount;
 
     struct ArmBankedRegs bank_usr;  // usr regs when in another mode
     struct ArmBankedRegs bank_svc;  // svc regs when in another mode
@@ -132,6 +137,15 @@ struct ArmCpu {
     uint16_t CPAR;
 
     struct ArmCoprocessor coproc[16];  // coprocessors
+    struct Pxa270wmmx *wmmx;
+    struct PxaPwrClk *pmu;
+    bool pmuEnabled;
+    struct {
+        uint32_t address;
+        uint_fast8_t status;
+        bool write;
+        bool pending;
+    } coprocessorFault;
 
     // various other cpu config options
     uint32_t vectorBase;  // address of vector base
@@ -204,6 +218,8 @@ static FORCE_INLINE uint32_t cpuPrvClz(uint32_t val) {
 }
 
 static FORCE_INLINE uint32_t cpuPrvROR(uint32_t val, uint_fast8_t ror) {
+    ror &= 31;
+    if (!ror) return val;
     return (val >> ror) | (val << (32 - ror));
 }
 
@@ -418,11 +434,10 @@ static void cpuPrvException(struct ArmCpu *cpu, uint32_t vector_pc, uint32_t lr,
 // input addr is VA not MVA
 static void cpuPrvHandleMemErr(struct ArmCpu *cpu, uint32_t addr, bool write, bool instrFetch,
                                uint_fast8_t fsr) {
-// FCSE
-#ifdef SUPPORT_FCSE
-    if (addr < 0x02000000UL)  // report addr is MVA
+    // FAR contains the modified virtual address after FCSE translation.
+    if (cpu->memorySystemKind == ARM_MEMORY_SYSTEM_MMU && mmuIsOn(cpu->memorySystem.mmu) &&
+        addr < 0x02000000UL)
         addr |= cpu->pid;
-#endif
 
     if (cpu->memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
         cp15MMUSetFaultStatus(cpu->cp15.cp15mmu, addr, fsr);
@@ -706,15 +721,20 @@ static FORCE_INLINE bool cpuPrvMemOpEx(struct ArmCpu *cpu, void *buf, uint32_t v
 
     if constexpr (size > 1) {
         if (vaddr & (size - 1)) {
-            if (fsrP) *fsrP = 1;  // alignment fault;
-            return false;
+            bool alignmentFault = true;
+            if constexpr (memorySystemKind == ARM_MEMORY_SYSTEM_MMU)
+                alignmentFault = cp15AlignmentFaultsEnabled(cpu->cp15.cp15mmu);
+            if (alignmentFault) {
+                if (fsrP) *fsrP = 1;
+                return false;
+            }
+
+            // ARMv5 memory transactions use the aligned address with A clear.
+            // Single-word load rotation is applied by the instruction handler;
+            // multiple-word loads must not rotate their individual values.
+            vaddr &= ~(uint32_t)(size - 1);
         }
     }
-
-// FCSE
-#ifdef SUPPORT_FCSE
-    if (vaddr < 0x02000000UL) vaddr |= cpu->pid;
-#endif
 
     uint32_t pa;
     if constexpr (memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
@@ -722,14 +742,14 @@ static FORCE_INLINE bool cpuPrvMemOpEx(struct ArmCpu *cpu, void *buf, uint32_t v
             mmuTranslate(cpu->memorySystem.mmu, vaddr, priviledged, write);
 
         if (!MMU_TRANSLATE_RESULT_OK(translateResult)) {
-            *fsrP = MMU_TRANSLATE_RESULT_FSR(translateResult);
+            if (fsrP) *fsrP = MMU_TRANSLATE_RESULT_FSR(translateResult);
             return false;
         }
 
         pa = MMU_TRANSLATE_RESULT_PA(translateResult);
     } else {
         if (!MPU_TEST_RESULT_OK(mpuTestAddress(cpu->memorySystem.mpu, vaddr, priviledged, write))) {
-            *fsrP = 1;
+            if (fsrP) *fsrP = 1;
             return false;
         }
 
@@ -796,23 +816,21 @@ static FORCE_INLINE bool cpuPrvMemOpGeneric(struct ArmCpu *cpu, void *buf, uint3
 #endif
 }
 
-// for external use
-bool cpuMemOpExternal(struct ArmCpu *cpu, void *buf, uint32_t vaddr, uint_fast8_t size,
-                      bool write)  // for external use
-{
+static bool cpuMemOpSized(struct ArmCpu *cpu, void *buf, uint32_t vaddr, uint_fast8_t size,
+                          bool write, bool privileged, uint_fast8_t *fsr) {
     if (write) {
         switch (size) {
             case 1:
-                return cpuPrvMemOpExGeneric<1, true>(cpu, buf, vaddr, true, NULL);
+                return cpuPrvMemOpExGeneric<1, true>(cpu, buf, vaddr, privileged, fsr);
 
             case 2:
-                return cpuPrvMemOpExGeneric<2, true>(cpu, buf, vaddr, true, NULL);
+                return cpuPrvMemOpExGeneric<2, true>(cpu, buf, vaddr, privileged, fsr);
 
             case 4:
-                return cpuPrvMemOpExGeneric<4, true>(cpu, buf, vaddr, true, NULL);
+                return cpuPrvMemOpExGeneric<4, true>(cpu, buf, vaddr, privileged, fsr);
 
             case 8:
-                return cpuPrvMemOpExGeneric<8, true>(cpu, buf, vaddr, true, NULL);
+                return cpuPrvMemOpExGeneric<8, true>(cpu, buf, vaddr, privileged, fsr);
 
             default:
                 ERR("invalid size %i\n", size);
@@ -820,21 +838,38 @@ bool cpuMemOpExternal(struct ArmCpu *cpu, void *buf, uint32_t vaddr, uint_fast8_
     } else {
         switch (size) {
             case 1:
-                return cpuPrvMemOpExGeneric<1, false>(cpu, buf, vaddr, true, NULL);
+                return cpuPrvMemOpExGeneric<1, false>(cpu, buf, vaddr, privileged, fsr);
 
             case 2:
-                return cpuPrvMemOpExGeneric<2, false>(cpu, buf, vaddr, true, NULL);
+                return cpuPrvMemOpExGeneric<2, false>(cpu, buf, vaddr, privileged, fsr);
 
             case 4:
-                return cpuPrvMemOpExGeneric<4, false>(cpu, buf, vaddr, true, NULL);
+                return cpuPrvMemOpExGeneric<4, false>(cpu, buf, vaddr, privileged, fsr);
 
             case 8:
-                return cpuPrvMemOpExGeneric<8, false>(cpu, buf, vaddr, true, NULL);
+                return cpuPrvMemOpExGeneric<8, false>(cpu, buf, vaddr, privileged, fsr);
 
             default:
                 ERR("invalid size %i\n", size);
         }
     }
+}
+
+bool cpuMemOpExternal(struct ArmCpu *cpu, void *buf, uint32_t vaddr, uint_fast8_t size,
+                      bool write) {
+    return cpuMemOpSized(cpu, buf, vaddr, size, write, true, nullptr);
+}
+
+bool cpuMemOpCoprocessor(struct ArmCpu *cpu, void *buf, uint32_t vaddr, uint_fast8_t size,
+                         bool write) {
+    uint_fast8_t status = 0;
+    if (cpuMemOpSized(cpu, buf, vaddr, size, write, cpu->privileged, &status)) return true;
+
+    cpu->coprocessorFault.address = vaddr;
+    cpu->coprocessorFault.status = status;
+    cpu->coprocessorFault.write = write;
+    cpu->coprocessorFault.pending = true;
+    return false;
 }
 
 void cpuInvalidateICacheRange(struct ArmCpu *cpu, uint32_t addr, uint32_t size) {
@@ -1077,12 +1112,19 @@ static void execFn_cp_mem2reg(struct ArmCpu *cpu, uint32_t instr) {
             goto invalid_instr;
     } else {  // handle LDC/STC
 
-        if (!cpu->coproc[cpNo].memAccess ||
-            !cpu->coproc[cpNo].memAccess(cpu, cpu->coproc[cpNo].userData, two,
+        cpu->coprocessorFault.pending = false;
+        if (!cpu->coproc[cpNo].memAccess) goto invalid_instr;
+        if (!cpu->coproc[cpNo].memAccess(cpu, cpu->coproc[cpNo].userData, two,
                                          !!(instr & 0x00400000UL), !(instr & 0x00100000UL),
                                          (instr >> 12) & 0x0F, mode & ARM_MODE_5_REG, addBefore,
-                                         addAfter, (mode & ARM_MODE_5_IS_OPTION) ? &memVal8 : NULL))
+                                         addAfter, (mode & ARM_MODE_5_IS_OPTION) ? &memVal8 : NULL)) {
+            if (cpu->coprocessorFault.pending) {
+                cpuPrvHandleMemErr(cpu, cpu->coprocessorFault.address, cpu->coprocessorFault.write,
+                                   false, cpu->coprocessorFault.status);
+                return;
+            }
             goto invalid_instr;
+        }
     }
 
     return;
@@ -1145,7 +1187,7 @@ static void execFn_swb(struct ArmCpu *cpu, uint32_t instr) {
                 cpuPrvHandleMemErr(cpu, ea, false, false, fsr);
                 return;
             }
-            op1 = memVal32;
+            op1 = cpuPrvROR(memVal32, (ea & 3) * 8);
             memVal32 = cpuPrvGetRegNotPC(cpu, instr & 0x0F);
             ok = cpuPrvMemOp<memorySystemKind, 4, true>(cpu, &memVal32, ea, cpu->privileged, &fsr);
             if (!ok) {
@@ -1614,9 +1656,9 @@ static void execFn_dproc(struct ArmCpu *cpu, uint32_t instr) {
             res = res64 = (uint64_t)op1 + op2 + ((cpu->flags & ARM_SR_C) >> 29);
             if (setFlags) {  // hard to get this right in C in 32 bits so go to 64...
                 cOut = res64 >> 32;
-                cpuPrvSignedAdditionWithPossibleCarryOverflows(op1, op2, res);
                 cpu->flags &= ~ARM_SR_V;
-                if ((res64 >> 31) == 1 || (res64 >> 31) == 2) cpu->flags |= ARM_SR_V;
+                if (cpuPrvSignedAdditionWithPossibleCarryOverflows(op1, op2, res))
+                    cpu->flags |= ARM_SR_V;
             }
             break;
 
@@ -1782,6 +1824,8 @@ static void execFn_memop_load_store_2(struct ArmCpu *cpu, uint32_t instr) {
                 cpuPrvHandleMemErr(cpu, ea, false, false, fsr);
                 return;
             }
+
+            memVal32 = cpuPrvROR(memVal32, (ea & 3) * 8);
 
             destReg = (instr >> 12) & 0x0F;
 
@@ -3207,10 +3251,12 @@ static ImmShift cpuPrvImmShiftImmTableEntry(uint32_t key) {
 }
 
 void cpuReset(struct ArmCpu *cpu, uint32_t pc) {
+    cpu->transitionCount = 0;
     cpu->I = true;  // start w/o interrupts in supervisor mode
     cpu->F = true;
     cpu->M = ARM_SR_MODE_SVC;
     cpu->privileged = true;
+    cpu->pid = 0;
 
     cpuPrvSetPC(cpu, pc);
     icacheInval(cpu->ic);
@@ -3219,6 +3265,7 @@ void cpuReset(struct ArmCpu *cpu, uint32_t pc) {
     switch (cpu->memorySystemKind) {
         case ARM_MEMORY_SYSTEM_MMU:
             mmuReset(cpu->memorySystem.mmu);
+            mmuSetPid(cpu->memorySystem.mmu, 0);
             break;
 
         case ARM_MEMORY_SYSTEM_MPU:
@@ -3507,12 +3554,7 @@ ATTR_EMCC_NOINLINE static uint32_t cpuCycleThumb(struct ArmCpu *cpu, uint32_t cy
 
         cycleAcc += 1;
 
-        // FCSE
-#ifdef SUPPORT_FCSE
-        if (fetchPc < 0x02000000UL) fetchPc |= cpu->pid;
-#endif
-
-        ok = icacheFetch<memorySystemKind, 2, injected>(cpu->ic, cpu->curInstrPC, &fsr,
+        ok = icacheFetch<memorySystemKind, 2, injected>(cpu->ic, cpu->curInstrPC, cpu->privileged, &fsr,
                                                         translatedInstr, decoded);
 
         if (!ok) {
@@ -3529,6 +3571,7 @@ ATTR_EMCC_NOINLINE static uint32_t cpuCycleThumb(struct ArmCpu *cpu, uint32_t cy
 #else
         cpuPrvDecompressExecFn(decoded)(cpu, translatedInstr);
 #endif
+        if (unlikely(cpu->pmuEnabled)) pxaPwrClkAccountInstruction(cpu->pmu);
 
         if constexpr (injected) {
             if (cpu->regs[REG_NO_PC] == INJECTED_CALL_LR_MAGIC)
@@ -3558,13 +3601,19 @@ ATTR_EMCC_NOINLINE static uint32_t cpuCycleArm(struct ArmCpu *cpu, uint32_t cycl
 
         cycleAcc += 1;
 
-        // FCSE
-#ifdef SUPPORT_FCSE
-        if (fetchPc < 0x02000000UL) fetchPc |= cpu->pid;
-#endif
-
-        ok = icacheFetch<memorySystemKind, 4, injected>(cpu->ic, cpu->curInstrPC, &fsr, instr,
-                                                        decoded);
+        if (cpu->transitionCount && cpu->curInstrPC == cpu->transitionPc) {
+            instr = cpu->transitionWords[0];
+            decoded = cpuDecodeArm<memorySystemKind>(instr);
+            --cpu->transitionCount;
+            memmove(cpu->transitionWords, cpu->transitionWords + 1,
+                    cpu->transitionCount * sizeof(*cpu->transitionWords));
+            cpu->transitionPc += 4;
+            ok = true;
+        } else {
+            cpu->transitionCount = 0;
+            ok = icacheFetch<memorySystemKind, 4, injected>(cpu->ic, cpu->curInstrPC,
+                                                           cpu->privileged, &fsr, instr, decoded);
+        }
 
         if (!ok) {
             cpuPrvHandleMemErr(cpu, cpu->curInstrPC, false, true, fsr);
@@ -3580,6 +3629,7 @@ ATTR_EMCC_NOINLINE static uint32_t cpuCycleArm(struct ArmCpu *cpu, uint32_t cycl
 #else
         cpuPrvDecompressExecFn(decoded)(cpu, instr);
 #endif
+        if (unlikely(cpu->pmuEnabled)) pxaPwrClkAccountInstruction(cpu->pmu);
 
         if constexpr (injected) {
             if (cpu->regs[REG_NO_PC] == INJECTED_CALL_LR_MAGIC)
@@ -3708,6 +3758,12 @@ void cpuCoprocessorRegister(struct ArmCpu *cpu, uint8_t cpNum, struct ArmCoproce
     cpu->coproc[cpNum] = *coproc;
 }
 
+void cpuAttachWmmx(struct ArmCpu *cpu, struct Pxa270wmmx *wmmx) { cpu->wmmx = wmmx; }
+
+void cpuAttachPmu(struct ArmCpu *cpu, struct PxaPwrClk *pmu) { cpu->pmu = pmu; }
+
+void cpuSetPmuEnabled(struct ArmCpu *cpu, bool enabled) { cpu->pmuEnabled = enabled; }
+
 void cpuSetVectorAddr(struct ArmCpu *cpu, uint32_t adr) { cpu->vectorBase = adr; }
 
 uint16_t cpuGetCPAR(struct ArmCpu *cpu) { return cpu->CPAR; }
@@ -3724,7 +3780,12 @@ void cpuWakeup(struct ArmCpu *cpu) {
     cpuUpdateSlowPath(cpu);
 }
 
-void cpuSetPid(struct ArmCpu *cpu, uint32_t pid) { cpu->pid = pid; }
+void cpuSetPid(struct ArmCpu *cpu, uint32_t pid) {
+    pid &= 0xfe000000u;
+    if (cpu->pid != pid) icacheInval(cpu->ic);
+    cpu->pid = pid;
+    if (cpu->memorySystemKind == ARM_MEMORY_SYSTEM_MMU) mmuSetPid(cpu->memorySystem.mmu, pid);
+}
 
 uint32_t cpuGetPid(struct ArmCpu *cpu) { return cpu->pid; }
 
@@ -3756,6 +3817,23 @@ struct ArmMpu *cpuGetMPU(struct ArmCpu *cpu) {
 
 struct ArmMem *cpuGetMem(struct ArmCpu *cpu) { return cpu->mem; }
 
+void cpuPrefetchMmuTransition(struct ArmCpu *cpu) {
+    cpu->transitionCount = 0;
+    if (cpu->T || cpu->modePace || cpu->memorySystemKind != ARM_MEMORY_SYSTEM_MMU) return;
+    const uint32_t first = cpu->regs[REG_NO_PC];
+    if (!(first & 31)) return;  // The control write ended at the line boundary.
+    const unsigned count = (32 - (first & 31)) / 4;
+    cpu->transitionPc = first;
+    for (unsigned i = 0; i < count && i < 7; ++i) {
+        uint32_t instruction = 0, decoded = 0;
+        uint_fast8_t fsr = 0;
+        if (!icacheFetch<ARM_MEMORY_SYSTEM_MMU, 4>(cpu->ic, first + 4 * i, cpu->privileged,
+                                                   &fsr, instruction, decoded))
+            break;
+        cpu->transitionWords[cpu->transitionCount++] = instruction;
+    }
+}
+
 uint32_t cpuGetMemorySystemKind(struct ArmCpu *cpu) { return cpu->memorySystemKind; }
 
 void cpuAddM68kTrap0Handler(struct ArmCpu *cpu, uint32_t address, M68kTrapHandler handler) {
@@ -3781,6 +3859,7 @@ uint32_t cpuGetCurInstrPC(struct ArmCpu *cpu) { return cpu->curInstrPC; }
 template <typename T>
 void cpuSave(ArmCpu *cpu, T &savestate) {
     paceSave(savestate);
+    if (cpu->wmmx) pxa270wmmxSave(cpu->wmmx, savestate);
 
     if (cpu->memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
         mmuSave(cpu->memorySystem.mmu, savestate);
@@ -3804,6 +3883,7 @@ void cpuLoad(ArmCpu *cpu, T &loader) {
     icacheInval(cpu->ic);
 
     paceLoad(loader);
+    if (cpu->wmmx) pxa270wmmxLoad(cpu->wmmx, loader);
 
     if (cpu->memorySystemKind == ARM_MEMORY_SYSTEM_MMU) {
         mmuLoad(cpu->memorySystem.mmu, loader);
@@ -3825,7 +3905,16 @@ void cpuLoad(ArmCpu *cpu, T &loader) {
     }
 
     LoadChunkHelper helper(*chunk);
+    if (version < 4) cpu->transitionCount = 0;
     cpu->DoSaveLoad(helper, version);
+    if (cpu->transitionCount > 7 || (cpu->transitionCount && (cpu->transitionPc & 3))) {
+        cpu->transitionCount = 0;
+        loader.NotifyError();
+        return;
+    }
+
+    if (cpu->memorySystemKind == ARM_MEMORY_SYSTEM_MMU)
+        mmuSetPid(cpu->memorySystem.mmu, cpu->pid);
 
     cpu->waitingEventsTotal = cpu->waitingFiqs + cpu->waitingIrqs;
     cpuUpdateSlowPath(cpu);
@@ -3854,6 +3943,8 @@ void ArmCpu::DoSaveLoad(U &chunkHelper, uint32_t version) {
     bank_und.DoSaveLoad(chunkHelper);
     bank_irq.DoSaveLoad(chunkHelper);
     bank_fiq.DoSaveLoad(chunkHelper);
+    if (version >= 4)
+        chunkHelper.Do32(transitionPc).DoBuffer32(transitionWords, 7).Do8(transitionCount);
 }
 
 template <typename T>

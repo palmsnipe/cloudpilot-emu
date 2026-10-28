@@ -7,6 +7,7 @@
 
 #include "cputil.h"
 #include "mem.h"
+#include "savestate/savestateAll.h"
 
 #define PXA270_IMC_BASE 0x58000000ul
 #define PXA270_IMC_SIZE 0x0c
@@ -64,3 +65,26 @@ struct PxaImc* pxaImcInit(struct ArmMem* physMem) {
 
     return imc;
 }
+
+template <typename T> void pxaImcSave(struct PxaImc* imc, T& state) {
+    auto* chunk = state.GetChunk(ChunkType::pxa270imc, 0);
+    if (!chunk) ERR("unable to allocate PXA270 IMC chunk");
+    SaveChunkHelper helper(*chunk);
+    helper.Do32(imc->mcr).Do8(imc->impmsr);
+}
+
+template <typename T> void pxaImcLoad(struct PxaImc* imc, T& loader) {
+    if (!loader.HasChunk(ChunkType::pxa270imc)) {
+        imc->mcr = 0;
+        imc->impmsr = 0;
+        return;
+    }
+    auto* chunk = loader.GetChunkOrFail(ChunkType::pxa270imc, 0, "PXA270 IMC");
+    if (!chunk) return;
+    LoadChunkHelper helper(*chunk);
+    helper.Do32(imc->mcr).Do8(imc->impmsr);
+}
+
+template void pxaImcSave<Savestate<ChunkType>>(PxaImc*, Savestate<ChunkType>&);
+template void pxaImcSave<SavestateProbe<ChunkType>>(PxaImc*, SavestateProbe<ChunkType>&);
+template void pxaImcLoad<SavestateLoader<ChunkType>>(PxaImc*, SavestateLoader<ChunkType>&);

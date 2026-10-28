@@ -27,6 +27,7 @@ struct TlbEntry {
 struct ArmMmu {
     struct ArmMem *mem;
     uint32_t transTablPA;
+    uint32_t pid;
     uint8_t S;
     uint8_t R;
     uint8_t xscale;
@@ -69,13 +70,13 @@ struct ArmMmu *mmuInit(struct ArmMem *mem, bool xscaleMode) {
 
 bool mmuIsOn(struct ArmMmu *mmu) { return mmu->transTablPA != MMU_DISABLED_TTP; }
 
-static inline uint8_t checkPermissionsForWrite(struct ArmMmu *mmu, uint_fast8_t ap,
-                                               uint_fast8_t domain, bool section,
-                                               bool priviledged) {
+static inline uint8_t checkPermissions(struct ArmMmu *mmu, uint_fast8_t ap,
+                                       uint_fast8_t domain, bool section,
+                                       bool privileged, bool write) {
     switch ((mmu->domainCfg >> (domain * 2)) & 3) {
         case 0:  // NO ACCESS:
         case 2:  // RESERVED: unpredictable	(treat as no access)
-            return (section ? 0x08 : 0xB) | (domain << 4);  // section or page domain fault
+            return (section ? 0x09 : 0x0b) | (domain << 4);  // section or page domain fault
 
         case 1:  // CLIENT: check permissions
             break;
@@ -84,22 +85,29 @@ static inline uint8_t checkPermissionsForWrite(struct ArmMmu *mmu, uint_fast8_t 
             return 0;
     }
 
-    // check permissions
-
+    bool allowed = false;
     switch (ap) {
         case 0:
+            // S=1,R=0 permits privileged reads; S=0,R=1 permits all reads.
+            // S=R=1 is reserved, and is treated as no access.
+            allowed = !write && ((mmu->S && !mmu->R && privileged) ||
+                                 (!mmu->S && mmu->R));
             break;
 
         case 1:
+            allowed = privileged;
+            break;
+
         case 2:
-            if (!priviledged) break;
-            return 0;
+            allowed = privileged || !write;
+            break;
 
         case 3:
-            return 0;
+            allowed = true;
+            break;
     }
 
-    // perm_err:
+    if (allowed) return 0;
     return (section ? 0x0D : 0x0F) | (domain << 4);  // section or subpage permission fault
 }
 
@@ -107,7 +115,7 @@ static FORCE_INLINE MMUTranslateResult translateAndCache(struct ArmMmu *mmu, uin
                                                          bool priviledged, bool write) {
     bool c = false;
     bool section = false, coarse = true, pxa_tex_page = false;
-    uint32_t va, paPage = 0, sz, t, pa;
+    uint32_t va, paPage = 0, sz, t, pa, domainAccess;
     int_fast16_t i;
     uint_fast8_t dom, ap = 0;
     uint8_t fsr;
@@ -147,6 +155,12 @@ static FORCE_INLINE MMUTranslateResult translateAndCache(struct ArmMmu *mmu, uin
             t += (adr & 0x000FFC00UL) >> 8;
             break;
     }
+
+    // Page domains are selected by the first-level descriptor, before the
+    // second-level descriptor is accessed.
+    domainAccess = (mmu->domainCfg >> (dom * 2)) & 3;
+    if (domainAccess == 0 || domainAccess == 2)
+        return TRANSLATE_RESULT_FAULT(0x0b | (dom << 4));
 
     // read second level table
     if (!memAccess(mmu->mem, t, 4, false, &t)) {
@@ -231,10 +245,8 @@ translated:
         }
     }
 
-    if (write) {
-        fsr = checkPermissionsForWrite(mmu, ap, dom, section, priviledged);
-        if (fsr) return TRANSLATE_RESULT_FAULT(fsr);
-    }
+    fsr = checkPermissions(mmu, ap, dom, section, priviledged, write);
+    if (fsr) return TRANSLATE_RESULT_FAULT(fsr);
 
     result = pa;
 
@@ -246,18 +258,17 @@ translated:
 MMUTranslateResult mmuTranslate(struct ArmMmu *mmu, uint32_t addr, bool priviledged, bool write) {
     if (mmu->transTablPA == MMU_DISABLED_TTP) return addr;
 
+    if (addr < 0x02000000u) addr |= mmu->pid;
+
     struct TlbEntry *tlbEntry = mmu->tlb + (addr >> 12);
 
     if (tlbEntry->revision != mmu->revision) {
         return translateAndCache(mmu, addr, priviledged, write);
     }
 
-    if (write) {
-        uint8_t fsr = checkPermissionsForWrite(mmu, tlbEntry->ap, tlbEntry->domain,
-                                               tlbEntry->section, priviledged);
-
-        if (fsr) return TRANSLATE_RESULT_FAULT(fsr);
-    }
+    uint8_t fsr = checkPermissions(mmu, tlbEntry->ap, tlbEntry->domain, tlbEntry->section,
+                                   priviledged, write);
+    if (fsr) return TRANSLATE_RESULT_FAULT(fsr);
 
     uint64_t result = (addr & 0xfff) + (tlbEntry->pa << 12);
 
@@ -272,6 +283,8 @@ void mmuSetTTP(struct ArmMmu *mmu, uint32_t ttp) {
     mmuTlbFlush(mmu);
     mmu->transTablPA = ttp;
 }
+
+void mmuSetPid(struct ArmMmu *mmu, uint32_t pid) { mmu->pid = pid & 0xfe000000u; }
 
 void mmuSetS(struct ArmMmu *mmu, bool on) { mmu->S = on; }
 

@@ -41,7 +41,14 @@ struct PxaI2s {
 };
 
 static void pxaI2sPrvIrqUpdate(struct PxaI2s *i2s) {
-    pxaIcInt(i2s->ic, PXA_I_I2S, !!(i2s->sasr0 & i2s->saimr & 0x78));
+    pxaIcInt(i2s->ic, PXA_I_I2S,
+             (i2s->sacr0 & 1) && !(i2s->sasr0 & 0x80) &&
+                 (i2s->sasr0 & i2s->saimr & 0x78));
+}
+
+static void pxaI2sPrvCompleteShutdown(struct PxaI2s *i2s) {
+    if ((i2s->sasr0 & 0x80) && !i2s->txFifoEnts && !i2s->rxFifoEnts)
+        i2s->sasr0 &= ~0x80;
 }
 
 static void pxaI2sPrvTxFifoRecalc(struct PxaI2s *i2s) {
@@ -50,7 +57,8 @@ static void pxaI2sPrvTxFifoRecalc(struct PxaI2s *i2s) {
     i2s->sasr0 |= (i2s->txFifoEnts & 0x0f) << 8;
     if (i2s->txFifoEnts != sizeof(i2s->txFifo) / sizeof(*i2s->txFifo)) i2s->sasr0 |= 0x01;
 
-    if (i2s->txFifoEnts < ((i2s->sacr0 >> 8) & 0x0f)) i2s->sasr0 |= 0x08;
+    if ((i2s->sacr0 & 1) && i2s->txFifoEnts < ((i2s->sacr0 >> 8) & 0x0f) + 1)
+        i2s->sasr0 |= 0x08;
 
     pxaI2sPrvIrqUpdate(i2s);
     pxaDmaExternalReq(i2s->dma, DMA_CMR_I2S_TX, !!(i2s->sasr0 & 0x08));
@@ -60,9 +68,11 @@ static void pxaI2sPrvRxFifoRecalc(struct PxaI2s *i2s) {
     i2s->sasr0 &= ~0xf012;
 
     i2s->sasr0 |= (i2s->rxFifoEnts & 0x0f) << 12;
-    if (!i2s->rxFifoEnts) i2s->sasr0 |= 0x02;
+    if (i2s->rxFifoEnts) i2s->sasr0 |= 0x02;
 
-    if (i2s->rxFifoEnts >= ((i2s->sacr0 >> 12) & 0x0f) + 1) i2s->sasr0 |= 0x10;
+    if (((i2s->sacr0 & 1) && i2s->rxFifoEnts >= ((i2s->sacr0 >> 12) & 0x0f) + 1) ||
+        ((i2s->sasr0 & 0x80) && i2s->rxFifoEnts))
+        i2s->sasr0 |= 0x10;
 
     pxaI2sPrvIrqUpdate(i2s);
 
@@ -82,11 +92,13 @@ static bool pxaI2sPrvFifoW(struct PxaI2s *i2s, uint32_t val) {
 
 static bool pxaI2sPrvFifoR(struct PxaI2s *i2s, uint32_t *valP) {
     if (!i2s->rxFifoEnts) {
+        if (!(i2s->sacr0 & 1) && !(i2s->sasr0 & 0x80)) { *valP = 0; return true; }
         fprintf(stderr, "RX fifo underrun\n");
         return false;
     }
     *valP = i2s->rxFifo[0];
     memmove(i2s->rxFifo + 0, i2s->rxFifo + 1, sizeof(*i2s->rxFifo) * --i2s->rxFifoEnts);
+    pxaI2sPrvCompleteShutdown(i2s);
     pxaI2sPrvRxFifoRecalc(i2s);
 
     return true;
@@ -105,13 +117,27 @@ static bool pxaI2sPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size, 
 
     pa = (pa - PXA_I2S_BASE) >> 2;
 
+    if (write && (i2s->sasr0 & 0x80)) return true;
     if (write) val = *(uint32_t *)buf;
 
     switch (pa) {
         case 0:
-            if (write)
+            if (write) {
+                const bool stopping = (i2s->sacr0 & 1) && !(val & 1);
                 i2s->sacr0 = val & 0xff3d;
-            else
+                if (stopping) {
+                    if (i2s->sacr1 & 0x10) i2s->txFifoEnts = 0;
+                    if (i2s->rxFifoEnts) {
+                        const unsigned threshold = ((i2s->sacr0 >> 12) & 0x0f) + 1;
+                        while (i2s->rxFifoEnts < threshold)
+                            i2s->rxFifo[i2s->rxFifoEnts++] = 0;
+                    }
+                    i2s->sasr0 |= 0x80;
+                    pxaI2sPrvCompleteShutdown(i2s);
+                }
+                pxaI2sPrvTxFifoRecalc(i2s);
+                pxaI2sPrvRxFifoRecalc(i2s);
+            } else
                 val = i2s->sacr0;
             break;
 
@@ -130,16 +156,18 @@ static bool pxaI2sPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size, 
             break;
 
         case 5:
-            if (write)
+            if (write) {
                 i2s->saimr = val & 0x78;
-            else
+                pxaI2sPrvIrqUpdate(i2s);
+            } else
                 val = i2s->saimr;
             break;
 
         case 6:
-            if (write)
+            if (write) {
                 i2s->sasr0 &= ~(val & 0x60);
-            else
+                pxaI2sPrvIrqUpdate(i2s);
+            } else
                 return false;
             break;
 
@@ -185,6 +213,16 @@ struct PxaI2s *pxaI2sInit(struct ArmMem *physMem, struct PxaIc *ic, struct PxaDm
 }
 
 void pxaI2sPeriodic(struct PxaI2s *i2s) {
+    if (i2s->sasr0 & 0x80) {
+        if (i2s->txFifoEnts)
+            memmove(i2s->txFifo, i2s->txFifo + 1,
+                    sizeof(*i2s->txFifo) * --i2s->txFifoEnts);
+        pxaI2sPrvCompleteShutdown(i2s);
+        pxaI2sPrvTxFifoRecalc(i2s);
+        pxaI2sPrvRxFifoRecalc(i2s);
+        return;
+    }
+    if (!(i2s->sacr0 & 1)) return;
     uint32_t val = 0;
 
     // consume a sample if tx is allowed
@@ -224,6 +262,8 @@ void pxaI2sLoad(struct PxaI2s *i2s, T &loader) {
 
     LoadChunkHelper helper(*chunk);
     i2s->DoSaveLoad(helper);
+    pxaI2sPrvTxFifoRecalc(i2s);
+    pxaI2sPrvRxFifoRecalc(i2s);
 }
 
 template void pxaI2sSave<Savestate<ChunkType>>(PxaI2s *i2s, Savestate<ChunkType> &savestate);

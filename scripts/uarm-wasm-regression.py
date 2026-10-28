@@ -21,6 +21,8 @@ def main():
     parser.add_argument('--session', required=True, type=Path)
     parser.add_argument('--toolchain-root', required=True, type=Path)
     parser.add_argument('--initial-tap', nargs=2, type=int, metavar=('X', 'Y'))
+    parser.add_argument('--skip-power-cycle', action='store_true',
+                        help='run the probe without the power cycle for comparison')
     parser.add_argument('--output-dir', type=Path)
     args = parser.parse_args()
 
@@ -33,6 +35,8 @@ def main():
     command = ['node', str(ROOT / 'scripts/uarm-wasm-regression.mjs'), str(session), str(output), args.device]
     if args.initial_tap:
         command.extend(map(str, args.initial_tap))
+    if args.skip_power_cycle:
+        command.append('--skip-power-cycle')
     subprocess.run(command, check=True)
 
     archive = output / 'results.zip'
@@ -44,7 +48,8 @@ def main():
             all(abs(a - b) <= 3 for a, b in zip(strokes[-1][:2], expected))
             for expected in ((60, 124), (179, 35)))):
         raise AssertionError(f'probe did not receive the expected TX landscape touch: {strokes}')
-    print(f'Optimized {args.device} WebAssembly: ROM audio, preferences, alarm, MIDI and touch passed')
+    power = '' if args.skip_power_cycle else 'power cycle, '
+    print(f'Optimized {args.device} WebAssembly: {power}ROM audio, preferences, alarm, MIDI and touch passed')
 
 
 if __name__ == '__main__':

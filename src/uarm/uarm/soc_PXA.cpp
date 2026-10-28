@@ -15,6 +15,7 @@
 #include "device.h"
 #include "device_configuration.h"
 #include "keys.h"
+#include "pace.h"
 #include "pace_patch.h"
 #include "patch68k.h"
 #include "patch_dispatch.h"
@@ -40,6 +41,7 @@
 #include "pxa_MemCtrl.h"
 #include "pxa_PWM.h"
 #include "pxa_PwrClk.h"
+#include "pxa_identity.h"
 #include "pxa_RTC.h"
 #include "pxa_SSP.h"
 #include "pxa_TIMR.h"
@@ -50,10 +52,6 @@
 #include "system_state.h"
 
 #define SAVESTATE_VERSION 2
-
-#define CPUID_PXA255 0x69052D06ul  // spepping A0
-#define CPUID_PXA260 0x69052D06ul  // spepping B1
-#define CPUID_PXA270 0x49265013ul  // stepping C0
 
 #define SRAM_BASE 0x5c000000ul
 #define SRAM_SIZE 0x00040000ul
@@ -76,6 +74,44 @@ constexpr uint32_t PALM_ALARM_DURATION_MS = 1860;
 constexpr uint32_t PALM_SOUND_RESOURCE_TYPE = 0x77617665;  // 'wave'
 constexpr uint16_t PALM_SOUND_RESOURCE_BASE = 9999;
 
+// Preserve only the units whose power domains survive a sleep-exit reset.
+struct SleepRetainedDevices {
+    PxaRtc *rtc;
+    PxaTimr *timer;
+    PxaI2c *powerI2c;
+    SystemState *system;
+    PatchDispatch *patches;
+    bool keepTimer, keepI2c;
+
+    template <typename T> void Save(T &state) {
+        pxaRtcSave(rtc, state);
+        if (keepTimer) pxaTimrSave(timer, state);
+        if (keepI2c) pxaI2cSave(powerI2c, state, 1);
+        // The guest resumes its existing Palm OS process after the boot ROM;
+        // preserve the emulator-side context attached to that process too.
+        systemStateSave(system, state);
+        patchDispatchSave(patches, state);
+        paceSave(state);
+    }
+    void Load(SavestateLoader<ChunkType> &state) {
+        pxaRtcLoad(rtc, state);
+        if (keepTimer) pxaTimrLoad(timer, state);
+        if (keepI2c) pxaI2cLoad(powerI2c, state, 1);
+        systemStateLoad(system, state);
+        patchDispatchLoad(patches, state);
+        paceLoad(state);
+    }
+};
+
+struct StandbyResetDevices {
+    PxaTimr *timer;
+    PxaI2c *powerI2c;
+    void Load(SavestateLoader<ChunkType> &state) {
+        pxaTimrLoad(timer, state);
+        pxaI2cLoad(powerI2c, state, 1);
+    }
+};
+
 SocPXA::SocPXA(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const uint32_t romSize,
                uint8_t *nandContent, size_t nandSize, int gdbPort, uint_fast8_t socRev) {
     RomInfo5 romInfo(romData, romSize);
@@ -96,14 +132,15 @@ SocPXA::SocPXA(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, con
     SetupScheduler();
 
     cpu = cpuInit(ROM_BASE, mem, ARM_MEMORY_SYSTEM_MMU, true /* xscale */, false /* omap */,
-                  gdbPort, socRev ? ((socRev == 1) ? CPUID_PXA260 : CPUID_PXA270) : CPUID_PXA255,
-                  0x0B16A16AUL, patchDispatch, pacePatch, systemState);
+                  gdbPort, pxaCpuIdForSocRev(socRev), pxaCacheIdForSocRev(socRev), patchDispatch, pacePatch,
+                  systemState);
 
     patchDispatchSetCpu(patchDispatch, cpu);
 
     syscallDispatch = initSyscallDispatch(this);
     patchContext = registerPatches(patchDispatch, syscallDispatch, cpu, systemState, deviceType,
-                                   this);
+                                   this, socRev == 2 ? PATCH_FEATURE_ALL & ~PATCH_FEATURE_NO_SLEEP
+                                                     : PATCH_FEATURE_ALL);
 
     ram = ramInit(mem, this, RAM_BASE, ramSize, &bufferMemory, true);
     rom = romInit(mem, ROM_BASE, romData, romSize);
@@ -150,17 +187,28 @@ SocPXA::SocPXA(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, con
     }
 
     gpio = pxaGpioInit(mem, ic, socRev);
+    // Both Palm boards connect their keys to the same PXA27x matrix pins.
+    if (socRev == 2 && (deviceType == deviceTypeTX || deviceType == deviceTypeZire72))
+        pxaKpcSetGpio(kpc, gpio);
     tmr = pxaTimrInit(mem, ic, socRev == 2);
-    rtc = pxaRtcInit(mem, ic);
-    ffUart = pxaUartInit(mem, rescheduleCb, ic, PXA_FFUART_BASE, PXA_I_FFUART);
-    stUart = pxaUartInit(mem, rescheduleCb, ic, PXA_STUART_BASE, PXA_I_STUART);
-    btUart = pxaUartInit(mem, rescheduleCb, ic, PXA_BTUART_BASE, PXA_I_BTUART);
+    if (socRev == 2) {
+        pxaGpioSetTimer(gpio, tmr);
+        pxaTimrSetReschedule(tmr, rescheduleCb);
+    }
+    rtc = pxaRtcInit(mem, ic, nullptr, nullptr, socRev == 2);
+    ffUart = pxaUartInit(mem, rescheduleCb, ic, dma, PXA_FFUART_BASE, PXA_I_FFUART, DMA_CMR_FFUART_RX);
+    stUart = pxaUartInit(mem, rescheduleCb, ic, dma, PXA_STUART_BASE, PXA_I_STUART, DMA_CMR_STUART_RX);
+    btUart = pxaUartInit(mem, rescheduleCb, ic, dma, PXA_BTUART_BASE, PXA_I_BTUART, DMA_CMR_BTUART_RX);
 
     if (socRev != 2) {
-        hwUart = pxaUartInit(mem, rescheduleCb, ic, PXA_HWUART_BASE, PXA_I_HWUART);
+        hwUart = pxaUartInit(mem, rescheduleCb, ic, dma, PXA_HWUART_BASE, PXA_I_HWUART, -1);
     }
 
-    pwrClk = pxaPwrClkInit(cpu, mem, this, socRev == 2);
+    pwrClk = pxaPwrClkInit(cpu, mem, this, socRev == 2, ic);
+    if (socRev == 2) pxaPwrClkSetGpio(pwrClk, gpio);
+    pxaRtcSetWakeCallback(rtc, [](void *context) {
+        pxaPwrClkRtcMatch(static_cast<PxaPwrClk *>(context));
+    }, pwrClk);
 
     if (socRev == 2) {
         pwrI2c = pxaI2cInit(mem, ic, dma, PXA_PWR_I2C_BASE, PXA_I_PWR_I2C);
@@ -191,13 +239,15 @@ SocPXA::SocPXA(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, con
         // SSP3
         ssp[2] = pxaSspInit(mem, rescheduleCb, ic, dma, PXA_SSP3_BASE, PXA_I_SSP3, DMA_CMR_SSP3_RX);
 
+        for (unsigned i = 0; i < 3; ++i) pxaSspSetTimer(ssp[i], tmr, i + 1);
+
         udc2 = pxa270UdcInit(mem, ic, dma);
     }
 
     i2s = pxaI2sInit(mem, ic, dma);
 
     if (socRev == 2)
-        cif = pxaCifInit(mem, dma, ic, i2c, deviceType == deviceTypeZire72);
+        cif = pxaCifInit(mem, dma, ic, i2c, deviceType == deviceTypeZire72, rescheduleCb);
 
     pwm[0] = pxaPwmInit(mem, PXA_PWM0_BASE);
     pwm[1] = pxaPwmInit(mem, PXA_PWM1_BASE);
@@ -406,9 +456,22 @@ void SocPXA::OnPenUp() {
 
 
 uint32_t SocPXA::DispatchTicks(uint32_t clientType, uint32_t batchedTicks) {
+    if (socRev == 2 && sleeping && pxaPwrClkLowPowerMode(pwrClk) >= 2) {
+        const uint32_t piMode = (pxaPwrClkLowPowerConfig(pwrClk) >> 2) & 3;
+        if (clientType == SCHEDULER_TASK_TIMER && piMode != 2) return 0;
+        if (clientType == SCHEDULER_TASK_LCD || clientType == SCHEDULER_TASK_I2S ||
+            clientType == SCHEDULER_TASK_PCM || clientType == SCHEDULER_TASK_AUX_1)
+            return 0;
+    }
     switch (clientType) {
         case SCHEDULER_TASK_TIMER:
             pxaTimrTick(tmr, batchedTicks);
+
+            if (pxaTimrTakeWatchdogReset(tmr)) {
+                watchdogResetRequested = true;
+                scheduler->StopAfterCurrentTask();
+                return 0;
+            }
 
             return sleeping ? pxaTimrTicksToNextInterrupt(tmr) : 1;
 
@@ -436,6 +499,10 @@ uint32_t SocPXA::DispatchTicks(uint32_t clientType, uint32_t batchedTicks) {
             PumpEventQueues();
             return 1;
 
+        case SCHEDULER_TASK_AUX_3:
+            pxaRtcTickMs(rtc, batchedTicks);
+            return 1;
+
         default:
             ERR("invalid client type\n");
     }
@@ -444,16 +511,67 @@ uint32_t SocPXA::DispatchTicks(uint32_t clientType, uint32_t batchedTicks) {
 void SocPXA::OnSetFramebufferDirty() { pxaLcdSetFramebufferDirty(lcd); }
 
 bool SocPXA::OnSleep() {
-    if (cpuHasPendingInterrupt(cpu)) return false;
+    const uint8_t mode = socRev == 2 ? pxaPwrClkLowPowerMode(pwrClk) : 0;
+    if (mode < 2 && cpuHasPendingInterrupt(cpu)) return false;
 
-    scheduler->RescheduleTaskAtLeast(SCHEDULER_TASK_TIMER, pxaTimrTicksToNextInterrupt(tmr));
+    if (mode < 2)
+        scheduler->RescheduleTaskAtLeast(SCHEDULER_TASK_TIMER, pxaTimrTicksToNextInterrupt(tmr));
     cpuSetSlowPath(cpu, SLOW_PATH_REASON_RESCHEDULE);
 
     return true;
 }
 
+bool SocPXA::MayWakeFromInterrupt() {
+    return socRev != 2 || pxaPwrClkLowPowerMode(pwrClk) < 2;
+}
+
+void SocPXA::OnInterruptWhileSleeping(uint8_t source) {
+    if (socRev == 2) pxaPwrClkPiInterrupt(pwrClk, source);
+}
+
+void SocPXA::OnEnteredSleep() {
+    if (socRev == 2) {
+        const uint8_t mode = pxaPwrClkLowPowerMode(pwrClk);
+        if (mode >= 2) {
+            const uint32_t config = pxaPwrClkLowPowerConfig(pwrClk);
+            // Powered-off SRAM has indeterminate contents. Use zero as a
+            // deterministic representation and mark the affected pages dirty.
+            for (unsigned bank = 0; bank < 4; ++bank) {
+                if (mode != 7 && (config & (1u << (8 + bank)))) continue;
+                memset(bufferSram.buffer + bank * 0x10000, 0, 0x10000);
+                memoryBufferMarkRangeDirty(&bufferSram, bank * 0x10000, 0x10000);
+            }
+            for (uint32_t task : {SCHEDULER_TASK_LCD, SCHEDULER_TASK_I2S,
+                                  SCHEDULER_TASK_PCM, SCHEDULER_TASK_AUX_1})
+                scheduler->UnscheduleTask(task);
+            if (((config >> 2) & 3) != 2) scheduler->UnscheduleTask(SCHEDULER_TASK_TIMER);
+        }
+        pxaKpcRefreshMatrixPins(kpc);
+        pxaPwrClkCheckKeyboardWake(pwrClk);
+    }
+}
+
 void SocPXA::OnWakeup() {
-    scheduler->RescheduleTaskAtLeast(SCHEDULER_TASK_TIMER, 1);
+    const uint8_t oldMode = socRev == 2 ? pxaPwrClkLowPowerMode(pwrClk) : 0;
+    const uint32_t oldConfig = socRev == 2 ? pxaPwrClkLowPowerConfig(pwrClk) : 0;
+    const uint8_t mode = socRev == 2 ? pxaPwrClkWake(pwrClk) : 0;
+    if (oldMode == 2 && !(oldConfig & 0x0c)) {
+        StandbyResetDevices resetDevices{tmr, pwrI2c};
+        SavestateLoader<ChunkType> loader;
+        if (!loader.Load(powerOnState->GetBuffer(), powerOnState->GetSize(), resetDevices))
+            ERR("cannot reset powered-off standby peripherals");
+        pxaPwrClkResetStandbyPi(pwrClk);
+    }
+    if (mode >= 2) {
+        scheduler->ScheduleTaskFrequency(SCHEDULER_TASK_TIMER, 3250000, 1);
+        scheduler->ScheduleTask(SCHEDULER_TASK_LCD, 1_sec / (64 * 3 * 60), 1);
+        if (deviceI2sConnected()) scheduler->ScheduleTask(SCHEDULER_TASK_I2S, 1_sec / 44100, 1);
+        UpdateSchedulePcm();
+        scheduler->ScheduleTask(SCHEDULER_TASK_AUX_1, 36_sec / 3686400ULL, 1);
+        if (mode == 3 || mode == 7) scheduler->StopAfterCurrentTask();
+    } else {
+        scheduler->RescheduleTaskAtLeast(SCHEDULER_TASK_TIMER, 1);
+    }
     cpuSetSlowPath(cpu, SLOW_PATH_REASON_RESCHEDULE);
 }
 
@@ -563,11 +681,52 @@ void SocPXA::OnEngageKey(KeyId key, bool down) {
 void SocPXA::OnReset() {
     netlibReset();
     pxaLcdResetPaletteBuffer(lcd);
-    nandResetPageBuffer(nand);
+    if (nand) nandResetPageBuffer(nand);
+}
+
+void SocPXA::OnWatchdogReset() {
+    const uint32_t resetStatus = pxaPwrClkResetStatus(pwrClk) | 2u | (sleeping ? 4u : 0u);
+    const uint32_t rtcTrim = pxaRtcTrim(rtc);
+    Reset();
+    if (socRev == 2) pxaRtcWatchdogReset(rtc, rtcTrim);
+    pxaPwrClkSetResetStatus(pwrClk, resetStatus);
+}
+
+void SocPXA::OnPendingReset() {
+    if (socRev != 2 || !pxaPwrClkSleepResetPending(pwrClk)) return;
+    const auto power = pxaPwrClkCaptureRetained(pwrClk);
+    SleepRetainedDevices retained{rtc, tmr, pwrI2c, systemState, patchDispatch,
+                                  (power.pslr & 0x0c) != 0,
+                                  (power.pcfr & 0x40) != 0};
+    Savestate<ChunkType> state;
+    if (!state.Save(retained)) ERR("cannot save sleep-retained peripheral state");
+    Reset();
+    pxaPwrClkRestoreRetained(pwrClk, power);
+    SavestateLoader<ChunkType> loader;
+    if (!loader.Load(state.GetBuffer(), state.GetSize(), retained))
+        ERR("cannot restore sleep-retained peripheral state");
+    // Resetting the keypad controller must not release a physical switch
+    // that the host is still holding while the device wakes.
+    for (unsigned key = keyIdHard1; key <= keyIdPower; ++key)
+        if (heldPhysicalKeys & (1u << key)) OnEngageKey(static_cast<KeyId>(key), true);
+}
+
+void SocPXA::OnPrepareSave(Savestate<ChunkType> &state) {
+    if (socRev != 2) return;
+    const size_t bytes = pxaCifSavestateFrameBytes(cif);
+    if (bytes != cifSavestateFrameBytes) {
+        state.Reset();
+        cifSavestateFrameBytes = bytes;
+    }
 }
 
 void SocPXA::OnLoad(SavestateLoader<ChunkType> &loader) {
     vsdLoad(vSD, loader);
+    scheduler->EnsureTaskFrequency(SCHEDULER_TASK_TIMER, socRev == 2 ? 3250000 : 3686400);
+    if (socRev == 2) scheduler->EnsureTaskPeriod(SCHEDULER_TASK_AUX_3, 1_msec, 1);
+    // Load the wake policy before peripherals recalculate their interrupt lines.
+    pxaPwrClkLoad(pwrClk, loader);
+    pxaDmaLoad(dma, loader);
 
     pxaUartLoad(ffUart, loader, 0);
     if (socRev != 2) pxaUartLoad(hwUart, loader, 1);
@@ -580,12 +739,10 @@ void SocPXA::OnLoad(SavestateLoader<ChunkType> &loader) {
 
     pxaGpioLoad(gpio, loader);
     pxaAC97Load(ac97, loader);
-    pxaDmaLoad(dma, loader);
     pxaI2sLoad(i2s, loader);
     pxaI2cLoad(i2c, loader, 0);
     pxaIcLoad(ic, loader);
     pxaMemCtrlrLoad(memCtrl, loader);
-    pxaPwrClkLoad(pwrClk, loader);
     if (socRev == 2) pxaI2cLoad(pwrI2c, loader, 1);
 
     pxaPwmLoad(pwm[0], loader, 0);
@@ -604,10 +761,18 @@ void SocPXA::OnLoad(SavestateLoader<ChunkType> &loader) {
         pxa255dspLoad(dsp, loader);
         pxa255UdcLoad(udc1, loader);
     } else {
-        // no 27x for now
+        pxaImcLoad(imc, loader);
+        pxaKpcLoad(kpc, loader);
+        if (!loader.HasChunk(ChunkType::pxa270kpc) &&
+            (deviceGetType(dev) == deviceTypeTX || deviceGetType(dev) == deviceTypeZire72))
+            pxaKpcRestoreLegacyPalmMatrix(kpc);
+        pxa270UdcLoad(udc2, loader);
+        pxaCifLoad(cif, loader);
     }
 
     deviceLoad(dev, loader);
+
+    if (socRev == 2 && sleeping) pxaPwrClkCheckKeyboardWake(pwrClk);
 
     SchedulePcmTask();
     keypadReset(kp);
@@ -654,7 +819,10 @@ void SocPXA::OnSave(T &savestate) {
         pxa255dspSave(dsp, savestate);
         pxa255UdcSave(udc1, savestate);
     } else {
-        // no 27x for now
+        pxaImcSave(imc, savestate);
+        pxaKpcSave(kpc, savestate);
+        pxa270UdcSave(udc2, savestate);
+        pxaCifSave(cif, savestate);
     }
 
     deviceSave(dev, savestate);
@@ -684,11 +852,12 @@ void SocPXA::AllocateBuffers() {
 }
 
 void SocPXA::SetupScheduler() {
-    // Timer: 3.6864 MHz
-    scheduler->ScheduleTask(SCHEDULER_TASK_TIMER, 1_sec / 3686400ULL, 1);
+    // PXA25x uses 3.6864 MHz; the PXA27x timer uses 3.25 MHz.
+    scheduler->ScheduleTaskFrequency(SCHEDULER_TASK_TIMER, socRev == 2 ? 3250000 : 3686400, 1);
 
     // RTC: 1 Hz
     scheduler->ScheduleTask(SCHEDULER_TASK_RTC, 1_sec, 1);
+    if (socRev == 2) scheduler->ScheduleTask(SCHEDULER_TASK_AUX_3, 1_msec, 1);
 
     // LCD: one frame every 64 ticks, 3 ticks per frame, 60 FPS -> 11.52 kHz
     scheduler->ScheduleTask(SCHEDULER_TASK_LCD, 1_sec / (64 * 3 * 60), 1);
@@ -713,6 +882,7 @@ void SocPXA::SchedulePcmTask() { UpdateSchedulePcm(); }
 
 void SocPXA::CycleBatch0() {
     pxaDmaPeriodic(dma);
+    if (socRev == 2) pxaCifPeriodic(cif);
     pxaUartProcess(ffUart);
     if (hwUart) pxaUartProcess(hwUart);
     pxaUartProcess(stUart);
@@ -727,6 +897,7 @@ bool SocPXA::Batch0Required() {
     if (!dev) return true;
 
     if (pxaDmaTaskRequired(dma)) return true;
+    if (socRev == 2 && pxaCifTaskRequired(cif)) return true;
 
     for (int i = 0; i < 3; i++) {
         if (ssp[i] && pxaSspTaskRequired(ssp[i])) return true;
@@ -753,10 +924,15 @@ void SocPXA::RescheduleCB(void *ctx, uint32_t task) {
     auto *self = reinterpret_cast<SocPXA *>(ctx);
 
     switch (task) {
+        case RESCHEDULE_TASK_TIMER:
+            self->scheduler->RescheduleTaskAtLeast(SCHEDULER_TASK_TIMER, 1);
+            cpuSetSlowPath(self->cpu, SLOW_PATH_REASON_RESCHEDULE);
+            break;
         case RESCHEDULE_TASK_DEVICE_TIER0:
         case RESCHEDULE_TASK_SSP:
         case RESCHEDULE_TASK_UART:
         case RESCHEDULE_TASK_DMA:
+        case RESCHEDULE_TASK_CIF:
             self->scheduler->RescheduleTask(SCHEDULER_TASK_AUX_1, 1);
             cpuSetSlowPath(self->cpu, SLOW_PATH_REASON_RESCHEDULE);
             break;

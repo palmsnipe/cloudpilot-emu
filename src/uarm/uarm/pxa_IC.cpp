@@ -335,7 +335,9 @@ void pxaIcInt(struct PxaIc *ic, uint_fast8_t intNum,
     if (raise) {
         ic->ICPR[i] |= mask;
 
-        if ((ic->ICCR & 0x01) == 0 || (ic->ICMR[i] & mask)) ic->soc->Wakeup(static_cast<uint8_t>(intNum));
+        if (ic->soc)
+            ic->soc->WakeupFromInterrupt(static_cast<uint8_t>(intNum),
+                                         (ic->ICCR & 0x01) == 0 || (ic->ICMR[i] & mask));
     } else
         ic->ICPR[i] &= ~mask;
 

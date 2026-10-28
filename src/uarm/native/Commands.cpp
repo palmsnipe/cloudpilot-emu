@@ -748,6 +748,20 @@ namespace {
         cout << "key queued" << endl << flush;
     }
 
+    void CmdPressPower(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (!args.empty()) return env.PrintUsage();
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        // Keep the key down long enough for Palm OS keypad debounce.
+        ctx->soc->JamKey(keyIdPower, 300);
+        cout << "power button queued" << endl << flush;
+    }
+
+    void CmdDisplayStatus(vector<string> args, cli::CommandEnvironment& env, void* context) {
+        if (!args.empty()) return env.PrintUsage();
+        auto ctx = reinterpret_cast<commands::Context*>(context);
+        cout << (ctx->soc->LcdEnabled() ? "display on" : "display off") << endl << flush;
+    }
+
     void CmdScreenshot(vector<string> args, cli::CommandEnvironment& env, void* context) {
         if (args.size() != 1) return env.PrintUsage();
 
@@ -798,8 +812,8 @@ namespace {
          {.name = "dump-mmu", .description = "Dump MMU mappings.", .cmd = CmdDumpMMU},
          {.name = "os-version", .description = "Retrieve OS version. ", .cmd = CmdOsVersion},
          {.name = "set-auto-off",
-          .usage = "set-auto-off",
-          .description = "Set auto off timeout (warning: wakeup will currently fail). ",
+          .usage = "set-auto-off <seconds>",
+          .description = "Set the Palm OS auto-off timeout in seconds.",
           .cmd = CmdSetAutoOff},
          {.name = "install",
           .usage = "install <database>",
@@ -841,6 +855,12 @@ namespace {
           .usage = "key-code <1-65535>",
           .description = "Queue one PalmOS keyboard character code.",
           .cmd = CmdKeyCode},
+         {.name = "press-power",
+          .description = "Press and release the physical power button.",
+          .cmd = CmdPressPower},
+         {.name = "display-status",
+          .description = "Report whether the LCD controller is enabled.",
+          .cmd = CmdDisplayStatus},
          {.name = "screenshot",
           .usage = "screenshot <png_file>",
           .description = "Save the LCD as a native-resolution PNG.",

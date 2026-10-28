@@ -9,4 +9,7 @@ struct PxaImc;
 
 struct PxaImc* pxaImcInit(struct ArmMem* physMem);
 
+template <typename T> void pxaImcSave(struct PxaImc* imc, T& state);
+template <typename T> void pxaImcLoad(struct PxaImc* imc, T& loader);
+
 #endif

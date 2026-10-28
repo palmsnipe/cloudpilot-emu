@@ -73,6 +73,8 @@ struct ArmMpu;
 struct ArmMem;
 struct PatchDispatch;
 struct SystemState;
+struct Pxa270wmmx;
+struct PxaPwrClk;
 
 struct ArmCoprocessor {
     ArmCoprocRegXferF regXfer;
@@ -102,9 +104,16 @@ uint32_t cpuGetRegExternal(struct ArmCpu *cpu, uint_fast8_t reg);
 void cpuSetReg(struct ArmCpu *cpu, uint_fast8_t reg, uint32_t val);
 bool cpuMemOpExternal(struct ArmCpu *cpu, void *buf, uint32_t vaddr, uint_fast8_t size,
                       bool write);  // for external use
+// A guest coprocessor access uses the current CPU privilege and records a fault
+// for the instruction dispatcher to deliver as a guest data abort.
+bool cpuMemOpCoprocessor(struct ArmCpu *cpu, void *buf, uint32_t vaddr, uint_fast8_t size,
+                         bool write);
 void cpuInvalidateICacheRange(struct ArmCpu *cpu, uint32_t addr, uint32_t size);
 
 void cpuCoprocessorRegister(struct ArmCpu *cpu, uint8_t cpNum, struct ArmCoprocessor *coproc);
+void cpuAttachWmmx(struct ArmCpu *cpu, struct Pxa270wmmx *wmmx);
+void cpuAttachPmu(struct ArmCpu *cpu, struct PxaPwrClk *pmu);
+void cpuSetPmuEnabled(struct ArmCpu *cpu, bool enabled);
 
 void cpuSetVectorAddr(struct ArmCpu *cpu, uint32_t adr);
 void cpuSetPid(struct ArmCpu *cpu, uint32_t pid);
@@ -125,6 +134,7 @@ void cpuSetBreakPaceSyscall(struct ArmCpu *cpu, uint16_t syscall);
 struct ArmMmu *cpuGetMMU(struct ArmCpu *cpu);
 struct ArmMpu *cpuGetMPU(struct ArmCpu *cpu);
 struct ArmMem *cpuGetMem(struct ArmCpu *cpu);
+void cpuPrefetchMmuTransition(struct ArmCpu *cpu);
 
 uint32_t cpuGetMemorySystemKind(struct ArmCpu *cpu);
 

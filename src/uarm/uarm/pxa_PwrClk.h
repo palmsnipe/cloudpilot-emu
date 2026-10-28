@@ -8,9 +8,32 @@
 
 class SoC;
 struct PxaPwrClk;
+struct PxaPwrClkRetained {
+    uint32_t cccr, cken, oscc, pmcr, pssr, pspr, pwer, prer, pfer, pedr, pcfr;
+    uint32_t pslr, pstr, pucr, pkwr, pksr, rcsr, pvcr, pcmd[32];
+};
+struct PxaIc;
+struct PxaGpio;
+
+uint32_t pxaPwrClkResetStatus(struct PxaPwrClk *pc);
+void pxaPwrClkSetResetStatus(struct PxaPwrClk *pc, uint32_t status);
+uint8_t pxaPwrClkLowPowerMode(const struct PxaPwrClk *pc);
+uint32_t pxaPwrClkLowPowerConfig(const struct PxaPwrClk *pc);
+uint8_t pxaPwrClkWake(struct PxaPwrClk *pc);
+bool pxaPwrClkSleepResetPending(const struct PxaPwrClk *pc);
+PxaPwrClkRetained pxaPwrClkCaptureRetained(const struct PxaPwrClk *pc);
+void pxaPwrClkRestoreRetained(struct PxaPwrClk *pc, const PxaPwrClkRetained &state);
+void pxaPwrClkResetStandbyPi(struct PxaPwrClk *pc);
 
 struct PxaPwrClk* pxaPwrClkInit(struct ArmCpu* cpu, struct ArmMem* physMem, class SoC* soc,
-                                bool isPXA270);
+                                bool isPXA270, struct PxaIc* ic = nullptr);
+
+void pxaPwrClkAccountInstruction(struct PxaPwrClk* pc);
+void pxaPwrClkSetGpio(struct PxaPwrClk* pc, struct PxaGpio* gpio);
+void pxaPwrClkCheckKeyboardWake(struct PxaPwrClk* pc);
+void pxaPwrClkRtcMatch(struct PxaPwrClk* pc);
+void pxaPwrClkPiInterrupt(struct PxaPwrClk* pc, uint8_t source);
+void pxaPwrClkGpioEdge(struct PxaPwrClk* pc, uint32_t pin, bool rising);
 
 void pxaPwrClkReset(struct PxaPwrClk* pc);
 

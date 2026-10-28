@@ -7,6 +7,9 @@
 
 #include "CPEndian.h"
 #include "cputil.h"
+#include "savestate/savestateAll.h"
+
+#define SAVESTATE_VERSION 0
 
 union REG64 {
     uint64_t v64;
@@ -23,6 +26,12 @@ struct Pxa270wmmx {
     union REG64 wR[16];
     uint32_t wCGR[4], wCASF;  // NZCV
     uint8_t wCon, wCSSF;
+
+    template <typename T>
+    void DoSaveLoad(T& helper) {
+        for (auto& reg : wR) helper.Do64(reg.v64);
+        helper.DoBuffer32(wCGR, 4).Do32(wCASF).Do8(wCon).Do8(wCSSF);
+    }
 };
 
 #define pxa270wmmxPrvDataRegsChanged(_wmmx) \
@@ -1869,7 +1878,7 @@ static bool pxa270wmmxPrvMemAccessControl(struct Pxa270wmmx *wmmx, struct ArmCpu
                                           uint32_t addr, uint_fast8_t reg) {
     uint32_t val = 0;
 
-    if (!store && !cpuMemOpExternal(cpu, &val, addr, 4, false)) return false;
+    if (!store && !cpuMemOpCoprocessor(cpu, &val, addr, 4, false)) return false;
 
     switch (reg) {
         case 0b0000:  // wCID
@@ -1916,14 +1925,20 @@ static bool pxa270wmmxPrvMemAccessControl(struct Pxa270wmmx *wmmx, struct ArmCpu
 
     if (store) pxa270wmmxPrvControlRegsChanged(wmmx);
 
-    return !store || cpuMemOpExternal(cpu, &val, addr, 4, true);
+    return !store || cpuMemOpCoprocessor(cpu, &val, addr, 4, true);
 }
 
 static bool pxa270wmmxPrvMemAccessDataD(struct Pxa270wmmx *wmmx, struct ArmCpu *cpu, bool store,
                                         uint32_t ea, uint_fast8_t wR) {
-    if (!cpuMemOpExternal(cpu, &wmmx->wR[wR].v32[ACCESS_REG_32(0)], ea + 0, 4, store)) return false;
+    uint32_t halves[2] = {wmmx->wR[wR].v32[ACCESS_REG_32(0)],
+                          wmmx->wR[wR].v32[ACCESS_REG_32(1)]};
+    if (!cpuMemOpCoprocessor(cpu, &halves[0], ea, 4, store)) return false;
+    if (!cpuMemOpCoprocessor(cpu, &halves[1], ea + 4, 4, store)) return false;
 
-    if (!cpuMemOpExternal(cpu, &wmmx->wR[wR].v32[ACCESS_REG_32(1)], ea + 4, 4, store)) return false;
+    if (!store) {
+        wmmx->wR[wR].v32[ACCESS_REG_32(0)] = halves[0];
+        wmmx->wR[wR].v32[ACCESS_REG_32(1)] = halves[1];
+    }
 
     if (!store) pxa270wmmxPrvDataRegsChanged(wmmx);
     return true;
@@ -1931,7 +1946,7 @@ static bool pxa270wmmxPrvMemAccessDataD(struct Pxa270wmmx *wmmx, struct ArmCpu *
 
 static bool pxa270wmmxPrvMemAccessDataW(struct Pxa270wmmx *wmmx, struct ArmCpu *cpu, bool store,
                                         uint32_t ea, uint_fast8_t wR) {
-    if (!cpuMemOpExternal(cpu, &wmmx->wR[wR].v32[ACCESS_REG_32(0)], ea, 4, store)) return false;
+    if (!cpuMemOpCoprocessor(cpu, &wmmx->wR[wR].v32[ACCESS_REG_32(0)], ea, 4, store)) return false;
 
     if (!store) {
         wmmx->wR[wR].v32[ACCESS_REG_32(1)] = 0;
@@ -1943,7 +1958,7 @@ static bool pxa270wmmxPrvMemAccessDataW(struct Pxa270wmmx *wmmx, struct ArmCpu *
 
 static bool pxa270wmmxPrvMemAccessDataH(struct Pxa270wmmx *wmmx, struct ArmCpu *cpu, bool store,
                                         uint32_t ea, uint_fast8_t wR) {
-    if (!cpuMemOpExternal(cpu, &wmmx->wR[wR].v16[ACCESS_REG_16(0)], ea, 2, store)) return false;
+    if (!cpuMemOpCoprocessor(cpu, &wmmx->wR[wR].v16[ACCESS_REG_16(0)], ea, 2, store)) return false;
 
     if (!store) {
         uint_fast8_t i;
@@ -1957,7 +1972,7 @@ static bool pxa270wmmxPrvMemAccessDataH(struct Pxa270wmmx *wmmx, struct ArmCpu *
 
 static bool pxa270wmmxPrvMemAccessDataB(struct Pxa270wmmx *wmmx, struct ArmCpu *cpu, bool store,
                                         uint32_t ea, uint_fast8_t wR) {
-    if (!cpuMemOpExternal(cpu, &wmmx->wR[wR].v8[ACCESS_REG_8(0)], ea, 1, store)) return false;
+    if (!cpuMemOpCoprocessor(cpu, &wmmx->wR[wR].v8[ACCESS_REG_8(0)], ea, 1, store)) return false;
 
     if (!store) {
         uint_fast8_t i;
@@ -2072,6 +2087,32 @@ struct Pxa270wmmx *pxa270wmmxInit(struct ArmCpu *cpu) {
 
     cpuCoprocessorRegister(cpu, 0, &cp0);
     cpuCoprocessorRegister(cpu, 1, &cp1);
+    cpuAttachWmmx(cpu, wmmx);
 
     return wmmx;
 }
+
+template <typename T>
+void pxa270wmmxSave(struct Pxa270wmmx *wmmx, T& savestate) {
+    auto chunk = savestate.GetChunk(ChunkType::pxa270wmmx, SAVESTATE_VERSION);
+    if (!chunk) ERR("unable to allocate Wireless MMX chunk");
+    SaveChunkHelper helper(*chunk);
+    wmmx->DoSaveLoad(helper);
+}
+
+template <typename T>
+void pxa270wmmxLoad(struct Pxa270wmmx *wmmx, T& loader) {
+    if (!loader.HasChunk(ChunkType::pxa270wmmx)) {
+        // Older snapshots contain no Wireless MMX state.
+        memset(wmmx, 0, sizeof(*wmmx));
+        return;
+    }
+    auto chunk = loader.GetChunkOrFail(ChunkType::pxa270wmmx, SAVESTATE_VERSION, "Wireless MMX");
+    if (!chunk) return;
+    LoadChunkHelper helper(*chunk);
+    wmmx->DoSaveLoad(helper);
+}
+
+template void pxa270wmmxSave<Savestate<ChunkType>>(Pxa270wmmx*, Savestate<ChunkType>&);
+template void pxa270wmmxSave<SavestateProbe<ChunkType>>(Pxa270wmmx*, SavestateProbe<ChunkType>&);
+template void pxa270wmmxLoad<SavestateLoader<ChunkType>>(Pxa270wmmx*, SavestateLoader<ChunkType>&);

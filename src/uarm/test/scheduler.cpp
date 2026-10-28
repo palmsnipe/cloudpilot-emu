@@ -44,6 +44,115 @@ namespace {
         std::vector<Invocation> invocations;
     };
 
+    TEST(Scheduler, CanStopAfterAResetRequestWithoutDispatchingOtherTasks) {
+        struct Delegate {
+            Scheduler<Delegate>* scheduler = nullptr;
+            std::vector<uint32_t> tasks;
+            uint32_t DispatchTicks(uint32_t type, uint32_t ticks) {
+                tasks.push_back(type);
+                if (type == SCHEDULER_TASK_TIMER) {
+                    scheduler->StopAfterCurrentTask();
+                    return 0;
+                }
+                return ticks;
+            }
+        } delegate;
+        Scheduler<Delegate> scheduler(delegate);
+        delegate.scheduler = &scheduler;
+        scheduler.ScheduleTask(SCHEDULER_TASK_TIMER, 10_usec, 1);
+        scheduler.ScheduleTask(SCHEDULER_TASK_RTC, 20_usec, 1);
+        scheduler.Advance(20, 1_mhz);
+        ASSERT_EQ(delegate.tasks.size(), 1u);
+        EXPECT_EQ(delegate.tasks[0], static_cast<uint32_t>(SCHEDULER_TASK_TIMER));
+        scheduler.Advance(0, 1_mhz);
+        ASSERT_EQ(delegate.tasks.size(), 2u);
+        EXPECT_EQ(delegate.tasks[1], static_cast<uint32_t>(SCHEDULER_TASK_RTC));
+    }
+
+    TEST(Scheduler, FrequencySchedulingPreservesFractionalNanoseconds) {
+        struct Counter {
+            uint64_t ticks = 0;
+            uint32_t DispatchTicks(uint32_t, uint32_t batch) {
+                ticks += batch;
+                return batch;
+            }
+        } pxa270, pxa255;
+        Scheduler<Counter> timer270(pxa270), timer255(pxa255);
+        timer270.ScheduleTaskFrequency(SCHEDULER_TASK_TIMER, 3250000, 100);
+        timer255.ScheduleTaskFrequency(SCHEDULER_TASK_TIMER, 3686400, 128);
+        timer270.Advance(999999999, 1000000000);
+        timer255.Advance(999999999, 1000000000);
+        EXPECT_EQ(pxa270.ticks, 3249900u);
+        EXPECT_EQ(pxa255.ticks, 3686272u);
+        timer270.Advance(1, 1000000000);
+        timer255.Advance(1, 1000000000);
+        EXPECT_EQ(pxa270.ticks, 3250000u);
+        EXPECT_EQ(pxa255.ticks, 3686400u);
+    }
+
+    TEST(Scheduler, FrequencyPhaseSurvivesSnapshot) {
+        struct Counter {
+            unsigned ticks = 0;
+            uint32_t DispatchTicks(uint32_t, uint32_t batch) { ticks += batch; return batch; }
+        } original, restored;
+        Scheduler<Counter> first(original), second(restored);
+        first.ScheduleTaskFrequency(SCHEDULER_TASK_TIMER, 3250000, 1);
+        first.Advance(1000, 1000000000);
+        EXPECT_EQ(original.ticks, 3u);
+        Savestate<ChunkType> state;
+        ASSERT_TRUE(state.Save(first));
+        SavestateLoader<ChunkType> loader;
+        ASSERT_TRUE(loader.Load(state.GetBuffer(), state.GetSize(), second));
+        first.Advance(1000, 1000000000);
+        second.Advance(1000, 1000000000);
+        EXPECT_EQ(original.ticks - 3, restored.ticks);
+        EXPECT_EQ(restored.ticks, 3u);
+        first.Advance(1, 1000000000);
+        second.Advance(1, 1000000000);
+        EXPECT_EQ(original.ticks - 3, restored.ticks);
+    }
+
+    TEST(Scheduler, CpuCycleConversionKeepsFractionAcrossCallsAndSnapshots) {
+        struct Counter {
+            unsigned ticks = 0;
+            uint32_t DispatchTicks(uint32_t, uint32_t batch) { ticks += batch; return batch; }
+        } original, restored;
+        Scheduler<Counter> first(original), second(restored);
+        first.ScheduleTask(SCHEDULER_TASK_TIMER, 1_usec, 1);
+        first.Advance(1, 3000000);
+        EXPECT_EQ(first.GetTime(), 333u);
+        EXPECT_EQ(first.CyclesToNextUpdate(3000000), 2u);
+
+        Savestate<ChunkType> state;
+        ASSERT_TRUE(state.Save(first));
+        SavestateLoader<ChunkType> loader;
+        ASSERT_TRUE(loader.Load(state.GetBuffer(), state.GetSize(), second));
+        first.Advance(2, 3000000);
+        second.Advance(2, 3000000);
+        EXPECT_EQ(first.GetTime(), 1000u);
+        EXPECT_EQ(second.GetTime(), first.GetTime());
+        EXPECT_EQ(original.ticks, 1u);
+        EXPECT_EQ(restored.ticks, 1u);
+    }
+
+    TEST(Scheduler, CpuFrequencyChangePreservesSubNanosecondTime) {
+        DispatchDelegate delegate;
+        Scheduler<DispatchDelegate> scheduler(delegate);
+        scheduler.ScheduleTask(SCHEDULER_TASK_TIMER, 1_usec, 1);
+        scheduler.Advance(1, 3000000);
+        EXPECT_EQ(scheduler.CyclesToNextUpdate(6000000), 4u);
+        scheduler.Advance(4, 6000000);
+        EXPECT_EQ(scheduler.GetTime(), 1000u);
+        EXPECT_EQ(delegate.GetInvocationCount(), 1u);
+    }
+
+    TEST(Scheduler, CpuCycleConversionDoesNotOverflowIntermediateProduct) {
+        DispatchDelegate delegate;
+        Scheduler<DispatchDelegate> scheduler(delegate);
+        scheduler.Advance(1000000000000ull, 1000000000);
+        EXPECT_EQ(scheduler.GetTime(), 1000000000000ull);
+    }
+
     TEST(Scheduler, TasksAreScheduledInAppropiateOrder) {
         DispatchDelegate dispatchDelegate;
         Scheduler<DispatchDelegate> scheduler(dispatchDelegate);

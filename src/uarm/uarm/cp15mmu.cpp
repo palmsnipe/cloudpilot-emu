@@ -85,7 +85,7 @@ static bool cp15prvCoprocRegXferFunc(struct ArmCpu* cpu, void* userData, bool tw
 
             if (op2 == 0 && CRm == 0) {
                 if (read)
-                    val = cp15->control | 2;
+                    val = cp15->control;
                 else {
                     uint32_t origVal = val;
 
@@ -126,6 +126,7 @@ static bool cp15prvCoprocRegXferFunc(struct ArmCpu* cpu, void* userData, bool tw
                     }
                     if (tmp & 0x00000001UL) {  // M bit
 
+                        if (cp15->xscale) cpuPrefetchMmuTransition(cp15->cpu);
                         cp15->mmuSwitchCy = 2;
                         cp15->control ^= 0x00000001UL;
 

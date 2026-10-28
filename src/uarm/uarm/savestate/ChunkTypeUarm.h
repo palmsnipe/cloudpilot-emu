@@ -24,6 +24,11 @@ enum class ChunkType : uint32_t {
     pxa255udc = 0x0130,
     wm9712L = 0x0140,
     bcm2035 = 0x0150,
+    pxa270wmmx = 0x0160,
+    pxa270imc = 0x0170,
+    pxa270kpc = 0x0180,
+    pxa270udc = 0x0190,
+    pxa270cif = 0x01a0,
 
     pvIc = 0x1000,
     pvTimer = 0x1010,
