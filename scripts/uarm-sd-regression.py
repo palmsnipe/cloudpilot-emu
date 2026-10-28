@@ -24,6 +24,16 @@ device = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(device)
 
 
+def wait_for_automation(emulator, timeout=60):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status = emulator.send("automation-status", ("automation ready", "automation busy"))
+        if "automation ready" in status:
+            return
+        time.sleep(0.5)
+    raise RuntimeError(f"guest automation did not become ready after SD insertion; see {emulator.log_path}")
+
+
 def read_report(archive, nonce, created):
     with zipfile.ZipFile(archive) as backup:
         names = [n for n in backup.namelist() if n.startswith("uARM SD Probe Results.")]
@@ -99,6 +109,8 @@ def main():
     parser.add_argument("--toolchain-root", type=Path, required=True)
     parser.add_argument("--binary", type=Path, default=ROOT / "src/uarm/cp-uarm")
     parser.add_argument("--initial-tap", type=int, nargs=2)
+    parser.add_argument("--post-insert-tap", type=int, nargs=2, metavar=("X", "Y"),
+                        help="dismiss a known dialog after insertion/restart and automation readiness")
     parser.add_argument("--host-muted", action="store_true")
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
@@ -124,10 +136,21 @@ def main():
             if args.initial_tap:
                 emulator.send(f"tap {args.initial_tap[0]} {args.initial_tap[1]}", "tap queued")
                 time.sleep(3)
-            emulator.send(f"install {device.quote(build / 'DeviceProbe.prc')}", "installation successful")
             emulator.process.stdin.write(f"mount {device.quote(card)}\n")
             emulator.process.stdin.flush()
+            # Detection and the mount notification are asynchronous. Keep the
+            # settling interval, then also wait out a TX restart/PACE reload.
             time.sleep(10)
+            wait_for_automation(emulator)
+            if args.post_insert_tap:
+                emulator.send(f"tap {args.post_insert_tap[0]} {args.post_insert_tap[1]}", "tap queued")
+                time.sleep(3)
+            # A TX restart can discard a just-installed RAM database before
+            # NVFS commits it. Install only after boot and dialog handling.
+            installed = emulator.send(f"install {device.quote(build / 'DeviceProbe.prc')}",
+                                      ("installation successful", "db installation not currently possible"))
+            if "installation successful" not in installed:
+                raise RuntimeError(f"guest installation blocked after SD insertion; see {emulator.log_path}")
             response = emulator.send('launch "uARM Device Probe"',
                                      ("launch successful", "launch failed"), timeout=15)
             if "launch successful" not in response:

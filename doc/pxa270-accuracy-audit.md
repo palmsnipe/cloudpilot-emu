@@ -1210,10 +1210,10 @@ images pass the read-only filesystem check. A separate 32 MiB MBR/FAT12
 control with 16 KiB clusters also passes both VFS rounds and the exported
 card's read-only filesystem check, exercising the host FAT12 reader and a
 guest write crossing a cluster boundary. Its evidence is in
-`/tmp/pxa270-sd-vfs-zire-fat12/`. The native TX run still fails
-after insertion because `launch` reports `m68k syscalls not supported`;
-this remains an automation/PACE availability failure, not evidence that its
-VFS read/write probe ran or that TX SD transport is broken.
+`/tmp/pxa270-sd-vfs-zire-fat12/`. The first native TX harness run failed
+after insertion because `launch` reported `m68k syscalls not supported`;
+that run did not execute the VFS probe. The follow-up below resolves that
+test failure and verifies the TX's VFS operations.
 Separately, the TX's ordinary native ROM regression still passes audio,
 preferences, scheduled alarms, MIDI, touch, saved-state restore, host mute
 and the requested physical power cycle; evidence is in
@@ -1243,6 +1243,62 @@ the input card. Its output contains private guest data. Native SD mount and
 file operations after recovery are established; automatic repair of the
 older stalled guest driver, all card formats/capacities, SDIO, and browser
 hotplug remain outside this verification.
+
+**TX automation follow-up (2026-10-28):** A temporary trace of the existing
+PACE/SD guard establishes that acceleration is suspended during the TX's
+insertion-triggered restart, then restored after MMC activity and 500 ms of
+emulated idle time. In the supplied session, commands begin near 10 seconds
+of guest boot time, acceleration returns near 11 seconds, and UI
+initialization follows near 15 seconds. The old harness's fixed ten seconds
+of host waiting was insufficient. No change to the guard or processor model
+was needed for this result.
+
+The restart reopens Date & Time preferences in this session. PACE is
+available at that point, but an injected 68K syscall cannot find its expected
+`EvtGetEvent` boundary while that native UI remains open. A normal tap on
+Done returns to the launchable UI. The first control also found that the
+probe installed immediately before resetting was absent afterward; moving
+installation after the restart avoids depending on that new RAM database
+having been committed to NVFS.
+
+The SD harness now retains its mount settling interval, polls the existing
+`automation-status` readiness signal with a bounded timeout, optionally
+sends an explicitly requested `--post-insert-tap X Y`, and installs the
+probe after boot/dialog handling. It does not automatically dismiss arbitrary
+dialogs, alter Palm sound preferences, bypass playback, or relax MMC state
+checks. The native production TX binary passes both rounds with the
+guest-formatted FAT16 card: create/write/close/reopen/read, independent host
+comparison, and reading the existing 16,401-byte file after export into a
+fresh emulator process. Evidence: `/tmp/pxa270-tx-sd-ready-2/`.
+The updated install-after-mount path also passes both rounds on the
+recovered Zire with the original FAT16 superfloppy; evidence is in
+`/tmp/pxa270-zire-sd-ready/`.
+The production TX also passes both rounds with host audio disabled, without
+changing Palm's sound preferences; evidence is in
+`/tmp/pxa270-tx-sd-ready-muted/`. The TX's exported FAT16 image passes the
+read-only filesystem check.
+The unchanged legacy Zire launcher is still a negative control with the
+updated harness: UI/PACE readiness reports ready, but installation cannot
+prepare a syscall after insertion and the run fails without producing a
+successful VFS report. Evidence is in
+`/tmp/pxa270-legacy-sd-ready-negative/`; waiting for boot does not repair or
+hide that saved audio-driver stall.
+
+For the supplied TX test session, both the initial and post-restart dialog
+are dismissed at `(35, 306)`:
+
+```sh
+python3 scripts/uarm-sd-regression.py --device tx \
+  --session /path/to/private-tx.session --image /path/to/card.img \
+  --toolchain-root /path/to/palm-toolchain \
+  --initial-tap 35 306 --post-insert-tap 35 306
+```
+
+This resolves the reproduced TX automation blocker for this session and
+establishes the sampled TX SD operations. General syscall injection from
+native-only application loops, other boot dialogs, and other SD scenarios
+remain outside these controls. PXA-037 remains open for the origin and safe
+automatic recovery of the older Zire saved audio-driver stall.
 
 ### PXA-038 — A held physical key is lost on sleep-exit reset
 
@@ -1344,8 +1400,8 @@ The highest-priority remaining implementation work is:
    descriptor modes and hardware timing (PXA-003, PXA-011–013, PXA-035 and PXA-041).
 2. Finish standby/sleep/reset power domains, GPIO holds, all wake sources and
    clock/voltage transitions (PXA-016–018, PXA-022 and PXA-030).
-3. Trace the origin of the older saved Zire audio-driver stall and the TX
-   post-insertion PACE/automation failure; retain the demonstrated reset and
+3. Trace the origin of the older saved Zire audio-driver stall; retain the
+   demonstrated TX readiness/dialog handling and both devices' reset and
    VFS recovery controls (PXA-037). Implement USB client endpoint transport,
    FIFO and DMA, and model missing peripheral blocks required by the target
    boards (PXA-024/026).
@@ -1368,7 +1424,7 @@ The highest-priority remaining implementation work is:
 | SSP/UART/I2C, chapters 8–10 | SSP widths and trailing DMA, request routing and ROR; UART DMA and receiver timeouts; PXA-011–014 | All register bits, enable/disable, clocking, FIFO levels, error/interrupt and DMA modes; all three ports and power-I2C; attached Palm peripherals |
 | AC97/I2S, chapters 13–14 | I2S TX threshold PXA-015; AC97 request gating, receive EOC, status and restore PXA-041/042 | Complete reset/shutdown and FIFO/status/interrupt/DMA behavior, rates, sample ordering, AC97 codec link, audio and mic paths |
 | LCD controller, chapter 7 | Integration and state path reviewed | Pixel formats, palette, overlays, DMA descriptors/branching, interrupts, timing, frame buffer and snapshot |
-| MMC/SDIO, chapter 15 | DMA request deassertion and stale snapshot repair; SDSC CSD/OCR/addressing; recovered Zire FAT12/16 VFS writes, reads and remount, FAT16 with host audio on/off; PXA-035/037 | Origin/recovery of old saved audio stall and TX post-insertion automation; other command/response and data paths, FIFO/DMA behavior, card states/errors, SDIO, formats/capacities, browser hotplug and restore |
+| MMC/SDIO, chapter 15 | DMA request deassertion and stale snapshot repair; SDSC CSD/OCR/addressing; recovered Zire FAT12/16 VFS writes, reads and remount, FAT16 with host audio on/off; TX FAT16 VFS write/read and remount after readiness/dialog handling; PXA-035/037 | Origin/recovery of old saved audio stall; native-only UI injection, other command/response and data paths, FIFO/DMA behavior, card states/errors, SDIO, formats/capacities, browser hotplug and restore |
 | USB client/host and OTG, chapters 12 and 20 | UDC register snapshots and guest-safe FIFO fallback; host model absent; PXA-024/026 | Endpoint control/data, setup/packets, interrupts, DMA and transport; USB host/OTG functionality and policy |
 | Camera/Quick Capture, chapter 27 | Active frame and sensor snapshots, scheduled frame continuation | Formats, FIFO, frame timing, sensor control/I2C, DMA, errors/interrupts and real camera integration |
 | Memory controller/internal SRAM, chapters 4 and 6 | IMC register snapshot and memory-controller source | Reset values/masks, chip selects and remapping, SRAM retention, timing and sleep behavior |
