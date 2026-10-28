@@ -334,9 +334,9 @@ export class SessionsPage implements DragDropClient, OnInit {
     }
 
     private async processFile(file: FileDescriptor): Promise<void> {
-        if (!/\.(img|rom|bin|zip)$/i.test(file.name)) {
+        if (!/\.(img|rom|bin|session|zip)$/i.test(file.name)) {
             void this.alertService.errorMessage(
-                'Unsupported file suffix. Supported suffixes are .bin, .img, .rom. and .zip',
+                'Unsupported file suffix. Supported suffixes are .bin, .img, .rom, .session and .zip',
             );
             return;
         }

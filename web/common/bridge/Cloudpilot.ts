@@ -839,27 +839,24 @@ export class Cloudpilot {
     private getRomInfoUarm(data: VoidPtr, length: number): RomInfoUarm | undefined {
         const romInfoNative = new this.module.RomInfo5(data, length);
 
-        if (!romInfoNative.IsValid()) return undefined;
-
-        const deviceType = romInfoNative.GetDeviceType();
-        const deviceId = deviceTypeUarmToDeviceId(deviceType);
-        if (deviceId === undefined) return undefined;
-
         try {
-            return romInfoNative.IsValid()
-                ? {
-                      engine: 'uarm',
-                      romName: romInfoNative.GetRomName(),
-                      cardName: romInfoNative.GetCardName(),
-                      manufacturer: romInfoNative.GetManufacturer(),
-                      companyId: romInfoNative.GetCompanyId(),
-                      halId: romInfoNative.GetHalId(),
-                      needsNand: romInfoNative.NeedsNand(),
-                      deviceType,
-                      recommendedRamSize: romInfoNative.GetRecommendedRamSize(),
-                      supportedDevices: [deviceId],
-                  }
-                : undefined;
+            if (!romInfoNative.IsValid()) return undefined;
+            const deviceType = romInfoNative.GetDeviceType();
+            const deviceId = deviceTypeUarmToDeviceId(deviceType);
+            if (deviceId === undefined) return undefined;
+
+            return {
+                engine: 'uarm',
+                romName: romInfoNative.GetRomName(),
+                cardName: romInfoNative.GetCardName(),
+                manufacturer: romInfoNative.GetManufacturer(),
+                companyId: romInfoNative.GetCompanyId(),
+                halId: romInfoNative.GetHalId(),
+                needsNand: romInfoNative.NeedsNand(),
+                deviceType,
+                recommendedRamSize: romInfoNative.GetRecommendedRamSize(),
+                supportedDevices: [deviceId],
+            };
         } finally {
             this.module.destroy(romInfoNative);
         }

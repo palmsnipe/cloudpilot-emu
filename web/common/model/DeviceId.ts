@@ -39,5 +39,7 @@ export enum DeviceId {
     lp168 = 'Legend-P168',
     te2 = 'Tungsten-E2',
     frankene2 = 'Franken-E2',
+    zire72 = 'Zire-72',
+    tx = 'Palm-TX',
     repalmPV = 'rePalm paravirtualized',
 }

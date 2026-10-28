@@ -8,9 +8,10 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const [sessionPath, outputDirectory, tapX, tapY] = process.argv.slice(2);
-if (!sessionPath || !outputDirectory || (tapX === undefined) !== (tapY === undefined)) {
-    throw new Error('usage: node uarm-wasm-regression.mjs SESSION OUTPUT_DIR [TAP_X TAP_Y]');
+const [sessionPath, outputDirectory, device, tapX, tapY] = process.argv.slice(2);
+if (!sessionPath || !outputDirectory || !['zire72', 'tx'].includes(device) ||
+    (tapX === undefined) !== (tapY === undefined)) {
+    throw new Error('usage: node uarm-wasm-regression.mjs SESSION OUTPUT_DIR <zire72|tx> [TAP_X TAP_Y]');
 }
 
 const wasmRoot = `${root}/src/uarm`;
@@ -44,7 +45,7 @@ const input = readFileSync(sessionPath);
 const session = new module.SessionFile5();
 const sessionData = copyIn(input);
 assert(session.Deserialize(input.length, sessionData), 'invalid session');
-assert.equal(session.GetDeviceType(), 2, 'this browser-module regression requires a Zire 72 session');
+assert.equal(session.GetDeviceType(), device === 'zire72' ? 2 : 3, 'session is for a different device');
 
 function copySessionField(name) {
     const size = session[`Get${name}Size`]();
@@ -57,6 +58,7 @@ const nand = copySessionField('Nand');
 const memory = copySessionField('Memory');
 const state = copySessionField('Savestate');
 const uarm = new module.Uarm();
+uarm.SetDeviceType(session.GetDeviceType());
 uarm.SetRamSize(session.GetRamSize());
 uarm.SetDisplayMode(session.GetDisplayMode());
 if (nand[0]) uarm.SetNand(...nand);
@@ -111,6 +113,17 @@ uarm.PenDown(50, 100);
 await runFor(0.2);
 uarm.PenUp();
 await runFor(2);
+if (device === 'tx') {
+    uarm.PenDown(266, 464);
+    await runFor(0.2);
+    uarm.PenUp();
+    await runFor(3);
+    assert([2, 4].includes(uarm.GetSystemOrientation()), 'TX did not switch to landscape');
+    uarm.PenDown(70, 120);
+    await runFor(0.2);
+    uarm.PenUp();
+    await runFor(2);
+}
 writeFileSync(`${outputDirectory}/audio.raw`, Buffer.concat(audio), { mode: 0o600 });
 
 const backup = uarm.NewDbBackup(0);

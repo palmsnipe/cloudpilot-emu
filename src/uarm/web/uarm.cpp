@@ -26,8 +26,12 @@ using namespace std;
 
 namespace {
     constexpr size_t AUDIO_QUEUE_SIZE = 44100 / MAIN_LOOP_FPS * 10;
-    constexpr size_t NAND_SIZE = 34603008;
 }  // namespace
+
+Uarm& Uarm::SetDeviceType(int type) {
+    requestedDeviceType = static_cast<DeviceType5>(type);
+    return *this;
+}
 
 Uarm& Uarm::SetRamSize(unsigned int size) {
     ramSize = size;
@@ -81,11 +85,24 @@ bool Uarm::Launch(unsigned int romSize, void* romData) {
     });
 
     RomInfo5 romInfo(static_cast<uint8_t*>(romData), romSize);
-    if (!romInfo.IsValid()) {
+    const bool explicitTxSession = requestedDeviceType == deviceTypeTX && romSize == (16ul << 20);
+    if (!romInfo.IsValid() && !explicitTxSession) {
         cerr << "invalid NOR" << endl;
         return false;
     }
-    deviceType = romInfo.GetDeviceType();
+    const DeviceType5 detectedDevice = romInfo.GetDeviceType();
+    deviceType = requestedDeviceType == deviceTypeInvalid ? detectedDevice : requestedDeviceType;
+    if (!deviceConfigurationSupportsRamSize(deviceType, 16ul << 20) ||
+        (detectedDevice != deviceTypeInvalid && detectedDevice != deviceType)) {
+        cerr << "ROM and requested device do not match" << endl;
+        return false;
+    }
+
+    const size_t expectedNandSize = deviceConfigurationGetNandSize(deviceType);
+    if (nandData && expectedNandSize && nandSize != expectedNandSize) {
+        cerr << "invalid NAND size" << endl;
+        return false;
+    }
 
     if (sdSize > 0) sdCardInitializeWithData(sdSize / SD_SECTOR_SIZE, sdData, sdId.c_str());
 
@@ -94,7 +111,8 @@ bool Uarm::Launch(unsigned int romSize, void* romData) {
         ramSize = 0;
     }
 
-    if (ramSize == 0) ramSize = romInfo.GetRecommendedRamSize();
+    if (ramSize == 0) ramSize = romInfo.IsValid() ? romInfo.GetRecommendedRamSize()
+                                                  : deviceGetDefaultRamSize(deviceType);
 
     cout << romInfo << endl;
     cout << "using " << ramSize << " bytes of RAM" << endl;
@@ -106,17 +124,16 @@ bool Uarm::Launch(unsigned int romSize, void* romData) {
         displayMode = deviceConfigurationDefaultDisplayMode(deviceType);
     }
 
-    unique_ptr<uint8_t[]> nandStub;
-    if (!nandData && deviceConfigurationGetNandSize(deviceType) > 0) {
-        nandStub = make_unique<uint8_t[]>(NAND_SIZE);
-        memset(nandStub.get(), 0xff, NAND_SIZE);
+    if (!nandData && expectedNandSize > 0) {
+        nandStub = make_unique<uint8_t[]>(expectedNandSize);
+        memset(nandStub.get(), 0xff, expectedNandSize);
     }
 
     soc = deviceType == deviceTypePV
               ? static_cast<SoC*>(new SocPV(ramSize, romData, romSize, *displayMode, 0))
               : static_cast<SoC*>(new SocPXA(deviceType, ramSize, romData, romSize,
                                              nandData ? nandData : nandStub.get(),
-                                             nandData ? nandSize : NAND_SIZE, 0,
+                                             nandData ? nandSize : expectedNandSize, 0,
                                              deviceGetSocRev(deviceType)));
 
     audioQueue = audioQueueCreate(AUDIO_QUEUE_SIZE);
@@ -157,6 +174,7 @@ bool Uarm::Launch(unsigned int romSize, void* romData) {
 
 double Uarm::Cycle(uint64_t now) {
     const double result = mainLoop->Cycle(now);
+    soc->SyncOrientation();
     ProcessPendingKey();
 
     return result;
@@ -255,6 +273,8 @@ void* Uarm::GetMemoryData() { return soc->GetMemoryData().data; }
 void* Uarm::GetMemoryDirtyPages() { return soc->GetMemoryDirtyPages().data; }
 
 uint32_t Uarm::GetDeviceType() { return static_cast<uint32_t>(deviceType); }
+
+uint32_t Uarm::GetSystemOrientation() { return systemStateGetOrientation(soc->GetSystemState()); }
 
 bool Uarm::SdCardInsert(void* data, int length, const char* id) {
     if (soc->SdInserted()) return false;

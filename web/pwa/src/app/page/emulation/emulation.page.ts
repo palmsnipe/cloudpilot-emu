@@ -1,6 +1,8 @@
-import { Component, ElementRef, Signal, ViewChild, computed } from '@angular/core';
+import { Component, ElementRef, NgZone, Signal, ViewChild, computed } from '@angular/core';
 import helpUrl from '@assets/doc/emulation.md';
 import { hasDPad } from '@common/helper/deviceProperties';
+import { DeviceId } from '@common/model/DeviceId';
+import { DeviceOrientation } from '@common/model/DeviceOrientation';
 import { EmulationStatistics } from '@common/model/EmulationStatistics';
 import { SnapshotStatistics } from '@common/model/SnapshotStatistics';
 import { Config, ModalController, PopoverController } from '@ionic/angular';
@@ -57,6 +59,7 @@ export class EmulationPage implements DragDropClient {
         private sessionService: SessionService,
         private loaderService: LoaderService,
         private audioService: AudioService,
+        private ngZone: NgZone,
         public config: Config,
     ) {
         this.showCanvas = computed(
@@ -364,6 +367,21 @@ export class EmulationPage implements DragDropClient {
     }
 
     private onNewFrame = (canvas: HTMLCanvasElement): void => {
+        const engine = this.emulationContext.engine();
+        const orientation =
+            this.emulationContext.session()?.device === DeviceId.tx && engine?.type === 'uarm'
+                ? engine.getSystemOrientation()
+                : DeviceOrientation.portrait;
+        if (this.canvasDisplayService.setSystemOrientation(orientation)) {
+            this.ngZone.run(
+                () =>
+                    void this.canvasDisplayService
+                        .initialize()
+                        .then(() => this.canvasDisplayService.updateEmulationCanvas(canvas)),
+            );
+            return;
+        }
+
         if (this.canvasAnimationFrameHandle) cancelAnimationFrame(this.canvasAnimationFrameHandle);
 
         this.canvasAnimationFrameHandle = requestAnimationFrame(() => {

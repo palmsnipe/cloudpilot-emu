@@ -32,6 +32,7 @@ class RomInfo5 {
    private:
     bool Parse();
     bool ParseAt(size_t offset);
+    bool ParseTxBootRom();
 
     bool IsDmitryPatched() const;
 
@@ -43,6 +44,7 @@ class RomInfo5 {
     size_t size{0};
 
     bool isValid{false};
+    bool isTxBootRom{false};
 
     std::string cardName;
     std::string manufacturer;

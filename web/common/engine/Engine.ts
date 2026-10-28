@@ -1,5 +1,6 @@
 import { PwmUpdate } from '@common/bridge/Cloudpilot';
 import { DeviceId } from '@common/model/DeviceId';
+import { DeviceOrientation } from '@common/model/DeviceOrientation';
 import { ScreenSize } from '@common/model/Dimensions';
 import { EmulationStatisticsCloudpilot, EmulationStatisticsUarm } from '@common/model/EmulationStatistics';
 import { EngineType } from '@common/model/EngineType';
@@ -119,6 +120,7 @@ export interface EngineUarm extends EngineCommon {
     type: 'uarm';
 
     getStatistics(): EmulationStatisticsUarm;
+    getSystemOrientation(): DeviceOrientation;
 
     getPcmPort(): MessagePort;
     enablePcmStreaming(): Promise<void>;

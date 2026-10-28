@@ -86,6 +86,7 @@ export function deviceDimensions(deviceId: DeviceId, screenSize?: ScreenSize): D
         case DeviceId.i710:
         case DeviceId.m520:
         case DeviceId.te2:
+        case DeviceId.zire72:
             return {
                 ...dimensionsForScreenSize(ScreenSize.screen320x320),
                 silkscreenHeight: 120,
@@ -125,6 +126,7 @@ export function deviceDimensions(deviceId: DeviceId, screenSize?: ScreenSize): D
 
         case DeviceId.pegNR70:
         case DeviceId.frankene2:
+        case DeviceId.tx:
             return {
                 ...dimensionsForScreenSize(ScreenSize.screen320x480),
                 silkscreenHeight: 0,
@@ -231,6 +233,8 @@ export function cpuClock(deviceId: DeviceId): number {
 
         case DeviceId.te2:
         case DeviceId.frankene2:
+        case DeviceId.zire72:
+        case DeviceId.tx:
         case DeviceId.repalmPV:
             return 100;
     }
@@ -349,6 +353,12 @@ export function deviceName(deviceId: DeviceId): string {
         case DeviceId.frankene2:
             return 'Tungsten E3';
 
+        case DeviceId.zire72:
+            return 'Zire 72';
+
+        case DeviceId.tx:
+            return 'Palm TX';
+
         case DeviceId.repalmPV:
             return 'rePalm paravirtualized';
 
@@ -366,6 +376,8 @@ export function quirkNoPoweroff(deviceId: DeviceId) {
         case DeviceId.lp168:
         case DeviceId.frankene2:
         case DeviceId.te2:
+        case DeviceId.zire72:
+        case DeviceId.tx:
             return true;
 
         default:
@@ -377,6 +389,8 @@ export function quirkNoHotsync(deviceId: DeviceId) {
     switch (deviceId) {
         case DeviceId.frankene2:
         case DeviceId.te2:
+        case DeviceId.zire72:
+        case DeviceId.tx:
         case DeviceId.repalmPV:
             return true;
 
@@ -399,6 +413,8 @@ export function slotType(deviceId: DeviceId) {
         case DeviceId.handera330c:
         case DeviceId.te2:
         case DeviceId.frankene2:
+        case DeviceId.zire72:
+        case DeviceId.tx:
         case DeviceId.repalmPV:
             return SlotType.sdcard;
 
@@ -423,6 +439,8 @@ export function engineType(deviceId: DeviceId): EngineType {
     switch (deviceId) {
         case DeviceId.te2:
         case DeviceId.frankene2:
+        case DeviceId.zire72:
+        case DeviceId.tx:
         case DeviceId.repalmPV:
             return 'uarm';
 
@@ -437,6 +455,9 @@ export function nandSize(deviceId: DeviceId): number | undefined {
         case DeviceId.frankene2:
             return 2048 * (2 << 4) * 528;
 
+        case DeviceId.tx:
+            return 2112 * 64 * 1024;
+
         default:
             return undefined;
     }
@@ -446,6 +467,8 @@ export function hasDPad(deviceId: DeviceId): boolean {
     switch (deviceId) {
         case DeviceId.te2:
         case DeviceId.frankene2:
+        case DeviceId.zire72:
+        case DeviceId.tx:
         case DeviceId.repalmPV:
             return true;
 

@@ -74,7 +74,11 @@ this setting will conflict with the desktop. Turn it off by unchecking
 PalmOS 5 devices contain NAND flash, which contains some of the preloaded apps
 on the original Tungsten E2 ROM. You can provide a NAND flash image by
 tapping this setting and loading the image. If you leave NAND blank PalmOS
-will format it on first boot.
+will format it on first boot. Palm TX uses a larger NAND image than the E2;
+provide the matching TX NAND when importing its ROM. The Zire 72 does not
+require a separate NAND image. TX ROM detection recognizes the known 16 MiB
+boot image layout; existing `.session` files carry their device type and can
+also be imported.
 
 ##### Performance (OS5)
 

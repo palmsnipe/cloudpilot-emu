@@ -1,5 +1,7 @@
 #include "rom_info5.h"
 
+#include <algorithm>
+#include <cstring>
 #include <iostream>
 #include <string>
 
@@ -72,9 +74,9 @@ bool RomInfo5::IsDmitryPatched() const {
             GetHalId() == HAL_ID_PV);
 }
 
-bool RomInfo5::NeedsNand() const { return !IsDmitryPatched(); }
+bool RomInfo5::NeedsNand() const { return isTxBootRom || !IsDmitryPatched(); }
 
-bool RomInfo5::NeedsNandPatch() const { return IsDmitryPatched(); }
+bool RomInfo5::NeedsNandPatch() const { return !isTxBootRom && IsDmitryPatched(); }
 
 bool RomInfo5::SupportsNand() const { return GetHalId() == HAL_ID_PV; }
 
@@ -83,13 +85,15 @@ uint32_t RomInfo5::GetCompanyId() const { return companyId; }
 uint32_t RomInfo5::GetHalId() const { return halId; }
 
 uint32_t RomInfo5::GetRecommendedRamSize() const {
-    if (GetDeviceType() == deviceTypeZire72) return 32ul << 20;
+    if (GetDeviceType() == deviceTypeZire72 || GetDeviceType() == deviceTypeTX) return 32ul << 20;
 
     return IsDmitryPatched() ? (32ul << 20) : (16ul << 20);
 }
 
 DeviceType5 RomInfo5::GetDeviceType() const {
     if (!isValid) return DeviceType5::deviceTypeInvalid;
+
+    if (isTxBootRom) return deviceTypeTX;
 
     if (halId == HAL_ID_PV) {
         return DeviceType5::deviceTypePV;
@@ -122,7 +126,37 @@ bool RomInfo5::Parse() {
         if (ParseAt(offset)) return true;
     }
 
-    return false;
+    return ParseTxBootRom();
+}
+
+bool RomInfo5::ParseTxBootRom() {
+    // TX NOR dumps begin with an ARM exception vector table rather than the
+    // Palm card header used by the other OS 5 devices. Restrict detection to
+    // the known dump size, vector layout and embedded Palm boot-ROM strings.
+    if (!buffer || size != (16ul << 20)) return false;
+    for (size_t offset = 0; offset < 32; offset += 4) {
+        bool error = false;
+        if (Read32(offset, error) != 0xe59ff018 || error) return false;
+    }
+    // Other Palm devices share the vector instructions but not these TX
+    // vector targets; do not offer their unrecognized ROMs as Palm TX images.
+    constexpr uint32_t vectorTargets[] = {0x60, 0x6c, 0x14, 0x6c, 0x6c, 0x54, 0x18, 0x1c};
+    for (size_t i = 0; i < sizeof(vectorTargets) / sizeof(vectorTargets[0]); ++i) {
+        bool error = false;
+        if (Read32(32 + 4 * i, error) != vectorTargets[i] || error) return false;
+    }
+
+    const auto contains = [&](const char* marker) {
+        const auto end = buffer + std::min<size_t>(size, 1ul << 20);
+        return std::search(buffer, end, marker, marker + strlen(marker)) != end;
+    };
+    if (!contains("PalmCard") || !contains("palmOne Inc.")) return false;
+
+    isTxBootRom = true;
+    cardName = "Palm TX";
+    manufacturer = "palmOne";
+    romName = "Palm TX boot ROM";
+    return true;
 }
 
 bool RomInfo5::ParseAt(size_t offset) {
@@ -146,8 +180,9 @@ uint32_t RomInfo5::Read32(size_t offset, bool& error) const {
         return 0;
     }
 
-    return buffer[offset] | (buffer[offset + 1] << 8) | (buffer[offset + 2] << 16) |
-           (buffer[offset + 3] << 24);
+    return static_cast<uint32_t>(buffer[offset]) | (static_cast<uint32_t>(buffer[offset + 1]) << 8) |
+           (static_cast<uint32_t>(buffer[offset + 2]) << 16) |
+           (static_cast<uint32_t>(buffer[offset + 3]) << 24);
 }
 
 std::string RomInfo5::ReadString(size_t offset, uint8_t maxLen, bool& error) const {

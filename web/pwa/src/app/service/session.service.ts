@@ -67,7 +67,7 @@ export class SessionService {
                 while (zipfileWalker.GetState() === ZipfileWalkerState.open) {
                     try {
                         this.loaderService.updateMessage(loaderHandle, `Importing ${iEntry++}/${entriesTotal}...`);
-                        const sessionImage = /\.(bin|img)$/i.test(zipfileWalker.GetCurrentEntryName())
+                        const sessionImage = /\.(bin|img|session)$/i.test(zipfileWalker.GetCurrentEntryName())
                             ? await this.nativeSupportService.deserializeSessionImage<SessionMetadata>(
                                   zipfileWalker.GetCurrentEntryContent(),
                               )

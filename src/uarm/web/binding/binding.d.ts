@@ -55,6 +55,7 @@ export const enum DisplayMode {
 }
 
 export interface Uarm {
+    SetDeviceType(deviceType: number): Uarm;
     SetRamSize(size: number): Uarm;
     SetDisplayMode(mode: DisplayMode): Uarm;
     SetNand(size: number, data: VoidPtr): Uarm;
@@ -115,6 +116,7 @@ export interface Uarm {
     GetMemoryDirtyPages(): VoidPtr;
 
     GetDeviceType(): number;
+    GetSystemOrientation(): number;
 
     SdCardInsert(data: VoidPtr, length: number, id: string): boolean;
     SdCardEject(): void;

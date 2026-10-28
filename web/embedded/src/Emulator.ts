@@ -424,9 +424,20 @@ export class EmulatorImpl implements Emulator {
         this.eventHandlingService = new EmbeddedEventHandlingService(this.emulationService, this.canvasDisplayService);
         this.audioService = new EmbeddedAudioService(this.session, this.emulationService, pcmWorkletUrl);
 
-        this.emulationService.newFrameEvent.addHandler((canvas) =>
-            this.canvasDisplayService.updateEmulationCanvas(canvas),
-        );
+        this.emulationService.newFrameEvent.addHandler((canvas) => {
+            const engine = this.emulationService.getEngine();
+            const orientation =
+                this.session.deviceId === DeviceId.tx && engine?.type === 'uarm'
+                    ? engine.getSystemOrientation()
+                    : DeviceOrientation.portrait;
+            if (this.canvasDisplayService.setSystemOrientation(orientation)) {
+                void this.canvasDisplayService
+                    .initialize()
+                    .then(() => this.canvasDisplayService.updateEmulationCanvas(canvas));
+            } else {
+                this.canvasDisplayService.updateEmulationCanvas(canvas);
+            }
+        });
 
         this.timesliceEvent.addHandler(this.onTimeslice);
 

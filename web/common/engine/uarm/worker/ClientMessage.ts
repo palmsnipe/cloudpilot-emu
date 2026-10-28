@@ -50,6 +50,7 @@ export interface ClientMessageSystemStateChanged {
     type: ClientMessageType.systemStateChanged;
     uiInitialized: boolean;
     osVersion: number | undefined;
+    orientation: number;
 }
 
 export type ClientMessage =

@@ -1,7 +1,7 @@
 # What is this?
 
 CloudpilotEmu is a web-based emulator for PalmOS. It emulates both Dragonball
-based devices (OS 1-4) and the Palm Tungsten E2 (ARM-based, OS5). Emulation
+based devices (OS 1-4) and several ARM-based Palm OS 5 devices. Emulation
 of Dragonball devices is based on the original POSE emulator, and OS5
 emulation is based on [uARM](https://github.com/uARM-Palm/uARM).
 
@@ -71,6 +71,7 @@ The following devices are currently emulated:
 - Tungsten W (silkscreen version)
 - Tungsten E2, E3 (a widescreen version of the E2 created specifically for emulation by
   Dmitry Grinberg)
+- Zire 72 and Palm TX
 - rePalm paravirualized (a paravirtualized version of PalmOS created by Dmitry Grinberg
   that offers substantial performance improvements over emulated read hardware)
 - Handera 330, 330c (the lost color version of the 330c)

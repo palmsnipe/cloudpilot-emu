@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the optimized browser module using a private Zire 72 session.
+"""Verify the optimized browser module using a private Zire 72 or TX session.
 
 The output directory contains the guest's databases and ROM audio; keep it private.
 """
@@ -17,6 +17,7 @@ spec.loader.exec_module(regression)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--device', choices=('zire72', 'tx'), required=True)
     parser.add_argument('--session', required=True, type=Path)
     parser.add_argument('--toolchain-root', required=True, type=Path)
     parser.add_argument('--initial-tap', nargs=2, type=int, metavar=('X', 'Y'))
@@ -29,7 +30,7 @@ def main():
     print(f'Private test artifacts: {output}', flush=True)
     subprocess.run(['make', '-C', str(regression.PROBE),
                     f'PALM_TOOLCHAIN_ROOT={args.toolchain_root.resolve()}', 'test'], check=True)
-    command = ['node', str(ROOT / 'scripts/uarm-wasm-regression.mjs'), str(session), str(output)]
+    command = ['node', str(ROOT / 'scripts/uarm-wasm-regression.mjs'), str(session), str(output), args.device]
     if args.initial_tap:
         command.extend(map(str, args.initial_tap))
     subprocess.run(command, check=True)
@@ -39,7 +40,11 @@ def main():
     _, strokes = regression.read_report(archive)
     if not strokes or any(abs(actual - expected) > 2 for actual, expected in zip(strokes[0][:4], (25, 50, 25, 50))):
         raise AssertionError(f'probe did not receive the expected touch: {strokes}')
-    print('Optimized Zire 72 WebAssembly: ROM audio, preferences, alarm, MIDI and touch passed')
+    if args.device == 'tx' and (len(strokes) < 2 or not any(
+            all(abs(a - b) <= 3 for a, b in zip(strokes[-1][:2], expected))
+            for expected in ((60, 124), (179, 35)))):
+        raise AssertionError(f'probe did not receive the expected TX landscape touch: {strokes}')
+    print(f'Optimized {args.device} WebAssembly: ROM audio, preferences, alarm, MIDI and touch passed')
 
 
 if __name__ == '__main__':

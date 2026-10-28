@@ -19,7 +19,7 @@ import {
 import { DbInstallResult, PalmButton } from '@native/cloudpilot_web';
 import { Event } from 'microevent.ts';
 
-import { deviceTypeUarmToDeviceId, screenSizeToDisplayMode } from './mapping';
+import { deviceTypeUarmFromDeviceId, deviceTypeUarmToDeviceId, screenSizeToDisplayMode } from './mapping';
 
 export { BackupState } from '@native-uarm/index';
 
@@ -137,6 +137,11 @@ export class Uarm {
     }
 
     @guard()
+    setDevice(device: DeviceId): void {
+        this.uarm.SetDeviceType(deviceTypeUarmFromDeviceId(device));
+    }
+
+    @guard()
     setRamSize(ramSize: number): void {
         this.uarm.SetRamSize(ramSize);
     }
@@ -221,6 +226,11 @@ export class Uarm {
         if (deviceId === undefined) throw new Error(`invalid device ID ${deviceType}`);
 
         return deviceId;
+    }
+
+    @guard()
+    getSystemOrientation(): number {
+        return this.uarm.GetSystemOrientation();
     }
 
     @guard()

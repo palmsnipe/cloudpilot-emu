@@ -4,6 +4,7 @@ import { EngineSettings } from '@common/engine/EngineSettings';
 import { SnapshotContainer } from '@common/engine/Snapshot';
 import { EngineCloudpilotImpl } from '@common/engine/cloudpilot/EngineCloudpilot';
 import { EngineUarmImpl } from '@common/engine/uarm/EngineUarm';
+import { PenInput } from '@common/helper/PenInput';
 import { deviceDimensions, engineType, isColor } from '@common/helper/deviceProperties';
 import { GRAYSCALE_PALETTE_HEX } from '@common/helper/palette';
 import { SchedulerKind } from '@common/helper/scheduler';
@@ -15,8 +16,6 @@ import { SnapshotStatistics } from '@common/model/SnapshotStatistics';
 import { SerialPort } from '@common/serial/SerialPort';
 import { PalmButton } from '@native/cloudpilot_web';
 import { Event, EventInterface } from 'microevent.ts';
-
-const PEN_MOVE_THROTTLE = 25;
 
 const DEFAULT_ENGINE_SETTINGS: EngineSettings = {
     automaticSnapshotInterval: 0,
@@ -44,27 +43,16 @@ export abstract class AbstractEmulationService {
     handlePointerMove(x: number, y: number, isSilkscreen: boolean): void {
         if (!this.engine?.isRunning()) return;
 
-        const ts = performance.now();
-        this.penDown = true;
-
-        if (ts - this.lastPenUpdate < PEN_MOVE_THROTTLE) return;
-
         if (isSilkscreen) {
             x = this.transformSilkscreenX(x, this.dimensions);
             y = this.transformSilkscreenY(y, this.dimensions);
         }
 
-        this.engine.penDown(Math.floor(x), Math.floor(y));
-        this.lastPenUpdate = ts;
+        this.penInput.move(Math.floor(x), Math.floor(y));
     }
 
     handlePointerUp(): void {
-        if (!this.engine?.isRunning()) return;
-
-        if (this.engine && this.penDown) this.engine.penUp();
-
-        this.lastPenUpdate = 0;
-        this.penDown = false;
+        this.penInput.release();
     }
 
     handleButtonDown(button: PalmButton): void {
@@ -408,8 +396,10 @@ export abstract class AbstractEmulationService {
 
     protected canvas: HTMLCanvasElement = document.createElement('canvas');
 
-    protected lastPenUpdate = 0;
-    protected penDown = false;
+    private penInput = new PenInput(
+        (x, y) => this.engine?.penDown(x, y),
+        () => this.engine?.penUp(),
+    );
 
     protected engine?: Engine;
     protected engineSettings: EngineSettings = { ...DEFAULT_ENGINE_SETTINGS };

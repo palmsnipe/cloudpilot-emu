@@ -60,8 +60,8 @@ export class CanvasDisplayService extends AbstractCanvasDisplayService {
         this.mutex.runExclusive(async () => {
             this.initializedSession.set(undefined);
 
+            if (session?.id !== this.session?.id) this.lastEmulationCanvas = undefined;
             this.session = session;
-            if (session?.device !== this.session?.device) this.lastEmulationCanvas = undefined;
 
             await this.initWithCanvas(
                 this.session !== undefined
@@ -102,7 +102,7 @@ export class CanvasDisplayService extends AbstractCanvasDisplayService {
         const screenshotDisplayService = new ScreenshotDisplayService(
             this.getDeviceId(),
             this.getScreenSize(),
-            this.getOrientation(),
+            this.getEffectiveOrientation(),
             pixelRatio,
             this.skinLoader,
         );

@@ -53,19 +53,33 @@ installing the probe. The session is not overwritten. The private output directo
 script contains a snapshot with the supplied ROM and RAM, plus exported guest databases; it must
 not be committed or shared.
 
-After building the WebAssembly module, a Zire 72 session can also be checked against the optimized
+After building the WebAssembly module, either device can also be checked against the optimized
 browser module using the same probe:
 
 ```sh
-python3 scripts/uarm-wasm-regression.py --session /path/to/initialized-zire72.session \
+python3 scripts/uarm-wasm-regression.py --device zire72 --session /path/to/initialized-zire72.session \
   --toolchain-root /path/to/palm-toolchain --initial-tap 55 282
 ```
 
 Omit `--initial-tap` if no dialog needs to be dismissed. This test runs the browser module in a
 browser-like JavaScript environment, then compares the captured audio to the ROM resources and
-checks preferences, alarm timing, MIDI, and a touch. Its output contains private guest databases
-and ROM audio. The web frontend does not currently expose Zire 72 or TX as selectable devices;
-the TX session regression above exercises the native emulator.
+checks preferences, alarm timing, MIDI, and touch, including TX landscape rotation. Its output
+contains private guest databases and ROM audio. Use `--device tx` and a TX session for the other
+device.
+
+The browser regression additionally imports the ROM and session through the web app, checks the
+audio worklet and host mute, reloads the session, and sends mouse and touch gestures through the canvas.
+From the repository root, build the debug PWA and run, for example:
+
+```sh
+(cd web && ./node_modules/.bin/ng build --configuration=ci)
+python3 scripts/uarm-browser-regression.py --device tx --rom /path/to/tx-nor.bin \
+  --session /path/to/initialized-tx.session --toolchain-root /path/to/palm-toolchain \
+  --chrome /path/to/chrome --initial-tap 35 306
+```
+
+The initial tap is only needed for a session that opens with a dialog. The test uses a temporary
+browser profile and its private output contains a guest database backup; do not share it.
 
 ## Verified stream path
 

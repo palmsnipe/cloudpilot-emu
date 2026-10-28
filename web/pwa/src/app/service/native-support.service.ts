@@ -13,6 +13,8 @@ export class NativeSupportService {
     async ramSizeForDevice(device: DeviceId, romData: Uint8Array): Promise<number> {
         switch (device) {
             case DeviceId.te2:
+            case DeviceId.zire72:
+            case DeviceId.tx:
             case DeviceId.repalmPV:
             case DeviceId.frankene2: {
                 const rominfo = (await this.cloudpilot).getRomInfo(romData);

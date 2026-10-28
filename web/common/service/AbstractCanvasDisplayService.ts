@@ -3,7 +3,7 @@ import { deviceDimensions, isColor } from '@common/helper/deviceProperties';
 import { PrerenderedImage } from '@common/helper/image';
 import { GRAYSCALE_PALETTE_HEX } from '@common/helper/palette';
 import { DeviceId } from '@common/model/DeviceId';
-import { DeviceOrientation } from '@common/model/DeviceOrientation';
+import { DeviceOrientation, combineOrientations } from '@common/model/DeviceOrientation';
 import { ScreenSize, densityForScreenSize } from '@common/model/Dimensions';
 import { Event } from 'microevent.ts';
 
@@ -104,7 +104,7 @@ export abstract class AbstractCanvasDisplayService {
     constructor(protected skinLoader: SkinLoader) {}
 
     get width(): number {
-        switch (this.getOrientation()) {
+        switch (this.getEffectiveOrientation()) {
             case DeviceOrientation.portrait:
             case DeviceOrientation.portrait180:
             case undefined:
@@ -116,7 +116,7 @@ export abstract class AbstractCanvasDisplayService {
     }
 
     get height(): number {
-        switch (this.getOrientation()) {
+        switch (this.getEffectiveOrientation()) {
             case DeviceOrientation.portrait:
             case DeviceOrientation.portrait180:
             case undefined:
@@ -163,7 +163,7 @@ export abstract class AbstractCanvasDisplayService {
         let y = (((e.clientY - contentY) / contentHeight) * this.height) / this.layout.scale;
 
         // Rotate if applicable
-        switch (this.getOrientation()) {
+        switch (this.getEffectiveOrientation()) {
             case DeviceOrientation.landscape90: {
                 const tmp = y;
                 y = this.layout.height.frameDevice - x;
@@ -489,6 +489,16 @@ export abstract class AbstractCanvasDisplayService {
 
     protected abstract getOrientation(): DeviceOrientation;
 
+    setSystemOrientation(orientation: DeviceOrientation): boolean {
+        if (this.systemOrientation === orientation) return false;
+        this.systemOrientation = orientation;
+        return true;
+    }
+
+    protected getEffectiveOrientation(): DeviceOrientation {
+        return combineOrientations(this.getOrientation(), this.systemOrientation);
+    }
+
     protected onAfterUpdateCanvas(): void {}
 
     protected pixelRatio(): number {
@@ -500,7 +510,7 @@ export abstract class AbstractCanvasDisplayService {
 
         this.ctx.resetTransform();
 
-        switch (this.getOrientation()) {
+        switch (this.getEffectiveOrientation()) {
             case DeviceOrientation.portrait:
             case undefined:
                 break;
@@ -637,6 +647,7 @@ export abstract class AbstractCanvasDisplayService {
 
             case DeviceId.i710:
             case DeviceId.te2:
+            case DeviceId.zire72:
             case DeviceId.repalmPV:
                 return SkinElement.SILKSCREEN_TUNGSTEN_W;
 
@@ -716,6 +727,8 @@ export abstract class AbstractCanvasDisplayService {
 
             case DeviceId.te2:
             case DeviceId.frankene2:
+            case DeviceId.zire72:
+            case DeviceId.tx:
             case DeviceId.repalmPV:
                 return SkinElement.HARD_BUTTONS_TUNGSTEN_E2;
 
@@ -761,6 +774,7 @@ export abstract class AbstractCanvasDisplayService {
     protected layout = calculateLayout(DEFAULT_DEVICE, undefined, this.pixelRatio());
     protected lastEmulationCanvas: HTMLCanvasElement | undefined;
     protected dpad = false;
+    private systemOrientation = DeviceOrientation.portrait;
 
     readonly onResize = new Event<void>();
 

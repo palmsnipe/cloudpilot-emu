@@ -32,6 +32,7 @@ interface TimesliceProperties {
 export interface SystemState {
     uiInitialized: boolean;
     osVersion: number | undefined;
+    orientation: number;
 }
 
 const MAX_PCM_SUSPEND_MSEC = 500;
@@ -53,6 +54,7 @@ export class Emulator {
 
     openSession(
         rom: Uint8Array,
+        device: DeviceId,
         screenSize: ScreenSize,
         ramSize: number,
         nand?: Uint8Array,
@@ -60,6 +62,7 @@ export class Emulator {
         state?: Uint8Array,
         card?: [Uint8Array, string],
     ): boolean {
+        this.uarm.setDevice(device);
         this.uarm.setScreenSize(screenSize);
         if (ramSize !== undefined) this.uarm.setRamSize(ramSize);
         if (nand) this.uarm.setNand(nand);
@@ -476,14 +479,17 @@ export class Emulator {
     private updateSystemState(): void {
         const oldUiInitialized = this.uiInitialized;
         this.uiInitialized = this.uarm.isUiInitialized();
+        const orientation = this.uarm.getSystemOrientation();
 
-        if (this.uiInitialized === oldUiInitialized) return;
+        if (this.uiInitialized === oldUiInitialized && orientation === this.systemOrientation) return;
 
+        this.systemOrientation = orientation;
         this.osVersion = this.uarm.getOsVersion();
 
         this.systemStateChangeEvent.dispatch({
             osVersion: this.osVersion,
             uiInitialized: this.uiInitialized,
+            orientation,
         });
     }
 
@@ -588,4 +594,5 @@ export class Emulator {
 
     private uiInitialized = false;
     private osVersion: number | undefined;
+    private systemOrientation = 1;
 }

@@ -89,6 +89,13 @@ export class GenericEventHandlingService {
             this.handleButtonUp(button);
         }
 
+        if (
+            (this.interactionMouse && this.interactionMouse.area !== Area.buttons) ||
+            [...this.interactionsTouch.values()].some((interaction) => interaction.area !== Area.buttons)
+        ) {
+            this.emulationService.handlePointerUp();
+        }
+
         this.activeButtons.clear();
         this.interactionsTouch.clear();
         this.interactionMouse = undefined;
@@ -182,10 +189,13 @@ export class GenericEventHandlingService {
                 break;
 
             case Area.screen:
-            case Area.silkscreen:
+            case Area.silkscreen: {
+                const coords = this.canvasDisplayService.eventToPalmCoordinates(e, true);
+                if (coords) this.emulationService.handlePointerMove(...coords, interaction.area === Area.silkscreen);
                 this.emulationService.handlePointerUp();
 
                 break;
+            }
         }
     };
 
@@ -293,10 +303,15 @@ export class GenericEventHandlingService {
                     break;
 
                 case Area.screen:
-                case Area.silkscreen:
+                case Area.silkscreen: {
+                    const coords = this.canvasDisplayService.eventToPalmCoordinates(touch, true);
+                    if (coords) {
+                        this.emulationService.handlePointerMove(...coords, interaction.area === Area.silkscreen);
+                    }
                     this.emulationService.handlePointerUp();
 
                     break;
+                }
             }
         }
 

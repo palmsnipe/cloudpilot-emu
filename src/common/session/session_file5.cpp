@@ -512,6 +512,16 @@ bool SessionFile5::Deserialize_v1_v2_v3_v4(uint32_t sessionVersion) {
 
     savestate = cursor;
 
+    // Upstream briefly stored rePalm PV as device 2, which is also used by
+    // existing Zire 72 sessions. The ROM header distinguishes the two.
+    if (deviceType == deviceTypeZire72) {
+        RomInfo5 info(nor, norSize);
+        if (info.IsValid() && info.GetDeviceType() == deviceTypePV) {
+            deviceType = deviceTypePV;
+            if (sessionVersion <= 3) displayMode = fallbackDisplayMode(deviceType);
+        }
+    }
+
     if (version == 2) MigrateV2Memory();
 
     return true;

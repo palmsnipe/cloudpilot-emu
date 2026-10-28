@@ -149,10 +149,13 @@ SOURCE_C_TEST = $(SOURCE_C)
 
 SOURCE_CXX_TEST =						\
 	$(SOURCE_CXX)						\
+	web/uarm.cpp \
 	test/scheduler.cpp 					\
 	test/queue.cpp						\
 	test/vsd.cpp \
 	test/palm_pxa_touch.cpp \
+	test/rom_info5.cpp \
+	test/web_uarm.cpp \
 	test/palm_wave.cpp \
 	test/palm_system_sound.cpp \
 	test/pen_queue.cpp

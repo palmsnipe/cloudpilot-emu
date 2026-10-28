@@ -1,6 +1,7 @@
 interface Uarm {
     void Uarm();
 
+    [Ref] Uarm SetDeviceType(long deviceType);
     [Ref] Uarm SetRamSize(long size);
     [Ref] Uarm SetDisplayMode(long displayMode);
     [Ref] Uarm SetNand(long size, VoidPtr data);
@@ -61,6 +62,7 @@ interface Uarm {
     VoidPtr GetMemoryDirtyPages();
 
     unsigned long GetDeviceType();
+    unsigned long GetSystemOrientation();
 
     boolean SdCardInsert(VoidPtr data, long length, [Const] DOMString id);
     void SdCardEject();

@@ -21,6 +21,7 @@ class Uarm {
    public:
     explicit Uarm() = default;
 
+    Uarm& SetDeviceType(int deviceType);
     Uarm& SetRamSize(unsigned int size);
     Uarm& SetDisplayMode(unsigned int displayMode);
     Uarm& SetNand(unsigned int size, void* data);
@@ -81,6 +82,7 @@ class Uarm {
     void* GetMemoryDirtyPages();
 
     uint32_t GetDeviceType();
+    uint32_t GetSystemOrientation();
 
     bool SdCardInsert(void* data, int length, const char* id);
     void SdCardEject();
@@ -117,6 +119,7 @@ class Uarm {
 
     size_t nandSize{0};
     uint8_t* nandData{nullptr};
+    std::unique_ptr<uint8_t[]> nandStub;
 
     size_t memorySize{0};
     uint8_t* memoryData{nullptr};
@@ -133,6 +136,7 @@ class Uarm {
 
     uint32_t defaultMips{0};
     DeviceType5 deviceType{DeviceType5::deviceTypeInvalid};
+    DeviceType5 requestedDeviceType{DeviceType5::deviceTypeInvalid};
 
     SoC* soc{nullptr};
     AudioQueue* audioQueue{nullptr};

@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
 import { deviceDimensions } from '@common/helper/deviceProperties';
 import { DeviceId } from '@common/model/DeviceId';
+import { DeviceOrientation, orientationFromPalm } from '@common/model/DeviceOrientation';
 import { Dimensions, ScreenSize } from '@common/model/Dimensions';
 import { EmulationStatisticsUarm } from '@common/model/EmulationStatistics';
 import { SnapshotStatistics } from '@common/model/SnapshotStatistics';
@@ -192,6 +193,10 @@ export class EngineUarmImpl implements EngineUarm {
         return this.osVersion ?? 0;
     }
 
+    getSystemOrientation(): DeviceOrientation {
+        return this.systemOrientation;
+    }
+
     getDeviceId(): DeviceId {
         if (this.deviceId === undefined) throw new Error('not initialized');
 
@@ -223,7 +228,7 @@ export class EngineUarmImpl implements EngineUarm {
         if (
             !(await this.rpcHost.call(
                 'openSession',
-                { rom, screenSize: this.dimensions.screenSize, ramSize, nand, memory, state, card },
+                { rom, device, screenSize: this.dimensions.screenSize, ramSize, nand, memory, state, card },
                 [
                     rom.buffer,
                     nand?.buffer,
@@ -467,6 +472,7 @@ export class EngineUarmImpl implements EngineUarm {
             case ClientMessageType.systemStateChanged:
                 this.uiInitialized = message.uiInitialized;
                 this.osVersion = message.osVersion;
+                this.systemOrientation = orientationFromPalm(message.orientation);
 
                 this.palmosStateChangeEvent.dispatch();
 
@@ -507,6 +513,7 @@ export class EngineUarmImpl implements EngineUarm {
     private uiInitialized = false;
     private lcdEnabled: boolean | undefined;
     private osVersion: number | undefined;
+    private systemOrientation = DeviceOrientation.portrait;
 
     private pcmStreamingMutex = new Mutex();
     private pcmStreaming = false;

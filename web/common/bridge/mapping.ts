@@ -74,6 +74,12 @@ export function deviceTypeUarmToDeviceId(deviceType: DeviceType5): DeviceId | un
         case DeviceType5.deviceTypeFrankenE2:
             return DeviceId.frankene2;
 
+        case DeviceType5.deviceTypeZire72:
+            return DeviceId.zire72;
+
+        case DeviceType5.deviceTypeTX:
+            return DeviceId.tx;
+
         case DeviceType5.deviceTypePV:
             return DeviceId.repalmPV;
 
@@ -89,6 +95,12 @@ export function deviceTypeUarmFromDeviceId(deviceId: DeviceId): DeviceType5 {
 
         case DeviceId.frankene2:
             return DeviceType5.deviceTypeFrankenE2;
+
+        case DeviceId.zire72:
+            return DeviceType5.deviceTypeZire72;
+
+        case DeviceId.tx:
+            return DeviceType5.deviceTypeTX;
 
         case DeviceId.repalmPV:
             return DeviceType5.deviceTypePV;
