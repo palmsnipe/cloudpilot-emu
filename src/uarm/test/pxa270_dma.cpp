@@ -553,6 +553,72 @@ namespace {
         }
     }
 
+    TEST_F(PxaDmaTest, UartDmaFifoErrorsInterruptWithoutLineStatusEnableAndSurviveRestore) {
+        struct Port { uint32_t base; uint8_t rx; uint8_t irq; };
+        for (const auto port : {Port{PXA_FFUART_BASE, DMA_CMR_FFUART_RX, PXA_I_FFUART},
+                                Port{PXA_BTUART_BASE, DMA_CMR_BTUART_RX, PXA_I_BTUART},
+                                Port{PXA_STUART_BASE, DMA_CMR_STUART_RX, PXA_I_STUART}}) {
+            SCOPED_TRACE(port.base);
+            UartClient client;
+            auto* uart = pxaUartInit(mem, {Reschedule, nullptr}, ic, dma, port.base,
+                                     port.irq, port.rx);
+            pxaUartSetFuncs(uart, UartClient::Read, nullptr, nullptr, nullptr, &client);
+            Write(RequestMap(port.rx), 0x82);
+            Write(RequestMap(port.rx + 1), 0x83);
+            Write(port.base + 0x10, 8);  // Route UART interrupts to the interrupt controller.
+            for (const auto error : {UART_CHAR_PAR_ERR, UART_CHAR_FRAME_ERR, UART_CHAR_BREAK}) {
+                SCOPED_TRACE(error);
+                Write(port.base + 8, 0x43);  // Reset RX; FIFO enabled, threshold 8.
+                Write(port.base + 4, 0x40);  // Unit enabled, all interrupts and DMA disabled.
+                for (unsigned i = 0; i < 8; ++i) {
+                    client.next = i + 1;
+                    if (i == 7) client.next |= error;
+                    pxaUartProcess(uart);
+                }
+                // FIFOE reports errors anywhere in the FIFO, independently of IER.
+                // The front character is still good, so its individual error bits are clear.
+                EXPECT_EQ(Read(port.base + 0x14) & 0x9c, 0x80u);
+                EXPECT_TRUE(Read(port.base + 8) & 1);
+                EXPECT_FALSE(Read(0x40d00010) & (1u << port.irq));
+
+                Write(port.base + 4, 0xc0);  // DMA enabled, RLSE still disabled.
+                EXPECT_EQ(Read(port.base + 8) & 0x0f, 6u);
+                EXPECT_TRUE(Read(0x40d00010) & (1u << port.irq));
+                EXPECT_FALSE(Read(kDma + 8) & 0x100);  // RX stalls until PIO removes the error.
+                EXPECT_TRUE(Read(kDma + 12) & 0x100);  // TX requests are independent.
+                Write(port.base + 4, 0x40);
+                EXPECT_TRUE(Read(port.base + 8) & 1);
+                Write(port.base + 4, 0xc0);
+
+                UartDmaState target{uart, dma};
+                Savestate<ChunkType> state;
+                ASSERT_TRUE(state.Save(target));
+                Write(port.base + 8, 0x43);
+                EXPECT_FALSE(Read(port.base + 0x14) & 0x80);
+                EXPECT_FALSE(Read(0x40d00010) & (1u << port.irq));
+                SavestateLoader<ChunkType> loader;
+                ASSERT_TRUE(loader.Load(state.GetBuffer(), state.GetSize(), target));
+                EXPECT_EQ(Read(port.base + 8) & 0x0f, 6u);
+                EXPECT_TRUE(Read(0x40d00010) & (1u << port.irq));
+                EXPECT_FALSE(Read(kDma + 8) & 0x100);
+                for (unsigned i = 0; i < 7; ++i) EXPECT_EQ(Read(port.base), i + 1);
+                EXPECT_TRUE(Read(port.base + 0x14) & 0x80);  // LSR reads do not clear FIFOE.
+                (void)Read(port.base);
+                EXPECT_FALSE(Read(port.base + 0x14) & 0x80);
+                EXPECT_TRUE(Read(port.base + 8) & 1);
+                EXPECT_FALSE(Read(0x40d00010) & (1u << port.irq));
+                for (unsigned i = 0; i < 8; ++i) {
+                    client.next = i + 1;
+                    pxaUartProcess(uart);
+                }
+                EXPECT_TRUE(Read(kDma + 8) & 0x100);  // Clean receive DMA resumes automatically.
+            }
+            Write(RequestMap(port.rx), 0);
+            Write(RequestMap(port.rx + 1), 0);
+            std::free(uart);
+        }
+    }
+
     TEST_F(PxaDmaTest, UartSupportsPackedBusAndReceiveTrailingRequest) {
         struct Source {
             uint_fast16_t next = UART_CHAR_NONE;
@@ -696,6 +762,42 @@ namespace {
         std::free(uart);
     }
 
+    TEST_F(PxaDmaTest, UartDmaWatermarkCancelsAnUnservicedTrailingEorAcrossRestore) {
+        UartClient client;
+        auto* uart = pxaUartInit(mem, {Reschedule, nullptr}, ic, dma, PXA_FFUART_BASE,
+                                 PXA_I_FFUART, DMA_CMR_FFUART_RX);
+        pxaUartSetFuncs(uart, UartClient::Read, nullptr, nullptr, nullptr, &client);
+        Write(RequestMap(DMA_CMR_FFUART_RX), 0x80);
+        Write(PXA_FFUART_BASE + 8, 0x71);  // Packed bus, trailing bytes, watermark 8.
+        Write(PXA_FFUART_BASE + 4, 0xc0);
+        StartNoDescriptor(PXA_FFUART_BASE, 0x2000, 0x6001c020);  // Burst 8, length 32.
+        for (unsigned i = 0; i < 3; ++i) {
+            client.next = i + 1;
+            pxaUartProcess(uart);
+        }
+        for (unsigned i = 0; i < 4; ++i) pxaUartProcess(uart);
+        EXPECT_TRUE(Read(kDma) & 0x100);  // Trailing-byte request awaiting a DMA grant.
+        for (unsigned i = 3; i < 8; ++i) {
+            client.next = i + 1;
+            pxaUartProcess(uart);
+        }
+        UartDmaState target{uart, dma};
+        Savestate<ChunkType> state;
+        ASSERT_TRUE(state.Save(target));
+        Write(PXA_FFUART_BASE + 8, 0x73);
+        SavestateLoader<ChunkType> loader;
+        ASSERT_TRUE(loader.Load(state.GetBuffer(), state.GetSize(), target));
+        std::fill(bytes.begin() + 0x2000, bytes.begin() + 0x2020, 0xa5);
+        pxaDmaPeriodic(dma);
+        EXPECT_FALSE(Read(kDma) & 0x200);  // A watermark grant is ordinary data, not EOR.
+        EXPECT_EQ(Read(kDma + 0x20c) & 0x1fff, 24u);
+        EXPECT_TRUE(Read(kDma) & 0x80000000);
+        EXPECT_FALSE(Read(kDma) & 0x100);
+        for (unsigned i = 0; i < 8; ++i) EXPECT_EQ(bytes[0x2000 + i], i + 1);
+        for (unsigned i = 8; i < 32; ++i) EXPECT_EQ(bytes[0x2000 + i], 0xa5);
+        std::free(uart);
+    }
+
     TEST_F(PxaDmaTest, UartDmaEndOfChainSignalsOnlyForRemainingReceiveData) {
         UartClient client;
         auto* uart = pxaUartInit(mem, {Reschedule, nullptr}, ic, dma, PXA_FFUART_BASE,
@@ -829,6 +931,74 @@ namespace {
         Write(PXA_SSP1_BASE + 8, 1u << 19);
         EXPECT_FALSE(Read(PXA_SSP1_BASE + 8) & (1u << 19));
         std::free(ssp);
+    }
+
+    TEST_F(PxaDmaTest, SspTrailingEorContinuesDescriptorsAcrossRestoreOnEveryPort) {
+        struct Port { uint32_t base; uint8_t rx; uint8_t irq; };
+        for (const auto port : {Port{PXA_SSP1_BASE, DMA_CMR_SSP_RX, PXA_I_SSP},
+                                Port{PXA_SSP2_BASE, DMA_CMR_SSP2_RX, PXA_I_SSP2},
+                                Port{PXA_SSP3_BASE, DMA_CMR_SSP3_RX, PXA_I_SSP3}}) {
+            SCOPED_TRACE(port.base);
+            auto* ssp = pxaSspInit(mem, {Reschedule, nullptr}, ic, dma, port.base,
+                                   port.irq, port.rx);
+            Write(RequestMap(port.rx), 0x80);
+            Write(port.base + 0x28, 500);
+            Write(port.base + 4, (1u << 22) | (1u << 20) | (7u << 10) | 4);
+            Write(port.base, 0x8f);  // 16-bit loopback, watermark 8 samples.
+            const uint32_t first[] = {0x1100, port.base + 0x10, 0x2000, 0x60228010};
+            const uint32_t second[] = {1, port.base + 0x10, 0x3000, 0x60228010};
+            std::memcpy(bytes.data() + 0x1000, first, sizeof(first));
+            std::memcpy(bytes.data() + 0x1100, second, sizeof(second));
+            Write(kDma, 0x208);  // Stop and clear previous EOR/STOP status.
+            Write(kDma + 0x200, 0x1000);
+            Write(kDma, 0x88000000);  // Descriptor mode, EORJMPEN.
+
+            SspDmaState target{ssp, dma};
+            for (unsigned packet = 0; packet < 2; ++packet) {
+                SCOPED_TRACE(packet);
+                const unsigned samples = packet + 2;
+                const uint32_t destination = packet ? 0x3000 : 0x2000;
+                Write(kDma, 0x88000200);  // Acknowledge the preceding EOR, retaining RUN.
+                for (unsigned i = 0; i < samples; ++i) {
+                    Write(port.base + 0x10, 0x1230 + i);
+                    pxaSspPeriodic(ssp);
+                }
+                EXPECT_FALSE(Read(kDma) & 0x100);
+                pxaSspPeriodic(ssp);
+                EXPECT_FALSE(Read(kDma) & 0x100);
+                pxaSspPeriodic(ssp);
+                EXPECT_TRUE(Read(kDma) & 0x100);
+                Savestate<ChunkType> state;
+                ASSERT_TRUE(state.Save(target));
+                Write(port.base, 0);  // Destroy FIFO and timeout state before restoring.
+                EXPECT_FALSE(Read(kDma) & 0x100);
+                SavestateLoader<ChunkType> loader;
+                ASSERT_TRUE(loader.Load(state.GetBuffer(), state.GetSize(), target));
+                EXPECT_TRUE(Read(kDma) & 0x100);
+                std::fill(bytes.begin() + destination, bytes.begin() + destination + 16, 0xa5);
+                pxaDmaPeriodic(dma);
+                for (unsigned i = 0; i < samples; ++i) {
+                    EXPECT_EQ(bytes[destination + 2 * i], 0x30 + i);
+                    EXPECT_EQ(bytes[destination + 2 * i + 1], 0x12);
+                }
+                for (unsigned i = samples * 2; i < 16; ++i)
+                    EXPECT_EQ(bytes[destination + i], 0xa5);  // No fabricated tail samples.
+                EXPECT_TRUE(Read(kDma) & 0x200);
+                EXPECT_FALSE(Read(kDma) & 4);  // Partial EOR is not LEN == 0 / ENDINTR.
+                EXPECT_FALSE(Read(kDma) & 0x100);
+                if (!packet) {
+                    EXPECT_TRUE(Read(kDma) & 0x80000000);
+                    EXPECT_EQ(Read(kDma + 0x208), 0x3000u);
+                    EXPECT_EQ(Read(kDma + 0x20c) & 0x1fff, 16u);
+                    EXPECT_FALSE(Read(port.base + 8) & (1u << 20));
+                } else {
+                    EXPECT_FALSE(Read(kDma) & 0x80000000);
+                    EXPECT_TRUE(Read(port.base + 8) & (1u << 20));
+                }
+            }
+            Write(RequestMap(port.rx), 0);
+            std::free(ssp);
+        }
     }
 
     TEST_F(PxaDmaTest, SspTimeoutAfterExactDescriptorEndRequestsEorOnRestart) {

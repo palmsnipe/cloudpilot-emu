@@ -675,8 +675,11 @@ static void pxaUartPrvRecalc(struct PxaUart *uart) {
         for (v = 0; v < pxaUartPrvFifoUsed(&uart->RX); v++) {
             if (pxaUartPrvFifoPeekNth(&uart->RX, v) >> 8) {
                 fifoError = true;
-                if (uart->IER & UART_IER_RLSE) {
-                    uart->LSR |= UART_LSR_FIFOE;
+                // FIFOE is a status bit, independent of interrupt enables.
+                // In DMA mode its interrupt cannot be masked by RLSE: software
+                // must remove the bad character before receive DMA can resume.
+                uart->LSR |= UART_LSR_FIFOE;
+                if (uart->IER & (UART_IER_DMAE | UART_IER_RLSE)) {
                     uart->IIR |= UART_IIR_RECV_ERR;
                     errorSet = true;
                 }

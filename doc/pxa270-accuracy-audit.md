@@ -22,10 +22,14 @@ file are relative to the repository root.
 
 ## References and evidence rules
 
-1. [Intel PXA27x Processor Family Developer's Manual](https://support.eurotech-inc.com/developers/datasheets/PXA270_DeveloperManual.pdf),
+1. [Intel PXA27x Processor Family Developer's Manual, April 2004, order 280000-001](https://support.eurotech-inc.com/developers/datasheets/PXA270_DeveloperManual.pdf),
    particularly [chapter 2 and Table 2-3](https://support.eurotech-inc.com/developers/datasheets/PXA270_DeveloperManual.pdf#page=62),
    the individual peripheral chapters, and the reset and memory maps. For C0 it
    distinguishes the CP15 CPU ID `0x69054114` from the JTAG ID `0x49265013`.
+   The [January 2006 revision, order 280000-003](https://docs.toradex.com/100211-colibri-arm-som-pxa270-technical-reference-manual.pdf)
+   was also checked for the UART FIFO-error rule and DMA EOR behavior during
+   the 2026-10-30 follow-up below. Those selected sections retain the relevant
+   behavior; this is not a complete comparison of the two manual revisions.
 2. [Intel XScale Core Developer's Manual, January 2004, order 273473-002](https://www.ece.ucdavis.edu/~akella/282S05/XScale%20Core%20Developer%20Manual.pdf).
    Use with the PXA27x implementation options; this is an XScale/ARMv5TE core,
    not a generic ARM9 or the older PXA255 chip as a whole. See the
@@ -1540,6 +1544,75 @@ in `/tmp/pxa270-clock-final-legacy-negative/`. This is a demonstrated clock-coup
 bug; it has **not** been established as the event that created the older
 Zire driver's persistent semaphore stall.
 
+### PXA-044 — UART DMA receive errors can silently stall without an interrupt
+
+**Repair status (2026-10-30):** Reproduced and repaired; native and optimized
+WebAssembly builds and both devices' ROM regressions passed.
+
+**Priority: high. Evidence: failing regression before repair.** Intel's PXA27x
+Developer's Manual, §10.5.4 (printed p. 10-15), §10.5.5 and Table 10-17
+(printed p. 10-27), specifies that any parity, framing or break error in the
+receive FIFO sets `LSR[FIFOE]` independently of interrupt enables. With
+`IER[DMAE]` set, that condition generates an unmaskable receive-error interrupt
+and inhibits receive DMA until the CPU removes the erroneous characters.
+The implementation instead gated both FIFOE and the interrupt on `IER[RLSE]`.
+A guest using DMA with RLSE clear could therefore receive neither data nor an
+interrupt explaining the stalled transfer.
+
+`pxa_UART.cpp` now reports FIFOE independently of IER and enables the FIFO-error
+interrupt whenever DMAE is set. The regression places each error type behind
+seven good characters on all three UARTs. It verifies masked status reporting,
+the unmaskable DMA-mode interrupt at the interrupt controller, independent TX
+requests, inhibited RX requests, restoration of the pending error and FIFO,
+PIO removal of the error, and automatic resumption of clean RX requests.
+The test fails before the repair and passes afterward; private evidence is in
+`/tmp/pxa270-uart-error-red.log` and `/tmp/pxa270-uart-error-green.log`.
+No saved-state format change is required: interrupt and request levels are
+reconstructed from the existing registers and FIFO contents.
+
+The accompanying DMA checks also cover a delayed UART trailing-byte grant
+that becomes an ordinary watermark request when new bytes arrive
+(§10.4.2.6.2), including save/restore and untouched destination guard bytes.
+On all three SSP ports, two short receive packets now exercise EOR descriptor
+continuation, terminal EOR, restoration with an outstanding trailing-byte
+request, exact sample contents, destination guards, and suppression of
+ENDINTR for a partially consumed descriptor. These checks pass without an
+SSP implementation change; they extend coverage rather than certify timing.
+All 19 UART/SSP DMA tests pass with ASan/UBSan in
+`/tmp/pxa270-uart-ssp-eor-test.log`.
+
+The full suite passes **144 tests in 14 suites** with ASan/UBSan; native and
+optimized WebAssembly builds complete. Evidence is in
+`/tmp/pxa270-uart-ssp-build.log`. Both Palm TX and Zire 72 pass their native
+power-cycle, ROM waveform, preferences, alarm, MIDI, touch, active-alarm
+save/restore and host-mute regressions. Both optimized Node/WebAssembly ROM
+checks pass power cycling, ROM audio, preferences, alarm, MIDI and touch.
+Both also pass SD VFS creation, write, close/reopen, host byte comparison and
+remount in a fresh process: **16,401 patterned bytes** survive, and the source
+guest-formatted FAT16 image is unchanged. The six sequential run results are
+in `/tmp/pxa270-uart-ssp-rom-qa.log`, with private artifacts in
+`/tmp/pxa270-uart-ssp-{native,wasm,sd}-{zire72,tx}/`. These checks use initialized
+sessions; they do not establish the origin of the legacy Zire audio-driver
+stall or certify browser host pacing or physical peripheral timing.
+
+**Unresolved specification question:** DCSR's EORJMPEN/EORSTOPEN descriptions
+in Table 5-18 of revision 280000-001 (Table 5-17 in 280000-003, printed p. 5-42
+in both) say these controls have no effect in
+no-descriptor mode and that the peripheral transfer completes on EOR.
+Figure 5-9 (printed p. 5-47), however, places its NODESCFETCH stop decision
+after the EORJMPEN/ENDINTR decision. The current implementation retains RUN
+and the residual length after a partial EOR in no-descriptor mode. The existing
+test asserts that behavior, which is not independent evidence of hardware
+correctness. It is unchanged pending a hardware trace, applicable erratum or
+clearer authoritative explanation. UART source review also leaves a separate
+PIO error-interrupt gap: ordinary RLSE checks errors throughout the FIFO
+rather than waiting for the erroneous character to reach its front, and LSR
+reads do not acknowledge the individual line-error indications as specified
+on printed p. 10-27. These paths need dedicated regressions and repair;
+the DMA-mode FIFO-error interrupt must remain asserted until the erroneous
+characters are removed. SSP live reconfiguration and clock timing also
+remain outside this repair.
+
 ## Coverage ledger and remaining work
 
 This ledger is the boundary of the present check, not a list of areas certified as
@@ -1550,7 +1623,8 @@ open for a complete processor verification.
 The highest-priority remaining implementation work is:
 
 1. Extend DMA handshake and end-of-receive validation to the remaining peripherals,
-   descriptor modes and hardware timing (PXA-003, PXA-011–013, PXA-035 and PXA-041).
+   descriptor modes and hardware timing, including the no-descriptor EOR
+   specification question above (PXA-003, PXA-011–013, PXA-035, PXA-041 and PXA-044).
 2. Finish standby/sleep/reset power domains, GPIO holds, all wake sources and
    clock/voltage transitions (PXA-016–018, PXA-022 and PXA-030).
 3. Trace the origin of the older saved Zire audio-driver stall; retain the
@@ -1574,7 +1648,7 @@ The highest-priority remaining implementation work is:
 | RTC, chapter 21 | Counter, trim, calendar, stopwatch and periodic alarms, wake and snapshots; PXA-023 | Hardware oscillator precision, asynchronous writes, full alarm edge cases, suspend/resume policy, clock jumps and trim-delete timing |
 | Interrupt controller, chapter 25 | Source and CP6/MMIO entry points reviewed | Priority ordering, masks, IRQ/FIQ routing, all 40 sources, CP6 access, sleep/wake and restored pending levels |
 | GPIO/keypad/PWM, chapters 18, 23 and 24 | PWM restore, GPIO/keypad wake, both Palm matrix inputs and scan control; PXA-020–022/028/029/032 | Complete GPIO masks and alternate functions, PWM waveforms, keypad debounce/rotary timing and interrupts |
-| SSP/UART/I2C, chapters 8–10 | SSP widths and trailing DMA, request routing and ROR; UART DMA and receiver timeouts; PXA-011–014 | All register bits, enable/disable, clocking, FIFO levels, error/interrupt and DMA modes; all three ports and power-I2C; attached Palm peripherals |
+| SSP/UART/I2C, chapters 8–10 | SSP widths, trailing DMA and restored EOR descriptor chains on all three ports, request routing and ROR; UART DMA, receiver timeouts, delayed watermark/EOR grants and unmaskable FIFO-error interrupts on all three ports; PXA-011–014/044 | All register bits, enable/disable, clocking, FIFO levels, line-status acknowledgement and non-DMA error interrupt priority, remaining error/interrupt and DMA modes; power-I2C and attached Palm peripherals |
 | AC97/I2S, chapters 13–14 | I2S TX threshold PXA-015; AC97 request gating, receive EOC, status and restore PXA-041/042; both ROMs' native WAV playback, active restore, Sleep/wake, saved-Sleep restore and reset; host mute/backpressure clock repair PXA-043 | Old Zire audio-state origin; browser host-pacing stress, asynchronous/concurrent audio and entry into sleep with active DMA, complete reset/shutdown and FIFO/status/interrupt/DMA behavior, rates, sample ordering, codec link and microphone |
 | LCD controller, chapter 7 | Integration and state path reviewed | Pixel formats, palette, overlays, DMA descriptors/branching, interrupts, timing, frame buffer and snapshot |
 | MMC/SDIO, chapter 15 | DMA request deassertion and stale snapshot repair; SDSC CSD/OCR/addressing; recovered Zire FAT12/16 VFS writes, reads and remount, FAT16 with host audio on/off; TX FAT16 VFS write/read and remount after readiness/dialog handling; PXA-035/037 | Origin/recovery of old saved audio stall; native-only UI injection, other command/response and data paths, FIFO/DMA behavior, card states/errors, SDIO, formats/capacities, browser hotplug and restore |
