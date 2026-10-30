@@ -90,6 +90,35 @@ namespace {
         EXPECT_EQ(pxa255.ticks, 3686400u);
     }
 
+    TEST(Scheduler, TakingPendingTicksPreservesPhaseWithoutDoubleDispatch) {
+        struct Counter {
+            Scheduler<Counter>* scheduler = nullptr;
+            uint64_t ticks = 0;
+            uint32_t DispatchTicks(uint32_t type, uint32_t batch) {
+                EXPECT_TRUE(scheduler->IsDispatchingTask(type));
+                EXPECT_EQ(scheduler->TakePendingTicks(type, 1), 0u); // Batch is already in flight.
+                ticks += batch;
+                return batch;
+            }
+        } counter;
+        Scheduler<Counter> scheduler(counter);
+        counter.scheduler = &scheduler;
+        scheduler.ScheduleTaskFrequency(SCHEDULER_TASK_TIMER, 3250000, 100);
+        scheduler.Advance(1000, 1000000000);
+        EXPECT_EQ(counter.ticks, 0u);
+        EXPECT_EQ(scheduler.TakePendingTicks(SCHEDULER_TASK_TIMER, 1), 3u);
+        EXPECT_FALSE(scheduler.IsDispatchingTask(SCHEDULER_TASK_TIMER));
+        scheduler.Advance(230, 1000000000);
+        EXPECT_EQ(counter.ticks, 0u);
+        scheduler.Advance(1, 1000000000);
+        EXPECT_EQ(counter.ticks, 1u); // Fourth tick at ceil(4e9 / 3.25e6) nanoseconds.
+        scheduler.UnscheduleTask(SCHEDULER_TASK_TIMER);
+        scheduler.Advance(10000, 1000000000);
+        EXPECT_EQ(scheduler.TakePendingTicks(SCHEDULER_TASK_TIMER, 1), 0u);
+        scheduler.Advance(10000, 1000000000);
+        EXPECT_EQ(counter.ticks, 1u); // A gated clock must stay gated.
+    }
+
     TEST(Scheduler, FrequencyPhaseSurvivesSnapshot) {
         struct Counter {
             unsigned ticks = 0;

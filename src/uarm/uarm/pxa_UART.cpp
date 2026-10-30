@@ -16,7 +16,7 @@
 
 #define UART_FIFO_EMPTY 0xFF
 
-#define SAVESTATE_VERSION 2
+#define SAVESTATE_VERSION 3
 
 struct UartFifo {
     uint8_t read;
@@ -68,6 +68,7 @@ struct PxaUart {
     bool dmaChainEnded;
     bool dmaEoc;
     uint32_t receiveIdleTicks;
+    bool receiveErrorReported;  // The current receive head has populated the sticky LSR bits.
 
     template <typename T>
     void DoSaveLoad(T &chunkHelper, uint32_t version) {
@@ -83,6 +84,8 @@ struct PxaUart {
         if (version > 0)
             chunkHelper.Do(typename T::BoolPack() << eorPending << dmaChainEnded << dmaEoc);
         if (version > 1) chunkHelper.Do32(receiveIdleTicks);
+        if (version > 2)
+            chunkHelper.Do(typename T::BoolPack() << receiveErrorReported);
     }
 };
 
@@ -309,6 +312,7 @@ static bool pxaUartDmaRead(void *context, uint32_t maxBytes, uint32_t *value,
     *value = 0;
     for (unsigned i = 0; i < *validBytes; ++i)
         *value |= (pxaUartPrvFifoGet(&uart->RX) & 0xffu) << (8 * i);
+    if (*validBytes) uart->receiveErrorReported = false;
     *endOfReceive = uart->eorPending && *validBytes && !pxaUartPrvFifoUsed(&uart->RX);
     if (*endOfReceive) uart->eorPending = false;
     if (!pxaUartPrvFifoUsed(&uart->RX)) uart->LSR &= ~UART_LSR_DR;
@@ -383,6 +387,7 @@ static bool pxaUartPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
                     if (t & UART_IER_UUE) {
                         if (val & UART_IER_UUE) {
                             uart->LSR = UART_LSR_TEMT | UART_LSR_TDRQ;
+                            uart->receiveErrorReported = false;
                             uart->MSR = UART_MSR_CTS;
                         }
                     }
@@ -400,6 +405,7 @@ static bool pxaUartPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
                     } else {
                         pxaUartPrvFifoFlush(&uart->TX);
                         pxaUartPrvFifoFlush(&uart->RX);
+                        uart->receiveErrorReported = false;
                         uart->eorPending = uart->dmaEoc = false;
                         uart->LSR = UART_LSR_TEMT | UART_LSR_TDRQ;
                         uart->IIR = UART_IIR_NOINT;
@@ -409,6 +415,7 @@ static bool pxaUartPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
                 if (val & UART_FCR_TRFIFOE) {
                     if (val & UART_FCR_RESETRF) {
                         pxaUartPrvFifoFlush(&uart->RX);
+                        uart->receiveErrorReported = false;
                         uart->LSR &= ~UART_LSR_DR;
                         uart->eorPending = uart->dmaEoc = false;
                     }
@@ -451,6 +458,7 @@ static bool pxaUartPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
     } else {
         switch (pa) {
             case 0:
+                if (!DLAB && (uart->LSR & UART_LSR_DR)) uart->receiveErrorReported = false;
                 if (DLAB)
                     val = uart->DLL;
                 else if (!(uart->LSR & UART_LSR_DR)) {  // no data-> too bad
@@ -506,6 +514,8 @@ static bool pxaUartPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
 
             case 5:
                 val = uart->LSR;
+                uart->LSR &= ~(UART_LSR_BI | UART_LSR_FE | UART_LSR_PE | UART_LSR_OE);
+                recalcValues = true;
                 break;
 
             case 6:
@@ -628,15 +638,17 @@ void pxaUartProcess(struct PxaUart *uart)  // send and rceive up to one characte
         uart->receiveIdleTicks = 0;
 
         if (uart->FCR & UART_FCR_TRFIFOE) {  // fifo mode
-
+            if (!pxaUartPrvFifoUsed(&uart->RX)) uart->receiveErrorReported = false;
             if (!pxaUartPrvFifoPut(&uart->RX, v)) {
                 uart->LSR |= UART_LSR_OE;
             }
         } else {
             if (uart->LSR & UART_LSR_DR)
                 uart->LSR |= UART_LSR_OE;
-            else
+            else {
                 uart->receiveHolding = v;
+                uart->receiveErrorReported = false;
+            }
         }
         uart->LSR |= UART_LSR_DR;
         if (uart->dmaChainEnded && (uart->FCR & UART_FCR_TRAIL) &&
@@ -667,27 +679,34 @@ static void pxaUartPrvRecalc(struct PxaUart *uart) {
 
     uart->LSR &= ~UART_LSR_FIFOE;
     uart->IIR &= UART_IIR_FIFOES;  // clear all other bits...
-    uart->LSR &= ~(UART_LSR_BI | UART_LSR_FE | UART_LSR_PE);
-
-    if (uart->FCR & UART_FCR_TRFIFOE) {  // fifo mode
-
-        // check rx fifo for errors
+    if (uart->FCR & UART_FCR_TRFIFOE) {
         for (v = 0; v < pxaUartPrvFifoUsed(&uart->RX); v++) {
             if (pxaUartPrvFifoPeekNth(&uart->RX, v) >> 8) {
                 fifoError = true;
-                // FIFOE is a status bit, independent of interrupt enables.
-                // In DMA mode its interrupt cannot be masked by RLSE: software
-                // must remove the bad character before receive DMA can resume.
                 uart->LSR |= UART_LSR_FIFOE;
-                if (uart->IER & (UART_IER_DMAE | UART_IER_RLSE)) {
-                    uart->IIR |= UART_IIR_RECV_ERR;
-                    errorSet = true;
-                }
             }
         }
+        if (pxaUartPrvFifoUsed(&uart->RX) && !uart->receiveErrorReported) {
+            pxaUartPrvRecalcCharBits(uart, pxaUartPrvFifoPeek(&uart->RX));
+            uart->receiveErrorReported = true;
+        }
+    } else if ((uart->LSR & UART_LSR_DR) && !uart->receiveErrorReported) {
+        pxaUartPrvRecalcCharBits(uart, uart->receiveHolding);
+        uart->receiveErrorReported = true;
+    }
+
+    // Ordinary line errors latch when a character reaches the receive head and
+    // clear on an LSR read. DMA's unmaskable FIFO error instead lasts until all
+    // erroneous characters are removed, even after their LSR bits are acknowledged.
+    if (((uart->LSR & (UART_LSR_BI | UART_LSR_FE | UART_LSR_PE | UART_LSR_OE)) &&
+         (uart->IER & UART_IER_RLSE)) || (fifoError && (uart->IER & UART_IER_DMAE))) {
+        uart->IIR |= UART_IIR_RECV_ERR;
+        errorSet = true;
+    }
+
+    if (uart->FCR & UART_FCR_TRFIFOE) {  // fifo mode
 
         v = pxaUartPrvFifoUsed(&uart->RX);
-        if (v) pxaUartPrvRecalcCharBits(uart, pxaUartPrvFifoPeek(&uart->RX));
 
         switch (uart->FCR & UART_FCR_ITL_MASK) {
             case UART_FCR_ITL_1:
@@ -725,15 +744,8 @@ static void pxaUartPrvRecalc(struct PxaUart *uart) {
         }
     } else {  // polling mode
 
-        uint_fast16_t c = uart->receiveHolding;
-
         if (uart->LSR & UART_LSR_DR) {
-            pxaUartPrvRecalcCharBits(uart, c);
-
-            if ((c >> 8) && !errorSet && (uart->IER & UART_IER_RLSE)) {
-                uart->IIR |= UART_IIR_RECV_ERR;
-                errorSet = true;
-            } else if (!errorSet && (uart->IER & UART_IER_RAVIE)) {
+            if (!errorSet && (uart->IER & UART_IER_RAVIE)) {
                 uart->IIR |= UART_IIR_RECV_DATA;
                 errorSet = true;
             }
@@ -786,6 +798,7 @@ void pxaUartLoad(struct PxaUart *uart, T &loader, uint32_t index) {
 
     LoadChunkHelper helper(*chunk);
     uart->eorPending = uart->dmaChainEnded = uart->dmaEoc = false;
+    uart->receiveErrorReported = false;  // Older states could not acknowledge an LSR error.
     uart->DoSaveLoad(helper, version);
     if (version < 2) uart->receiveIdleTicks = uart->cyclesSinceRecv;
     pxaUartPrvRecalc(uart);

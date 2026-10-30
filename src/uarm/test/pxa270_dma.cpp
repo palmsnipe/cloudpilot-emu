@@ -101,6 +101,28 @@ namespace {
             pxaUartLoad(uart, state);
         }
     };
+    struct LegacyUartState {
+        template <typename T> void Save(T& state) {
+            auto* chunk = state.GetChunk(ChunkType::pxaUart, 2);
+            SaveChunkHelper helper(*chunk);
+            uint16_t empty[64] = {}, received[64] = {0x55 | UART_CHAR_PAR_ERR};
+            helper.Do(typename decltype(helper)::Pack8() << uint8_t{0xff} << uint8_t{0xff})
+                .DoBuffer16(empty, 64)
+                .Do(typename decltype(helper)::Pack8() << uint8_t{0} << uint8_t{1})
+                .DoBuffer16(received, 64)
+                .Do(typename decltype(helper)::Pack16() << uint16_t{0} << uint16_t{0})
+                .Do16(0)
+                .Do(typename decltype(helper)::Pack8() << uint8_t{PXA_I_FFUART} << uint8_t{0}
+                    << uint8_t{0x44} << uint8_t{0xc6})
+                .Do(typename decltype(helper)::Pack8() << uint8_t{0x41} << uint8_t{0}
+                    << uint8_t{0xe5} << uint8_t{8})
+                .Do(typename decltype(helper)::Pack8() << uint8_t{0x10} << uint8_t{0}
+                    << uint8_t{0x0c} << uint8_t{0})
+                .Do8(0)
+                .Do(typename decltype(helper)::BoolPack() << false << false << false)
+                .Do32(0);
+        }
+    };
     struct UartClient {
         uint_fast16_t next = UART_CHAR_NONE;
         std::vector<uint8_t> sent;
@@ -603,6 +625,8 @@ namespace {
                 EXPECT_FALSE(Read(kDma + 8) & 0x100);
                 for (unsigned i = 0; i < 7; ++i) EXPECT_EQ(Read(port.base), i + 1);
                 EXPECT_TRUE(Read(port.base + 0x14) & 0x80);  // LSR reads do not clear FIFOE.
+                EXPECT_EQ(Read(port.base + 8) & 0x0f, 6u); // DMA error survives LSR acknowledgement.
+                EXPECT_FALSE(Read(kDma + 8) & 0x100);
                 (void)Read(port.base);
                 EXPECT_FALSE(Read(port.base + 0x14) & 0x80);
                 EXPECT_TRUE(Read(port.base + 8) & 1);
@@ -617,6 +641,140 @@ namespace {
             Write(RequestMap(port.rx + 1), 0);
             std::free(uart);
         }
+    }
+
+    TEST_F(PxaDmaTest, UartLineErrorsWaitForTheFifoHeadAndAcknowledgeOnceAcrossRestore) {
+        struct Port { uint32_t base; uint8_t rx; uint8_t irq; };
+        for (const auto port : {Port{PXA_FFUART_BASE, DMA_CMR_FFUART_RX, PXA_I_FFUART},
+                                Port{PXA_BTUART_BASE, DMA_CMR_BTUART_RX, PXA_I_BTUART},
+                                Port{PXA_STUART_BASE, DMA_CMR_STUART_RX, PXA_I_STUART}}) {
+            SCOPED_TRACE(port.base);
+            UartClient client;
+            auto* uart = pxaUartInit(mem, {Reschedule, nullptr}, ic, dma, port.base,
+                                     port.irq, port.rx);
+            pxaUartSetFuncs(uart, UartClient::Read, nullptr, nullptr, nullptr, &client);
+            Write(port.base + 0x10, 8);
+            for (const auto error : {UART_CHAR_PAR_ERR, UART_CHAR_FRAME_ERR, UART_CHAR_BREAK}) {
+                SCOPED_TRACE(error);
+                Write(port.base + 8, 0x43); // FIFO, threshold 8, reset RX.
+                Write(port.base + 4, 0x44); // RLSE enabled, DMA disabled.
+                for (unsigned i = 0; i < 3; ++i) {
+                    client.next = 0x30 + i;
+                    if (i) client.next |= error;
+                    pxaUartProcess(uart);
+                }
+                EXPECT_EQ(Read(port.base + 0x14) & 0x9e, 0x80u);
+                EXPECT_TRUE(Read(port.base + 8) & 1); // Bad characters behind a good head.
+                EXPECT_FALSE(Read(0x40d00010) & (1u << port.irq));
+                EXPECT_EQ(Read(port.base), 0x30u);
+                EXPECT_EQ(Read(port.base + 8) & 0x0f, 6u);
+                EXPECT_TRUE(Read(0x40d00010) & (1u << port.irq));
+
+                UartDmaState target{uart, dma};
+                Savestate<ChunkType> pending;
+                ASSERT_TRUE(pending.Save(target));
+                const uint32_t statusBit = error == UART_CHAR_PAR_ERR ? 4 :
+                                           error == UART_CHAR_FRAME_ERR ? 8 : 16;
+                EXPECT_EQ(Read(port.base + 0x14) & 0x9e, 0x80u | statusBit);
+                EXPECT_EQ(Read(port.base + 0x14) & 0x9e, 0x80u); // Acknowledge, retain FIFOE.
+                EXPECT_TRUE(Read(port.base + 8) & 1);
+                SavestateLoader<ChunkType> pendingLoader;
+                ASSERT_TRUE(pendingLoader.Load(pending.GetBuffer(), pending.GetSize(), target));
+                EXPECT_EQ(Read(port.base + 8) & 0x0f, 6u);
+                EXPECT_EQ(Read(port.base + 0x14) & 0x9e, 0x80u | statusBit);
+
+                Savestate<ChunkType> acknowledged;
+                ASSERT_TRUE(acknowledged.Save(target));
+                Write(port.base + 8, 0x43);
+                SavestateLoader<ChunkType> acknowledgedLoader;
+                ASSERT_TRUE(acknowledgedLoader.Load(acknowledged.GetBuffer(), acknowledged.GetSize(), target));
+                pxaUartProcess(uart);
+                Write(port.base + 4, 0x40);
+                Write(port.base + 4, 0x44);
+                EXPECT_EQ(Read(port.base + 0x14) & 0x9e, 0x80u);
+                EXPECT_TRUE(Read(port.base + 8) & 1); // Same head must not report twice.
+                EXPECT_FALSE(Read(0x40d00010) & (1u << port.irq));
+                (void)Read(port.base);
+                EXPECT_EQ(Read(port.base + 8) & 0x0f, 6u); // Next bad character reports anew.
+                EXPECT_EQ(Read(port.base + 0x14) & 0x9e, 0x80u | statusBit);
+                (void)Read(port.base);
+                EXPECT_EQ(Read(port.base + 0x14) & 0x9e, 0u);
+                EXPECT_TRUE(Read(port.base + 8) & 1);
+            }
+            std::free(uart);
+        }
+    }
+
+    TEST_F(PxaDmaTest, UartOverrunAcknowledgesWithoutDiscardingBufferedData) {
+        UartClient client;
+        auto* uart = pxaUartInit(mem, {Reschedule, nullptr}, ic, dma, PXA_FFUART_BASE,
+                                 PXA_I_FFUART, DMA_CMR_FFUART_RX);
+        pxaUartSetFuncs(uart, UartClient::Read, nullptr, nullptr, nullptr, &client);
+        Write(PXA_FFUART_BASE + 0x10, 8);
+        for (bool fifo : {false, true}) {
+            SCOPED_TRACE(fifo);
+            Write(PXA_FFUART_BASE + 8, fifo ? 0x43 : 0);
+            Write(PXA_FFUART_BASE + 4, 0x45); // RLSE and received-data interrupts.
+            const unsigned capacity = fifo ? 64 : 1;
+            for (unsigned i = 0; i <= capacity; ++i) {
+                client.next = i + 1;
+                pxaUartProcess(uart);
+            }
+            EXPECT_EQ(Read(PXA_FFUART_BASE + 8) & 0x0f, 6u); // Overrun has priority.
+            EXPECT_EQ(Read(PXA_FFUART_BASE + 0x14) & 0x9e, 2u);
+            EXPECT_EQ(Read(PXA_FFUART_BASE + 0x14) & 0x9e, 0u);
+            EXPECT_EQ(Read(PXA_FFUART_BASE + 8) & 0x0f, 4u); // Data remains pending.
+            for (unsigned i = 0; i < capacity; ++i) EXPECT_EQ(Read(PXA_FFUART_BASE), i + 1);
+            EXPECT_FALSE(Read(PXA_FFUART_BASE + 0x14) & 1);
+            EXPECT_TRUE(Read(PXA_FFUART_BASE + 8) & 1);
+        }
+        std::free(uart);
+    }
+
+    TEST_F(PxaDmaTest, UartNonFifoLineErrorsRemainLatchedUntilLsrIsRead) {
+        UartClient client;
+        auto* uart = pxaUartInit(mem, {Reschedule, nullptr}, ic, dma, PXA_FFUART_BASE,
+                                 PXA_I_FFUART, DMA_CMR_FFUART_RX);
+        pxaUartSetFuncs(uart, UartClient::Read, nullptr, nullptr, nullptr, &client);
+        Write(PXA_FFUART_BASE + 0x10, 8);
+        Write(PXA_FFUART_BASE + 4, 0x45);
+        client.next = 0x55 | UART_CHAR_PAR_ERR | UART_CHAR_FRAME_ERR;
+        pxaUartProcess(uart);
+        EXPECT_EQ(Read(PXA_FFUART_BASE + 8) & 0x0f, 6u);
+        EXPECT_EQ(Read(PXA_FFUART_BASE + 0x14) & 0x9e, 0xcu);
+        pxaUartProcess(uart);
+        EXPECT_EQ(Read(PXA_FFUART_BASE + 0x14) & 0x9e, 0u);
+        EXPECT_EQ(Read(PXA_FFUART_BASE + 8) & 0x0f, 4u);
+        EXPECT_EQ(Read(PXA_FFUART_BASE), 0x55u);
+        client.next = 0x66 | UART_CHAR_PAR_ERR;
+        pxaUartProcess(uart);
+        // Reading data is not an acknowledgement of the sticky line-status bits.
+        EXPECT_EQ(Read(PXA_FFUART_BASE), 0x66u);
+        EXPECT_EQ(Read(PXA_FFUART_BASE + 8) & 0x0f, 6u);
+        EXPECT_EQ(Read(PXA_FFUART_BASE + 0x14) & 0x9e, 4u);
+        EXPECT_TRUE(Read(PXA_FFUART_BASE + 8) & 1);
+        std::free(uart);
+    }
+
+    TEST_F(PxaDmaTest, UartLegacySnapshotLineErrorCanBeAcknowledged) {
+        auto* uart = pxaUartInit(mem, {Reschedule, nullptr}, ic, dma, PXA_FFUART_BASE,
+                                 PXA_I_FFUART, DMA_CMR_FFUART_RX);
+        LegacyUartState legacy;
+        Savestate<ChunkType> state;
+        ASSERT_TRUE(state.Save(legacy));
+        SavestateLoader<ChunkType> loader;
+        // This fixture intentionally has no DMA chunk; load the UART alone.
+        struct Target {
+            PxaUart* uart;
+            void Load(SavestateLoader<ChunkType>& loader) { pxaUartLoad(uart, loader); }
+        } uartTarget{uart};
+        ASSERT_TRUE(loader.Load(state.GetBuffer(), state.GetSize(), uartTarget));
+        EXPECT_EQ(Read(PXA_FFUART_BASE + 8) & 0x0f, 6u);
+        EXPECT_EQ(Read(PXA_FFUART_BASE + 0x14) & 0x9e, 0x84u);
+        EXPECT_EQ(Read(PXA_FFUART_BASE + 0x14) & 0x9e, 0x80u);
+        EXPECT_TRUE(Read(PXA_FFUART_BASE + 8) & 1);
+        EXPECT_EQ(Read(PXA_FFUART_BASE), 0x55u);
+        std::free(uart);
     }
 
     TEST_F(PxaDmaTest, UartSupportsPackedBusAndReceiveTrailingRequest) {

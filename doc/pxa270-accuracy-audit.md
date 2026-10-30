@@ -27,9 +27,10 @@ file are relative to the repository root.
    the individual peripheral chapters, and the reset and memory maps. For C0 it
    distinguishes the CP15 CPU ID `0x69054114` from the JTAG ID `0x49265013`.
    The [January 2006 revision, order 280000-003](https://docs.toradex.com/100211-colibri-arm-som-pxa270-technical-reference-manual.pdf)
-   was also checked for the UART FIFO-error rule and DMA EOR behavior during
-   the 2026-10-30 follow-up below. Those selected sections retain the relevant
-   behavior; this is not a complete comparison of the two manual revisions.
+   was also checked for UART line-status/FIFO-error rules, DMA EOR behavior,
+   reset sensitivity and PI-domain retention during the 2026-10-30 follow-up
+   below. The UART FIFO-error and DMA EOR wording agrees between the revisions;
+   this is not a complete comparison of the two manuals.
 2. [Intel XScale Core Developer's Manual, January 2004, order 273473-002](https://www.ece.ucdavis.edu/~akella/282S05/XScale%20Core%20Developer%20Manual.pdf).
    Use with the PXA27x implementation options; this is an XScale/ARMv5TE core,
    not a generic ARM9 or the older PXA255 chip as a whole. See the
@@ -1604,14 +1605,144 @@ after the EORJMPEN/ENDINTR decision. The current implementation retains RUN
 and the residual length after a partial EOR in no-descriptor mode. The existing
 test asserts that behavior, which is not independent evidence of hardware
 correctness. It is unchanged pending a hardware trace, applicable erratum or
-clearer authoritative explanation. UART source review also leaves a separate
-PIO error-interrupt gap: ordinary RLSE checks errors throughout the FIFO
-rather than waiting for the erroneous character to reach its front, and LSR
-reads do not acknowledge the individual line-error indications as specified
-on printed p. 10-27. These paths need dedicated regressions and repair;
-the DMA-mode FIFO-error interrupt must remain asserted until the erroneous
-characters are removed. SSP live reconfiguration and clock timing also
-remain outside this repair.
+clearer authoritative explanation. The separate PIO line-status gap found
+during this review is repaired below in PXA-045. SSP live reconfiguration
+and clock timing remain outside this repair.
+
+### PXA-045 — UART line-status interrupts report too early and cannot be acknowledged
+
+**Repair status (2026-10-30):** Reproduced and repaired; full builds, sanitizer
+tests and both devices' final ROM checks passed (validation details below).
+
+**Priority: high. Evidence: failing regressions before repair.** Intel manual
+280000-003, §10.5.11 and Table 10-17 (printed pp. 10-27–29), requires an
+ordinary parity, framing or break interrupt to wait until the erroneous
+character reaches the receive FIFO head. LSR[4:1] remain latched until an
+LSR read. Previously RLSE reported errors anywhere in the FIFO, LSR reads
+had no acknowledgement effect, and overrun did not produce a line-status
+interrupt. Recalculation could also reassert a just-acknowledged error.
+
+The UART now latches each receive head's error only once, acknowledges the
+individual error/overrun bits on LSR reads, and gives enabled line-status
+interrupts priority over received-data interrupts. FIFOE and the unmaskable
+DMA error continue to reflect erroneous characters still in the FIFO;
+acknowledging LSR does not enable DMA to consume those characters.
+UART snapshot version 3 stores whether the current receive head has already
+reported its error. Versions 0–2 load with the old pending-error semantics;
+a version-2 fixture explicitly checks that its error can now be acknowledged.
+
+Four regressions cover all three ports' FIFO ordering, parity/framing/break
+acknowledgement, pending and acknowledged snapshots, advancing to the next
+bad character, non-FIFO sticky errors, and FIFO/non-FIFO overrun without
+discarding buffered data. The prior DMA-error test now also requires its
+interrupt to remain active after LSR acknowledgement. Before/after evidence
+is in `/tmp/pxa270-uart-lsr-red.log` and `/tmp/pxa270-uart-lsr-final.log`.
+Physical serial timing, break-duration detection, automatic baud/flow control
+and full enable/disable semantics remain open.
+
+### PXA-046 — Host and watchdog resets release physically held Palm buttons
+
+**Repair status (2026-10-30):** Reproduced and repaired on both Palm board models;
+both devices' final ROM checks passed (validation details below).
+
+**Priority: medium. Evidence: failing regression before repair.** Sleep-exit
+reset already reapplied held host keys, but host and watchdog resets reloaded
+an empty keypad matrix. A physically held power/application-key combination
+therefore disappeared until the host sent another key-down event. Resetting
+the keypad controller does not open an external physical switch; the reset
+contract is distinct from controller configuration (Intel §3.4.7/Table 3-2
+and chapter 18).
+
+Held switches are now reapplied by the common PXA reset hook, covering host,
+watchdog and sleep-exit resets. A test holds power and application keys,
+resets, reconfigures the matrix scan, and verifies both held states and
+independent releases on Zire 72 and TX. The existing sleep-exit hold test
+also passes. Before-repair evidence is in
+`/tmp/pxa270-reset-held-keys-red.log`.
+
+### PXA-047 — Wake discards elapsed OS-timer ticks in an active PI domain
+
+**Repair status (2026-10-30):** Reproduced and repaired; full builds, sanitizer
+tests and both devices' final ROM checks passed.
+
+**Priority: high. Evidence: failing regression before repair.** Intel
+§3.8.1.11/Table 3-24 and §3.8.1.12/Table 3-25 distinguish an off PI domain,
+retained state with stopped clocks, and active clocks in sleep/standby.
+With SL_PI=2 and no timer interrupt enabled, the scheduler batches OS-timer
+updates until a future event. Wake replaced that schedule without delivering
+elapsed ticks. Ten milliseconds asleep produced only 62 ticks after wake,
+rather than approximately 32,500 plus post-wake execution.
+
+Wake now delivers pending active-PI timer ticks before a sleep-exit reset
+captures retained state. The scheduler helper preserves fractional phase and
+does not revive a gated task or duplicate a batch currently being dispatched.
+A timer-triggered wake leaves that timer's in-flight scheduling to its caller.
+The regression checks elapsed time after wake, rather than requiring a lazy
+timer register to be updated while the CPU is asleep. Before-repair evidence
+is in `/tmp/pxa270-active-pi-clock-red.log`.
+
+The expanded SoC matrix covers standby, sleep and deep sleep; off, retained
+and active PI states where valid; independent power-I2C retention, PVCR/PCMD,
+CPU retention/reset, all four SRAM banks, PGSR register reset, and snapshots
+while asleep. It excludes SL_PI=2 in deep sleep, which the manual forbids.
+Another regression snapshots an active AC97 DMA transfer while asleep,
+requires it to remain paused, then distinguishes standby continuation from
+sleep-exit reset without a fabricated completion interrupt. The focused
+52-test run is in `/tmp/pxa270-uart-sleep-focused-final.log`.
+GPIO output/input holds, physical power-fault sequences, all reset classes,
+clock/voltage transitions and hardware timing remain open; these tests do
+not establish the origin of the legacy Zire audio-driver stall. OSCC writes
+are still ignored by the clock-register model, so its programmable oscillator
+behavior and distinct watchdog/hardware reset sensitivity are not certified.
+
+**Final validation for PXA-045–047:** Native and optimized WebAssembly builds
+complete, and **152 tests in 14 suites** pass with ASan/UBSan. Evidence is in
+`/tmp/pxa270-uart-reset-final-build.log`. The retention matrix exercises 16
+valid combinations of standby/sleep/deep-sleep and PI/power-I2C/SRAM settings.
+All eight sequential ROM suites pass in
+`/tmp/pxa270-uart-reset-final-rom-qa.log`, with private artifacts in
+`/tmp/pxa270-uart-reset-final-{audio,native,wasm,sd}-{zire72,tx}/`:
+
+- Both native WAV suites pass active playback restore, actual mode-3 Sleep/wake,
+  saved-Sleep restore, reset during playback followed by new playback, and
+  host-mute timing. TX uses `--reset-first --post-reset-tap 35 306`, as required
+  by the saved-session negative control below. Four-second calls complete in
+  396–397 ticks at 100 Hz. The ROMs defer power-off until synchronous playback
+  finishes; active-DMA low-power behavior is checked by the SoC regression,
+  not claimed as a real-ROM Sleep-entry observation.
+- Both normal native suites pass power cycling, ROM waveform comparisons,
+  preferences, scheduled alarms, MIDI, touch, active-alarm restore and host mute.
+- Both optimized Node/WebAssembly suites pass power cycling, ROM audio,
+  preferences, alarms, MIDI and touch.
+- Both SD VFS suites preserve 16,401 patterned bytes through write, close/reopen,
+  export, host byte comparison and remount in a fresh process. The original
+  guest-formatted FAT16 image remains unchanged.
+
+### PXA-048 — The saved TX network session also stalls direct native WAV playback
+
+**Status (2026-10-30): existing saved-session failure reproduced on the committed
+baseline; origin remains open.**
+
+**Priority: medium. Evidence: runtime negative control.** Running the native WAV
+transition probe on the unreset `palmtx-network.session` does not finish its
+first synchronous native WAV attempt or produce sustained PCM. The UI remains at
+“Native WAV playing.” This is separate evidence from the ordinary ROM sound
+compatibility test; a passing system-beep test alone does not validate this path.
+
+The same session and probe reproduce the stall on a native binary built from
+`c24327ff`, before PXA-045–047. The current failing run is in
+`/tmp/pxa270-uart-reset-audio-tx/`, and the baseline negative control is in
+`/tmp/pxa270-uart-reset-baseline-tx-negative/`. The earlier successful TX native
+transition run (`/tmp/pxa270-clock-qa-native-tx/`) explicitly reset before its
+first playback; the initial follow-up accidentally omitted that prerequisite.
+Resetting only the private loaded copy and dismissing Date/Time passes the
+complete native WAV transition suite with the final repairs; evidence is in
+`/tmp/pxa270-uart-reset-final-audio-tx/`. This does not repair or explain the
+original saved state.
+The exact blocking callee has not been traced in this TX control.
+Whether it shares the origin or semaphore failure of the legacy Zire state
+(PXA-037) has not been established. Preserve both negative controls when
+investigating that origin.
 
 ## Coverage ledger and remaining work
 
@@ -1626,8 +1757,9 @@ The highest-priority remaining implementation work is:
    descriptor modes and hardware timing, including the no-descriptor EOR
    specification question above (PXA-003, PXA-011–013, PXA-035, PXA-041 and PXA-044).
 2. Finish standby/sleep/reset power domains, GPIO holds, all wake sources and
-   clock/voltage transitions (PXA-016–018, PXA-022 and PXA-030).
-3. Trace the origin of the older saved Zire audio-driver stall; retain the
+   clock/voltage transitions (PXA-016–018, PXA-022, PXA-030 and PXA-047).
+3. Trace the origin of the older saved Zire audio-driver stall and the TX
+   saved-session native WAV failure (PXA-048); retain the
    demonstrated TX readiness/dialog handling and both devices' reset and
    VFS recovery controls (PXA-037). Implement USB client endpoint transport,
    FIFO and DMA, and model missing peripheral blocks required by the target
@@ -1643,12 +1775,12 @@ The highest-priority remaining implementation work is:
 | MMU and memory aborts | Permission modes, warm-cache fetches, domain and coprocessor aborts; PXA-001/002 | Exhaust all section/large/small/tiny page formats, coarse/fine tables and AP subpages; translation/external abort timing, TLB invalidation and fault registers |
 | Wireless MMX CP0/CP1 | WOR, byte arithmetic, coprocessor aborts and snapshot/injected-call round trips; PXA-002/019 | Obtain Intel guide; validate **every** instruction form, signed/unsigned/saturating lanes, shifts, alignment, flags, control registers, CPAR, load/store aborts and context switching against hardware or a validated oracle |
 | DMA, chapter 5 | Memory copies and faults, compare/branch descriptors, UART/SSP trailing transfers and AC97 requests/EOC; PXA-003/010–013/031/041 | Exhaust all channels, descriptor combinations, widths and burst sizes, DALGN, request mapping, priority and bus errors; extend end-of-receive, save/restore and peripheral integrations and verify timing |
-| Timers/watchdog, chapter 22 | Base and extended matches, clocks, GPIO synchronization/output, SSP frame events, watchdog and snapshots; PXA-016–018 | Exhaust modes and rollover; validate frame timing and sync, add USB frame source, low-power clock behavior and real hardware timing |
-| Clocks/power/reset, chapters 3–4 | Mode-specific entry and wake, selected retention and sleep-exit reset, GPIO/RTC/keypad wake, watchdog cause/RTC trim retention and snapshots; PXA-018/020/022/030 | Exhaust reset classes and power domains, other wake sources and GPIO holds, oscillator/clock gating and voltage/frequency transitions |
+| Timers/watchdog, chapter 22 | Base and extended matches, clocks, GPIO synchronization/output, SSP frame events, watchdog, active-PI elapsed ticks at wake and snapshots; PXA-016–018/047 | Exhaust modes and rollover; validate frame timing and sync, add USB frame source, remaining low-power clock behavior and real hardware timing |
+| Clocks/power/reset, chapters 3–4 | Mode-specific entry and wake, standby/sleep/deep-sleep PI, power-I2C and four-bank SRAM retention matrix, sleep-exit reset, paused/resumed or reset AC97 DMA, GPIO/RTC/keypad wake, held physical keys across host/watchdog/sleep-exit resets, watchdog cause/RTC trim retention and snapshots; PXA-018/020/022/030/046/047 | Exhaust reset classes and power domains, other wake sources and GPIO holds, oscillator/clock gating and voltage/frequency transitions |
 | RTC, chapter 21 | Counter, trim, calendar, stopwatch and periodic alarms, wake and snapshots; PXA-023 | Hardware oscillator precision, asynchronous writes, full alarm edge cases, suspend/resume policy, clock jumps and trim-delete timing |
 | Interrupt controller, chapter 25 | Source and CP6/MMIO entry points reviewed | Priority ordering, masks, IRQ/FIQ routing, all 40 sources, CP6 access, sleep/wake and restored pending levels |
 | GPIO/keypad/PWM, chapters 18, 23 and 24 | PWM restore, GPIO/keypad wake, both Palm matrix inputs and scan control; PXA-020–022/028/029/032 | Complete GPIO masks and alternate functions, PWM waveforms, keypad debounce/rotary timing and interrupts |
-| SSP/UART/I2C, chapters 8–10 | SSP widths, trailing DMA and restored EOR descriptor chains on all three ports, request routing and ROR; UART DMA, receiver timeouts, delayed watermark/EOR grants and unmaskable FIFO-error interrupts on all three ports; PXA-011–014/044 | All register bits, enable/disable, clocking, FIFO levels, line-status acknowledgement and non-DMA error interrupt priority, remaining error/interrupt and DMA modes; power-I2C and attached Palm peripherals |
+| SSP/UART/I2C, chapters 8–10 | SSP widths, trailing DMA and restored EOR descriptor chains on all three ports, request routing and ROR; UART DMA, receiver timeouts, delayed watermark/EOR grants, unmaskable FIFO-error interrupts, ordinary receive-head line-error acknowledgement, overrun and pending/acknowledged snapshot states; PXA-011–014/044/045 | All register bits, enable/disable, clocking, FIFO levels, remaining error/interrupt and DMA modes, physical serial timing, break and flow/baud control; power-I2C and attached Palm peripherals |
 | AC97/I2S, chapters 13–14 | I2S TX threshold PXA-015; AC97 request gating, receive EOC, status and restore PXA-041/042; both ROMs' native WAV playback, active restore, Sleep/wake, saved-Sleep restore and reset; host mute/backpressure clock repair PXA-043 | Old Zire audio-state origin; browser host-pacing stress, asynchronous/concurrent audio and entry into sleep with active DMA, complete reset/shutdown and FIFO/status/interrupt/DMA behavior, rates, sample ordering, codec link and microphone |
 | LCD controller, chapter 7 | Integration and state path reviewed | Pixel formats, palette, overlays, DMA descriptors/branching, interrupts, timing, frame buffer and snapshot |
 | MMC/SDIO, chapter 15 | DMA request deassertion and stale snapshot repair; SDSC CSD/OCR/addressing; recovered Zire FAT12/16 VFS writes, reads and remount, FAT16 with host audio on/off; TX FAT16 VFS write/read and remount after readiness/dialog handling; PXA-035/037 | Origin/recovery of old saved audio stall; native-only UI injection, other command/response and data paths, FIFO/DMA behavior, card states/errors, SDIO, formats/capacities, browser hotplug and restore |
@@ -1658,7 +1790,7 @@ The highest-priority remaining implementation work is:
 | FICP, Memory Stick, USIM, MSL, chapters 11, 16, 17 and 19 | No models registered in PXA270 construction; PXA-026 | Determine board relevance and supported scope; add register/device tests for any supported feature |
 | JTAG/debug, chapter 26 | ID distinction and CP14 stubs reviewed | Debug registers, breakpoints and JTAG protocol; define supported scope |
 | Physical boards and cycle accuracy | Palm TX/Zire 72 cold boots, initialized-ROM regressions and physical-key sleep/wake tested; PXA-039 | Investigate intermittent Zire drag; verify actual chip stepping, clock and remaining pin wiring, real hardware traces and timing; emulator counts instructions rather than modeling the XScale pipeline cycle by cycle |
-| Persistence and injected calls | CPU WMMX, PWM and PXA270 peripheral omissions; PXA-019–021 | Full snapshot round-trips at active I/O boundaries, all IRQ/DMA line restoration, old versions, injected-call preservation and reset interaction |
+| Persistence and injected calls | CPU WMMX, PWM and PXA270 peripheral omissions; UART acknowledged/pending errors and version-2 compatibility; sleeping PI/SRAM state and AC97 DMA; PXA-019–021/045/047 | Full snapshot round-trips at remaining active I/O boundaries, all IRQ/DMA line restoration, other old versions, injected-call preservation and reset interaction |
 | Errata | Correct Intel specification update identified | Check every applicable C0 erratum against the intended emulation policy and document workarounds |
 
 Suggested repair order: prevent host hangs/crashes and fix MMU permissions; correct

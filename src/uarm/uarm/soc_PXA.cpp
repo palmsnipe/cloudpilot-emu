@@ -563,7 +563,17 @@ void SocPXA::OnWakeup() {
         pxaPwrClkResetStandbyPi(pwrClk);
     }
     if (mode >= 2) {
-        scheduler->ScheduleTaskFrequency(SCHEDULER_TASK_TIMER, 3250000, 1);
+        // An active PI clock may have accumulated ticks in a batch awaiting a
+        // future interrupt. Deliver them before a sleep-exit reset captures the
+        // retained timer, preserving its clock phase. A timer-triggered wake is
+        // already delivering its batch and will resume single ticks on return.
+        if (!scheduler->IsDispatchingTask(SCHEDULER_TASK_TIMER)) {
+            if (((oldConfig >> 2) & 3) == 2)
+                DispatchTicks(SCHEDULER_TASK_TIMER,
+                              scheduler->TakePendingTicks(SCHEDULER_TASK_TIMER, 1));
+            else
+                scheduler->ScheduleTaskFrequency(SCHEDULER_TASK_TIMER, 3250000, 1);
+        }
         scheduler->ScheduleTask(SCHEDULER_TASK_LCD, 1_sec / (64 * 3 * 60), 1);
         if (deviceI2sConnected()) scheduler->ScheduleTask(SCHEDULER_TASK_I2S, 1_sec / 44100, 1);
         UpdateSchedulePcm();
@@ -689,6 +699,9 @@ void SocPXA::OnReset() {
     netlibReset();
     pxaLcdResetPaletteBuffer(lcd);
     if (nand) nandResetPageBuffer(nand);
+    // Reset the controller without releasing switches still held by the host.
+    for (unsigned key = keyIdHard1; key <= keyIdPower; ++key)
+        if (heldPhysicalKeys & (1u << key)) OnEngageKey(static_cast<KeyId>(key), true);
 }
 
 void SocPXA::OnWatchdogReset() {
@@ -712,10 +725,6 @@ void SocPXA::OnPendingReset() {
     SavestateLoader<ChunkType> loader;
     if (!loader.Load(state.GetBuffer(), state.GetSize(), retained))
         ERR("cannot restore sleep-retained peripheral state");
-    // Resetting the keypad controller must not release a physical switch
-    // that the host is still holding while the device wakes.
-    for (unsigned key = keyIdHard1; key <= keyIdPower; ++key)
-        if (heldPhysicalKeys & (1u << key)) OnEngageKey(static_cast<KeyId>(key), true);
 }
 
 void SocPXA::OnPrepareSave(Savestate<ChunkType> &state) {

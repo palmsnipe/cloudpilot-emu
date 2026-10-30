@@ -32,6 +32,10 @@ class Scheduler {
     void EnsureTaskPeriod(uint32_t taskType, uint64_t period, uint32_t batchTicks);
     void RescheduleTask(uint32_t taskType, uint32_t batchTicks);
     void RescheduleTaskAtLeast(uint32_t taskType, uint32_t batchTicks);
+    // Account for elapsed ticks before changing a batched task's operating mode.
+    // The caller delivers the returned ticks; fractional clock phase is retained.
+    uint32_t TakePendingTicks(uint32_t taskType, uint32_t nextBatchTicks);
+    bool IsDispatchingTask(uint32_t taskType) const { return dispatchingTask == taskType; }
     inline void UnscheduleTask(uint32_t taskType);
 
     uint64_t CyclesToNextUpdate(uint64_t cyclesPerSecond);
@@ -86,6 +90,7 @@ class Scheduler {
     uint64_t cycleTimeFrequency{0};
     uint64_t nextUpdate{1_sec};
     bool stopAfterCurrentTask{false};
+    uint32_t dispatchingTask{SCHEDULER_TASK_NONE};
 };
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -148,6 +153,28 @@ void Scheduler<T>::RescheduleTask(uint32_t taskType, uint32_t batchTicks) {
 template <typename T>
 void Scheduler<T>::RescheduleTaskAtLeast(uint32_t taskType, uint32_t batchTicks) {
     RescheduleTaskImpl<true>(taskType, batchTicks);
+}
+
+template <typename T>
+uint32_t Scheduler<T>::TakePendingTicks(uint32_t taskType, uint32_t nextBatchTicks) {
+    Task& task = tasks[taskType];
+    if (!task.batchedTicks || IsDispatchingTask(taskType)) return 0;
+    uint64_t ticks;
+    if (task.frequency) {
+        const __uint128_t scaled = (__uint128_t)(accTime - task.lastUpdate) * task.frequency;
+        ticks = scaled > task.phase ? (scaled - task.phase) / 1_sec : 0;
+    } else {
+        ticks = (accTime - task.lastUpdate) / task.period;
+    }
+    if (ticks > UINT32_MAX) ticks = UINT32_MAX;
+    task.lastUpdate += ticks * task.period;
+    if (task.frequency) {
+        const uint64_t fractional = ticks * (1_sec % task.frequency) + task.phase;
+        task.lastUpdate += fractional / task.frequency;
+        task.phase = fractional % task.frequency;
+    }
+    RescheduleTask(taskType, nextBatchTicks);
+    return ticks;
 }
 
 template <typename T>
@@ -291,7 +318,9 @@ void Scheduler<T>::Advance(uint64_t cycles, uint64_t cyclesPerSecond) {
 
         if (task.nextUpdate > accTime) break;
 
+        dispatchingTask = taskType;
         const uint32_t batchTicks = dispatchDelegate.DispatchTicks(taskType, task.batchedTicks);
+        dispatchingTask = SCHEDULER_TASK_NONE;
         task.lastUpdate = task.nextUpdate - (task.frequency && task.nextPhase ? 1 : 0);
         if (task.frequency) task.phase = task.nextPhase;
 

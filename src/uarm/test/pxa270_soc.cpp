@@ -251,6 +251,130 @@ namespace {
         EXPECT_TRUE(systemStateIsUiInitialized(soc.GetSystemState()));
     }
 
+    TEST(Pxa270SocTest, LowPowerExitIndependentlyRetainsTimerPowerI2cAndSramAcrossRestore) {
+        for (unsigned mode : {2u, 3u, 7u}) {
+            SCOPED_TRACE(mode);
+            for (unsigned pi : {0u, 1u, 2u}) {
+                if (mode == 7 && pi == 2) continue; // SL_PI=2 is forbidden in deep sleep.
+                SCOPED_TRACE(pi);
+                for (bool keepI2c : {false, true}) {
+                    SCOPED_TRACE(keepI2c);
+                    std::vector<uint32_t> rom(1024, 0xeafffffe);
+                    rom[0x100 / 4] = 0xee070e10;
+                    SocPXA soc(deviceTypeZire72, 16u << 20, rom.data(), rom.size() * 4,
+                               nullptr, 0, -1, 2);
+                    auto* cpu = soc.GetCpu();
+                    auto write = [&](uint32_t address, uint32_t value) {
+                        ASSERT_TRUE(cpuMemOpExternal(cpu, &value, address, 4, true));
+                    };
+                    auto read = [&](uint32_t address) {
+                        uint32_t value = 0;
+                        EXPECT_TRUE(cpuMemOpExternal(cpu, &value, address, 4, false));
+                        return value;
+                    };
+                    const unsigned banks = mode == 7 ? 0 : keepI2c ? 0xa : 0x5;
+                    write(0x40f00000, 5); // Enable fault aborts, as required for SRAM retention.
+                    write(0x40f0001c, keepI2c ? 0x40 : 0);
+                    write(mode == 2 ? 0x40f00038 : 0x40f00034, (pi << 2) | (banks << 8));
+                    write(0x40f00040, 0x123);
+                    write(0x40f00080, 0x456);
+                    write(0x40f001a0, 0x55); // PWR_I2C slave address.
+                    write(0x40f00188, 0xa6); // PWR_I2C data buffer.
+                    write(0x40a00010, 0x12340000);
+                    write(0x40f00020, 0xdeadbeef); // PGSR resets independently of output hold.
+                    write(0x40f00030, 0xf);
+                    for (unsigned bank = 0; bank < 4; ++bank)
+                        write(0x5c000000 + bank * 0x10000, 0x12345670 + bank);
+                    cpuSetReg(cpu, 3, 0xcafebabe);
+                    cpuSetReg(cpu, 0, mode);
+                    cpuSetReg(cpu, 15, 0x100);
+                    soc.Run(1000, 52000000);
+                    ASSERT_TRUE(soc.IsSleeping());
+                    const uint32_t before = read(0x40a00010);
+                    ASSERT_TRUE(soc.Save());
+                    const auto state = soc.GetSavestate();
+                    const auto* data = static_cast<const uint8_t*>(state.data);
+                    std::vector<uint8_t> snapshot(data, data + state.size);
+                    ASSERT_TRUE(soc.Load(snapshot.size(), snapshot.data()));
+                    soc.Run(520000, 52000000);
+                    const uint32_t after = read(0x40a00010);
+                    // Timer updates may be batched until wake when no match is enabled.
+                    if (pi != 2) EXPECT_EQ(after, before);
+                    soc.Wakeup(PXA_I_GPIO_0);
+                    soc.Run(1000, 52000000);
+                    EXPECT_FALSE(soc.IsSleeping());
+                    EXPECT_EQ(read(0x40f00030) & 0xf, mode == 2 ? 0u : 4u);
+                    if (mode == 2) EXPECT_EQ(cpuGetRegExternal(cpu, 3), 0xcafebabeu);
+                    else EXPECT_NE(cpuGetRegExternal(cpu, 3), 0xcafebabeu);
+                    if (pi == 2) EXPECT_GT(read(0x40a00010) - before, 30000u);
+                    else if (pi) EXPECT_GE(read(0x40a00010), after);
+                    else EXPECT_LT(read(0x40a00010), 100u);
+                    const bool retainedI2c = mode == 2 ? pi != 0 : keepI2c;
+                    EXPECT_EQ(read(0x40f001a0), retainedI2c ? 0x55u : 0u);
+                    EXPECT_EQ(read(0x40f00188), retainedI2c ? 0xa6u : 0u);
+                    EXPECT_EQ(read(0x40f00040), retainedI2c ? 0x123u : 0u);
+                    EXPECT_EQ(read(0x40f00080), retainedI2c ? 0x456u : 0u);
+                    EXPECT_EQ(read(0x40f00020), mode == 2 ? 0xdeadbeefu : 0u);
+                    for (unsigned bank = 0; bank < 4; ++bank)
+                        EXPECT_EQ(read(0x5c000000 + bank * 0x10000),
+                                  banks & (1u << bank) ? 0x12345670u + bank : 0u);
+                }
+            }
+        }
+    }
+
+    TEST(Pxa270SocTest, StandbyResumesAc97DmaButSleepExitResetsTheTransferAcrossRestore) {
+        for (unsigned mode : {2u, 3u}) {
+            SCOPED_TRACE(mode);
+            std::vector<uint32_t> rom(1024, 0xeafffffe);
+            rom[0x100 / 4] = 0xee070e10;
+            SocPXA soc(deviceTypeZire72, 16u << 20, rom.data(), rom.size() * 4,
+                       nullptr, 0, -1, 2);
+            auto* cpu = soc.GetCpu();
+            auto write = [&](uint32_t address, uint32_t value) {
+                ASSERT_TRUE(cpuMemOpExternal(cpu, &value, address, 4, true));
+            };
+            auto read = [&](uint32_t address) {
+                uint32_t value = 0;
+                EXPECT_TRUE(cpuMemOpExternal(cpu, &value, address, 4, false));
+                return value;
+            };
+            write(0x4050000c, 2); // AC-link running, DMA enabled.
+            write(0x40000130, 0x80);
+            write(0x40000204, 0xa0001000);
+            write(0x40000208, 0x40500040);
+            write(0x4000020c, 0x9023d000); // 4096 bytes, peripheral flow, ENDIRQEN.
+            write(0x40000000, 0xc0000000);
+            soc.Run(52000, 52000000);
+            ASSERT_TRUE(read(0x40000000) & 0x80000000);
+            cpuSetReg(cpu, 0, mode);
+            cpuSetReg(cpu, 15, 0x100);
+            soc.Run(1000, 52000000);
+            ASSERT_TRUE(soc.IsSleeping());
+            const uint32_t remaining = read(0x4000020c) & 0x1fff;
+            ASSERT_GT(remaining, 0u);
+            ASSERT_TRUE(soc.Save());
+            const auto state = soc.GetSavestate();
+            const auto* data = static_cast<const uint8_t*>(state.data);
+            std::vector<uint8_t> snapshot(data, data + state.size);
+            ASSERT_TRUE(soc.Load(snapshot.size(), snapshot.data()));
+            soc.Run(2500000, 52000000);
+            EXPECT_EQ(read(0x4000020c) & 0x1fff, remaining); // Neither FIFO nor DMA clocks run.
+            soc.Wakeup(PXA_I_GPIO_0);
+            soc.Run(2500000, 52000000);
+            if (mode == 2) {
+                EXPECT_EQ(read(0x40000000) & 0x8000000c, 0xcu); // Resume to completion.
+                EXPECT_EQ(read(0x4000020c) & 0x1fff, 0u);
+                EXPECT_FALSE(read(0x40f00030) & 4);
+            } else {
+                EXPECT_FALSE(read(0x40000000) & 0x80000004); // Reset, not a false completion.
+                EXPECT_EQ(read(0x40000130), 0u);
+                EXPECT_EQ(read(0x4000020c), 0u);
+                EXPECT_TRUE(read(0x40f00030) & 4);
+            }
+        }
+    }
+
     TEST(Pxa270SocTest, VoltageChangeBitDoesNotRequestDeepIdle) {
         std::vector<uint32_t> rom(1024, 0xeafffffe);
         rom[0x100 / 4] = 0xee070e10;
@@ -391,6 +515,49 @@ namespace {
         soc.KeyUp(keyIdPower);
         soc.Run(150000, 3250000);
         EXPECT_EQ(read(0x41500018) & 1, 0u);
+    }
+
+    TEST(Pxa270SocTest, HeldPhysicalButtonsSurviveHostAndWatchdogResetsOnBothPalms) {
+        for (auto device : {deviceTypeZire72, deviceTypeTX}) {
+            SCOPED_TRACE(device);
+            for (bool watchdog : {false, true}) {
+                SCOPED_TRACE(watchdog);
+                std::vector<uint32_t> rom(1024, 0xeafffffe);
+                SocPXA soc(device, 16u << 20, rom.data(), rom.size() * 4,
+                           nullptr, 0, -1, 2);
+                auto* cpu = soc.GetCpu();
+                auto write = [&](uint32_t address, uint32_t value) {
+                    ASSERT_TRUE(cpuMemOpExternal(cpu, &value, address, 4, true));
+                };
+                auto read = [&](uint32_t address) {
+                    uint32_t value = 0;
+                    EXPECT_TRUE(cpuMemOpExternal(cpu, &value, address, 4, false));
+                    return value;
+                };
+                soc.KeyDown(keyIdPower);
+                soc.KeyDown(keyIdHard2); // Rows 0 and 1 of column 0 on both Palms.
+                soc.Run(400000, 3250000); // Drain both queued key events.
+                write(0x41500000, (1u << 26) | (1u << 12) | (1u << 13));
+                ASSERT_EQ(read(0x41500018) & 3, 3u);
+                if (watchdog) {
+                    write(0x40f00030, 0xf);
+                    write(0x40a0000c, read(0x40a00010) + 3);
+                    write(0x40a00018, 1);
+                    soc.Run(100, 3250000);
+                    EXPECT_EQ(read(0x40f00030) & 0xf, 2u);
+                } else {
+                    soc.Reset();
+                }
+                write(0x41500000, (1u << 26) | (1u << 12) | (1u << 13));
+                EXPECT_EQ(read(0x41500018) & 3, 3u); // Reset cannot open held physical switches.
+                soc.KeyUp(keyIdPower);
+                soc.Run(150000, 3250000);
+                EXPECT_EQ(read(0x41500018) & 3, 2u);
+                soc.KeyUp(keyIdHard2);
+                soc.Run(150000, 3250000);
+                EXPECT_EQ(read(0x41500018) & 3, 0u);
+            }
+        }
     }
 
     TEST(Pxa270SocTest, KeypadWakeUsesEnabledHighKeyboardInputAndLatchesStatus) {
