@@ -11,6 +11,7 @@ struct PxaPwrClk;
 struct PxaPwrClkRetained {
     uint32_t cccr, cken, oscc, pmcr, pssr, pspr, pwer, prer, pfer, pedr, pcfr;
     uint32_t pslr, pstr, pucr, pkwr, pksr, rcsr, pvcr, pcmd[32];
+    bool sleepReceiverHold;
 };
 struct PxaIc;
 struct PxaGpio;
@@ -24,6 +25,8 @@ bool pxaPwrClkSleepResetPending(const struct PxaPwrClk *pc);
 PxaPwrClkRetained pxaPwrClkCaptureRetained(const struct PxaPwrClk *pc);
 void pxaPwrClkRestoreRetained(struct PxaPwrClk *pc, const PxaPwrClkRetained &state);
 void pxaPwrClkResetStandbyPi(struct PxaPwrClk *pc);
+bool pxaPwrClkGpioReceiversEnabled(const struct PxaPwrClk* pc);
+void pxaPwrClkRestoreLegacyGpioHold(struct PxaPwrClk* pc);
 
 struct PxaPwrClk* pxaPwrClkInit(struct ArmCpu* cpu, struct ArmMem* physMem, class SoC* soc,
                                 bool isPXA270, struct PxaIc* ic = nullptr);

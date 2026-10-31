@@ -148,6 +148,345 @@ namespace {
         template <typename T> void Save(T& state) { pxaPwrClkSave(power, state); }
         void Load(SavestateLoader<ChunkType>& loader) { pxaPwrClkLoad(power, loader); }
     };
+    struct GpioPowerState {
+        PxaGpio* gpio;
+        PxaPwrClk* power;
+        template <typename T> void Save(T& state) {
+            pxaGpioSave(gpio, state);
+            pxaPwrClkSave(power, state);
+        }
+        void Load(SavestateLoader<ChunkType>& loader) {
+            pxaPwrClkLoad(power, loader);
+            pxaGpioLoad(gpio, loader);
+        }
+    };
+    struct LegacyGpioPowerState {
+        PxaPwrClk* power;
+        template <typename T> void Save(T& state) {
+            pxaPwrClkSave(power, state);
+            auto* chunk = state.GetChunk(ChunkType::pxaGpio, 0);
+            SaveChunkHelper helper(*chunk);
+            uint32_t empty[8] = {}, direction[4] = {1u << 18};
+            helper.DoBuffer32(empty, 4).DoBuffer32(empty, 4).DoBuffer32(empty, 4)
+                .DoBuffer32(direction, 4).DoBuffer32(empty, 4).DoBuffer32(empty, 4)
+                .DoBuffer32(empty, 4).DoBuffer32(empty, 8);
+        }
+    };
+
+    TEST(Pxa270SocTest, GpioSleepStateAndHoldCoverAllBanksAndSnapshots) {
+        KeyboardWakeSoc soc;
+        soc.Write(0x40f00004, 0x20); // Enable normal receivers after reset.
+        const uint32_t directions[] = {0x40e0000c, 0x40e00010, 0x40e00014, 0x40e0010c};
+        const uint32_t sets[] = {0x40e00018, 0x40e0001c, 0x40e00020, 0x40e00118};
+        for (unsigned bank = 0; bank < 4; ++bank) {
+            soc.Write(directions[bank], 1u << 18);
+            soc.Write(sets[bank], bank & 1 ? 1u << 18 : 0);
+            soc.Write(0x40f00020 + 4 * bank, bank & 1 ? 0 : 1u << 18);
+        }
+        soc.EnterPowerMode(3);
+        ASSERT_TRUE(soc.IsSleeping());
+        for (unsigned bank = 0; bank < 4; ++bank)
+            EXPECT_EQ(pxaGpioGetState(soc.gpio, bank * 32 + 18),
+                      bank & 1 ? PxaGpioStateLow : PxaGpioStateHigh);
+        GpioPowerState target{soc.gpio, soc.power};
+        Savestate<ChunkType> state;
+        ASSERT_TRUE(state.Save(target));
+        for (unsigned bank = 0; bank < 4; ++bank) soc.Write(directions[bank], 0);
+        for (unsigned bank = 0; bank < 4; ++bank)
+            EXPECT_NE(pxaGpioGetState(soc.gpio, bank * 32 + 18), PxaGpioStateHiZ);
+        soc.Write(0x40f00004, 0x10);
+        EXPECT_EQ(pxaGpioGetState(soc.gpio, 18), PxaGpioStateHiZ);
+        SavestateLoader<ChunkType> loader;
+        ASSERT_TRUE(loader.Load(state.GetBuffer(), state.GetSize(), target));
+        EXPECT_EQ(pxaGpioGetState(soc.gpio, 18), PxaGpioStateHigh);
+    }
+
+    TEST(Pxa270SocTest, GpioReceiverHoldDoesNotBlockTheIndependentWakePath) {
+        KeyboardWakeSoc soc;
+        soc.Write(0x40e00030, 1u << 18);
+        soc.Write(0x40f0001c, 0x8000); // RO must not override a power-on/reset RDH.
+        pxaGpioSetState(soc.gpio, 18, true);
+        EXPECT_FALSE(soc.Read(0x40e00000) & (1u << 18));
+        EXPECT_FALSE(soc.Read(0x40e00048) & (1u << 18));
+        soc.Write(0x40f00004, 0x20);
+        EXPECT_TRUE(soc.Read(0x40e00000) & (1u << 18));
+        pxaGpioSetState(soc.gpio, 18, false);
+        pxaGpioSetState(soc.gpio, 18, true);
+        EXPECT_TRUE(soc.Read(0x40e00048) & (1u << 18));
+        soc.Write(0x40f0001c, 0);
+        soc.EnterPowerMode(3);
+        EXPECT_FALSE(soc.Read(0x40e00000) & (1u << 18));
+        soc.Write(0x40f0001c, 0x8000);
+        EXPECT_TRUE(soc.Read(0x40e00000) & (1u << 18)); // RO applies to sleep RDH.
+        soc.Write(0x40f0001c, 0);
+        soc.Write(0x40f0000c, 1);
+        soc.Write(0x40f00010, 1);
+        pxaGpioSetState(soc.gpio, 0, true);
+        EXPECT_FALSE(soc.IsSleeping()); // Wake detector samples the external pin despite RDH.
+        EXPECT_TRUE(soc.Read(0x40f00018) & 1);
+    }
+
+    TEST(Pxa270SocTest, GpioHoldSurvivesSleepExitResetUntilReleasedOrOverridden) {
+        for (unsigned mode : {2u, 3u}) for (bool automatic : {false, true}) {
+            SCOPED_TRACE(mode);
+            SCOPED_TRACE(automatic);
+            std::vector<uint32_t> rom(1024, 0xeafffffe);
+            rom[0x100 / 4] = 0xee070e10;
+            SocPXA soc(deviceTypeZire72, 16u << 20, rom.data(), rom.size() * 4,
+                       nullptr, 0, -1, 2);
+            auto* cpu = soc.GetCpu();
+            auto write = [&](uint32_t address, uint32_t value) {
+                ASSERT_TRUE(cpuMemOpExternal(cpu, &value, address, 4, true));
+            };
+            auto read = [&](uint32_t address) {
+                uint32_t value = 0;
+                EXPECT_TRUE(cpuMemOpExternal(cpu, &value, address, 4, false));
+                return value;
+            };
+            write(0x40f00004, 0x30);
+            write(0x40f0001c, automatic ? 0x4000 : 0);
+            write(0x40e0000c, 1u << 18);
+            write(0x40f00020, 1u << 18); // Sleep drives high; standby must retain low.
+            cpuSetReg(cpu, 0, mode);
+            cpuSetReg(cpu, 15, 0x100);
+            soc.Run(1000, 52000000);
+            ASSERT_TRUE(soc.IsSleeping());
+            ASSERT_TRUE(soc.Save());
+            auto state = soc.GetSavestate();
+            const auto* data = static_cast<const uint8_t*>(state.data);
+            std::vector<uint8_t> snapshot(data, data + state.size);
+            ASSERT_TRUE(soc.Load(snapshot.size(), snapshot.data()));
+            soc.Wakeup(PXA_I_GPIO_0);
+            soc.Run(1000, 52000000);
+            write(0x40f00004, 0x20); // Enable receivers without releasing output hold.
+            EXPECT_EQ(!!(read(0x40f00004) & 0x10), !automatic);
+            EXPECT_EQ(!!(read(0x40e00000) & (1u << 18)), !automatic && mode == 3);
+            write(0x40e0000c, 1u << 18);
+            write(mode == 2 ? 0x40e00018 : 0x40e00024, 1u << 18);
+            EXPECT_EQ(!!(read(0x40e00000) & (1u << 18)), automatic ? mode == 2 : mode == 3);
+            write(0x40f00004, 0x10);
+            EXPECT_EQ(!!(read(0x40e00000) & (1u << 18)), mode == 2);
+        }
+    }
+
+    TEST(Pxa270SocTest, EveryValidGpioWakeMuxSelectionHandlesBothEdges) {
+        const unsigned pins[] = {38, 53, 40, 36};
+        for (unsigned mode : {2u, 3u, 7u}) for (unsigned selection = 1; selection <= 4; ++selection)
+            for (bool rising : {false, true}) {
+                SCOPED_TRACE(mode);
+                SCOPED_TRACE(selection);
+                SCOPED_TRACE(rising);
+                KeyboardWakeSoc soc;
+                soc.Write(0x40f0000c, selection << 16);
+                for (auto pin : pins) pxaGpioSetState(soc.gpio, pin, !rising);
+                soc.EnterPowerMode(mode);
+                pxaGpioSetState(soc.gpio, pins[selection % 4], rising);
+                EXPECT_TRUE(soc.IsSleeping());
+                pxaGpioSetState(soc.gpio, pins[selection - 1], rising);
+                EXPECT_EQ(soc.IsSleeping(), mode == 7);
+                EXPECT_EQ(!!(soc.Read(0x40f00018) & (1u << 17)), mode != 7);
+            }
+    }
+
+    TEST(Pxa270SocTest, GpioWakeMuxDisabledAndReservedSelectionsCannotWake) {
+        for (unsigned selection : {0u, 5u, 6u, 7u}) {
+            SCOPED_TRACE(selection);
+            KeyboardWakeSoc soc;
+            soc.Write(0x40f0000c, selection << 16);
+            soc.EnterPowerMode(3);
+            for (unsigned pin : {38u, 53u, 40u, 36u}) {
+                pxaGpioSetState(soc.gpio, pin, true);
+                pxaGpioSetState(soc.gpio, pin, false);
+            }
+            EXPECT_TRUE(soc.IsSleeping());
+            EXPECT_EQ(soc.Read(0x40f00018), 0u);
+        }
+    }
+
+    TEST(Pxa270SocTest, DirectGpioAndMux3WakeRespectPowerModesAndEdgeMasks) {
+        for (unsigned mode : {2u, 3u, 7u})
+            for (unsigned pin : {0u, 1u, 3u, 4u, 9u, 10u, 11u, 12u, 13u, 14u,
+                                 15u, 35u, 31u, 113u}) for (bool rising : {false, true}) {
+                SCOPED_TRACE(mode);
+                SCOPED_TRACE(pin);
+                SCOPED_TRACE(rising);
+                KeyboardWakeSoc soc;
+                const bool mux = pin == 31 || pin == 113;
+                const uint32_t event = mux ? 1u << 20 : 1u << (pin == 35 ? 24 : pin);
+                const uint32_t enable = mux ? (pin == 31 ? 1u : 2u) << 19 : event;
+                soc.Write(0x40f0000c, enable);
+                soc.Write(0x40f00010, rising ? event : 0);
+                soc.Write(0x40f00014, rising ? 0 : event);
+                pxaGpioSetState(soc.gpio, pin, !rising);
+                soc.EnterPowerMode(mode);
+                pxaGpioSetState(soc.gpio, pin, rising);
+                const bool allowed = mode != 7 || pin == 0 || pin == 1 || pin == 3;
+                EXPECT_EQ(soc.IsSleeping(), !allowed);
+                EXPECT_EQ(!!(soc.Read(0x40f00018) & event), allowed);
+            }
+    }
+
+    TEST(Pxa270SocTest, PiWakeSourcesRequireAnActiveIslandAndEnableOutsideDeepSleep) {
+        for (unsigned mode : {2u, 3u, 7u}) for (unsigned pi : {0u, 1u, 2u}) {
+            if (mode == 7 && pi == 2) continue;
+            for (bool enabled : {false, true})
+                for (unsigned source : {PXA_I_TIMR0, PXA_I_TIMR1, PXA_I_TIMR2, PXA_I_TIMR3,
+                                        PXA_I_TIMR4_11, PXA_I_PWR_I2C, PXA_I_DMA}) {
+                    SCOPED_TRACE(mode);
+                    SCOPED_TRACE(pi);
+                    SCOPED_TRACE(enabled);
+                    SCOPED_TRACE(source);
+                    KeyboardWakeSoc soc;
+                    soc.Write(0x40f0000c, enabled ? 1u << 30 : 0);
+                    soc.Write(mode == 2 ? 0x40f00038 : 0x40f00034, pi << 2);
+                    soc.EnterPowerMode(mode);
+                    pxaPwrClkPiInterrupt(soc.power, source);
+                    const bool allowed = mode != 7 && pi == 2 && enabled && source != PXA_I_DMA;
+                    EXPECT_EQ(soc.IsSleeping(), !allowed);
+                    EXPECT_EQ(!!(soc.Read(0x40f00018) & (1u << 30)), allowed);
+                }
+        }
+    }
+
+    TEST(Pxa270SocTest, RtcWakeEnableAppliesToStandbySleepAndDeepSleep) {
+        for (unsigned mode : {2u, 3u, 7u}) for (bool enabled : {false, true}) {
+            KeyboardWakeSoc soc;
+            soc.Write(0x40f0000c, enabled ? 1u << 31 : 0);
+            soc.EnterPowerMode(mode);
+            pxaPwrClkRtcMatch(soc.power);
+            EXPECT_EQ(soc.IsSleeping(), !enabled);
+            EXPECT_EQ(!!(soc.Read(0x40f00018) & (1u << 31)), enabled);
+        }
+    }
+
+    TEST(Pxa270SocTest, MslWakeUsesOnlyTheEnabledRisingEdgeOutsideDeepSleep) {
+        for (unsigned mode : {2u, 3u, 7u}) for (bool enabled : {false, true})
+            for (bool rising : {false, true}) {
+                KeyboardWakeSoc soc;
+                soc.Write(0x40f0000c, enabled ? 1u << 25 : 0);
+                pxaGpioSetState(soc.gpio, 83, !rising);
+                soc.EnterPowerMode(mode);
+                pxaGpioSetState(soc.gpio, 83, rising);
+                const bool expected = mode != 7 && enabled && rising;
+                EXPECT_EQ(soc.IsSleeping(), !expected);
+                EXPECT_EQ(!!(soc.Read(0x40f00018) & (1u << 25)), expected);
+            }
+    }
+
+    TEST(Pxa270SocTest, UsimDetectStatusTogglesAndWakeRequiresBothEnables) {
+        {
+            KeyboardWakeSoc soc;
+            soc.Write(0x40f0004c, 1);
+            pxaGpioSetState(soc.gpio, 116, true);
+            EXPECT_EQ(soc.Read(0x40f0004c), 0x21u);
+            pxaGpioSetState(soc.gpio, 116, true); // No edge, no second toggle.
+            EXPECT_EQ(soc.Read(0x40f0004c), 0x21u);
+            pxaGpioSetState(soc.gpio, 116, false);
+            EXPECT_EQ(soc.Read(0x40f0004c), 1u);
+        }
+        for (unsigned mode : {2u, 3u, 7u}) for (bool wake : {false, true})
+            for (bool detect : {false, true}) for (bool rising : {false, true}) {
+                KeyboardWakeSoc soc;
+                soc.Write(0x40f0000c, wake ? 1u << 23 : 0);
+                pxaGpioSetState(soc.gpio, 116, !rising);
+                soc.Write(0x40f0004c, (detect ? 1 : 0) | (rising ? 0 : 0x20));
+                soc.EnterPowerMode(mode);
+                pxaGpioSetState(soc.gpio, 116, rising);
+                const bool expected = mode != 7 && wake && detect;
+                EXPECT_EQ(soc.IsSleeping(), !expected);
+                EXPECT_EQ(!!(soc.Read(0x40f00018) & (1u << 23)), expected);
+                if (mode != 7)
+                    EXPECT_EQ(!!(soc.Read(0x40f0004c) & 0x20), detect ? rising : !rising);
+            }
+    }
+
+    TEST(Pxa270SocTest, KeypadWakeRespectsThePhysicalHeldColumnLevel) {
+        for (unsigned mode : {2u, 3u}) for (bool sleepColumnHigh : {false, true}) {
+            SCOPED_TRACE(mode);
+            SCOPED_TRACE(sleepColumnHigh);
+            std::vector<uint32_t> rom(1024, 0xeafffffe);
+            rom[0x100 / 4] = 0xee070e10;
+            SocPXA soc(deviceTypeZire72, 16u << 20, rom.data(), rom.size() * 4,
+                       nullptr, 0, -1, 2);
+            auto* cpu = soc.GetCpu();
+            auto write = [&](uint32_t address, uint32_t value) {
+                ASSERT_TRUE(cpuMemOpExternal(cpu, &value, address, 4, true));
+            };
+            auto read = [&](uint32_t address) {
+                uint32_t value = 0;
+                EXPECT_TRUE(cpuMemOpExternal(cpu, &value, address, 4, false));
+                return value;
+            };
+            write(0x40f00004, 0x30);
+            write(0x40e0006c, (1u << 8) | (2u << 14));
+            write(0x40e0010c, 1u << 7);
+            write(0x40f0002c, sleepColumnHigh ? 1u << 7 : 0);
+            write(0x40f00050, 1u << 17);
+            write(0x41500000, (1u << 12) | (1u << 13));
+            EXPECT_TRUE(read(0x40e00100) & (1u << 7)); // Active keypad output, not GPIO latch.
+            cpuSetReg(cpu, 0, mode);
+            cpuSetReg(cpu, 15, 0x100);
+            soc.Run(1000, 52000000);
+            soc.KeyDown(keyIdPower);
+            soc.Run(150000, 3250000);
+            const bool wake = mode == 2 || sleepColumnHigh;
+            EXPECT_EQ(soc.IsSleeping(), !wake);
+            EXPECT_EQ(!!(read(0x40f00054) & (1u << 17)), wake);
+            if (!wake) {
+                soc.Wakeup(PXA_I_GPIO_0);
+                soc.Run(1000, 3250000);
+                write(0x40f00004, 0x20);
+                write(0x40e0006c, (1u << 8) | (2u << 14));
+                write(0x40e0010c, 1u << 7);
+                write(0x41500000, (1u << 12) | (1u << 13));
+                EXPECT_FALSE(read(0x40e00100) & (1u << 4)); // Column still held low.
+                write(0x40f00004, 0x10);
+                EXPECT_TRUE(read(0x40e00100) & (1u << 4)); // Already-closed key now drives row.
+            }
+        }
+    }
+
+    TEST(Pxa270SocTest, GpioOutputNotificationsPreserveReentrantInputChanges) {
+        KeyboardWakeSoc soc;
+        struct Client {
+            PxaGpio* gpio;
+            unsigned calls = 0;
+            static void Changed(void* data, uint32_t, bool, bool level) {
+                auto* client = static_cast<Client*>(data);
+                // Bound the old implementation's recursive notification so the
+                // regression reports the defect without overflowing the stack.
+                if (++client->calls == 1) pxaGpioSetState(client->gpio, 19, level);
+            }
+        } client{soc.gpio};
+        soc.Write(0x40f00004, 0x20);
+        soc.Write(0x40e0000c, 1u << 18);
+        pxaGpioSetNotif(soc.gpio, 18, Client::Changed, &client);
+        soc.Write(0x40e00018, 1u << 18);
+        EXPECT_EQ(client.calls, 1u);
+        EXPECT_EQ(soc.Read(0x40e00000) & (3u << 18), 3u << 18);
+        client.calls = 0;
+        soc.Write(0x40e00024, 1u << 18);
+        EXPECT_EQ(client.calls, 1u);
+        EXPECT_EQ(soc.Read(0x40e00000) & (3u << 18), 0u);
+    }
+
+    TEST(Pxa270SocTest, LegacySleepingGpioSnapshotReconstructsTheNewHoldState) {
+        KeyboardWakeSoc soc;
+        soc.Write(0x40e0000c, 1u << 18);
+        soc.Write(0x40f00020, 1u << 18);
+        soc.EnterPowerMode(3);
+        LegacyGpioPowerState legacy{soc.power};
+        Savestate<ChunkType> state;
+        ASSERT_TRUE(state.Save(legacy));
+        GpioPowerState target{soc.gpio, soc.power};
+        SavestateLoader<ChunkType> loader;
+        ASSERT_TRUE(loader.Load(state.GetBuffer(), state.GetSize(), target));
+        EXPECT_EQ(pxaGpioGetState(soc.gpio, 18), PxaGpioStateHigh);
+        soc.Write(0x40e0000c, 0);
+        EXPECT_EQ(pxaGpioGetState(soc.gpio, 18), PxaGpioStateHigh);
+        soc.Write(0x40f00004, 0x10);
+        EXPECT_EQ(pxaGpioGetState(soc.gpio, 18), PxaGpioStateHiZ);
+    }
 
     TEST(Pxa270SocTest, StandbyGatesWorkAndOnlyPowerWakeResumesExecution) {
         std::vector<uint32_t> rom(1024, 0xeafffffe);
@@ -435,6 +774,7 @@ namespace {
             // Both boards wire power to keypad row 0 / column 0.
             write(0x40e0006c, (1u << 8) | (2u << 14));
             write(0x40e0010c, 1u << 7);
+            write(0x40f0002c, 1u << 7); // Hold column high so a key can drive the wake input.
             write(0x40f00050, 1u << 17);
             write(0x41500000, (1u << 12) | (1u << 13));
             cpuSetReg(cpu, 0, mode);
@@ -496,6 +836,7 @@ namespace {
         };
         write(0x40e0006c, (1u << 8) | (2u << 14)); // row 0, column 0
         write(0x40e0010c, 1u << 7);
+        write(0x40f0002c, 1u << 7); // Sleep-state column drive is required for keyboard wake.
         write(0x40f00050, 1u << 17);  // keyboard input GPIO100 wakes sleep
         write(0x41500000, (1u << 12) | (1u << 13));
         cpuSetReg(cpu, 0, 3);
@@ -631,7 +972,7 @@ namespace {
         soc.Write(pedr, 1);
         EXPECT_EQ(soc.Read(pedr), 0u);
 
-        soc.Write(pwer, 2u << 16); // WEMUX2 selects GPIO38; both edges wake
+        soc.Write(pwer, 1u << 16); // WEMUX2 selects GPIO38; both edges wake
         soc.Sleep();
         pxaGpioSetState(soc.gpio, 38, true);
         EXPECT_FALSE(soc.IsSleeping());
@@ -789,6 +1130,7 @@ namespace {
             return value;
         };
         write(0x40e0006c, (1u << 8) | (2u << 14));  // GPIO100 row 0, GPIO103 column 0
+        write(0x40f00004, 0x20); // Enable GPIO receivers before reading power detect.
         write(0x40e0010c, 1u << 7);
         write(0x40f00050, 1u << 17); // PKWR GPIO100
         write(0x41500000, (1u << 12) | (1u << 13));

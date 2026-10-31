@@ -160,10 +160,12 @@ def saved_sleep_mode(path):
         chunks[kind] = state[cursor:cursor + words * 4]
         cursor += words * 4
     soc, power_state = chunks[0x10], chunks[0xe0]
-    if struct.unpack_from("<I", soc)[0] != 2 or struct.unpack_from("<I", power_state)[0] != 3:
+    power_version = struct.unpack_from("<I", power_state)[0]
+    if struct.unpack_from("<I", soc)[0] != 2 or power_version not in (3, 4):
         raise RuntimeError("unsupported power-state chunk version")
     asleep = struct.unpack_from("<I", soc, 4)[0] & 1
-    mode = struct.unpack_from("<I", power_state, len(power_state) - 8)[0]
+    # Version 4 appends the source of the receiver-disable hold.
+    mode = struct.unpack_from("<I", power_state, len(power_state) - (12 if power_version == 4 else 8))[0]
     if not asleep or mode not in (2, 3, 7):
         raise RuntimeError(f"display-off snapshot was not in a deep power mode: sleeping={asleep}, mode={mode}")
     return mode

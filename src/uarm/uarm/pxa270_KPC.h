@@ -15,6 +15,7 @@ struct PxaKpc *pxaKpcInit(struct ArmMem *physMem, struct PxaIc *ic);
 void pxaKpcSetGpio(struct PxaKpc *kpc, struct PxaGpio *gpio);
 bool pxaKpcRestoreLegacyPalmMatrix(struct PxaKpc *kpc);
 void pxaKpcRefreshMatrixPins(struct PxaKpc *kpc);
+bool pxaKpcOutputLevel(const struct PxaKpc* kpc, unsigned column);
 
 // keep in mind that colums are out and rows are in
 void pxaKpcMatrixKeyChange(struct PxaKpc *kpc, uint_fast8_t row, uint_fast8_t col, bool isDown);

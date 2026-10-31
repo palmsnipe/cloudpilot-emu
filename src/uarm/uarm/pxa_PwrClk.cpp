@@ -17,7 +17,7 @@
 #define PXA_POWER_MANAGER_BASE 0x40F00000UL
 #define PXA_POWER_MANAGER_SIZE 0x00000180UL
 
-#define SAVESTATE_VERSION 3
+#define SAVESTATE_VERSION 4
 
 struct PxaPwrClk {
     struct ArmCpu *cpu;
@@ -34,6 +34,7 @@ struct PxaPwrClk {
     uint8_t pmuDivider;
     uint8_t lowPowerMode;
     bool sleepResetPending;
+    bool sleepReceiverHold;
 
     template <typename T>
     void DoSaveLoad(T &chunkHelper, uint32_t version) {
@@ -59,6 +60,7 @@ struct PxaPwrClk {
             chunkHelper.Do32(pmnc).Do32(ccnt).Do32(inten).Do32(flag).Do32(evtsel)
                 .DoBuffer32(pmn, 4).Do8(pmuDivider);
         if (version >= 3) chunkHelper.Do8(lowPowerMode).DoBool(sleepResetPending);
+        if (version >= 4) chunkHelper.DoBool(sleepReceiverHold);
     }
 };
 
@@ -120,7 +122,11 @@ void pxaPwrClkPiInterrupt(struct PxaPwrClk *pc, uint8_t source) {
 }
 
 void pxaPwrClkGpioEdge(struct PxaPwrClk *pc, uint32_t pin, bool rising) {
-    if (!pc->isPXA270 || !pc->soc || !pc->soc->IsSleeping()) return;
+    if (!pc->isPXA270) return;
+    // The card detector also operates while the processor is awake, and its
+    // status toggles on either edge independently of wake enable.
+    if (pin == 116 && (pc->PUCR & 1)) pc->PUCR ^= 0x20;
+    if (!pc->soc || !pc->soc->IsSleeping()) return;
     if (pc->lowPowerMode == 1 || (pc->lowPowerMode == 7 && pin != 0 && pin != 1 && pin != 3))
         return;
     const uint32_t keyboard = rising && pc->lowPowerMode != 7 ? pxaPwrClkKeyboardLevels(pc) : 0;
@@ -133,10 +139,14 @@ void pxaPwrClkGpioEdge(struct PxaPwrClk *pc, uint32_t pin, bool rising) {
         if (!(pc->PWER & wakeBit) || !((rising ? pc->PRER : pc->PFER) & wakeBit)) wakeBit = 0;
     } else {
         const uint32_t mux3 = (pc->PWER >> 19) & 3, mux2 = (pc->PWER >> 16) & 7;
-        if ((pin == 31 && mux3 == 1) || (pin == 113 && mux3 == 2))
+        if (pin == 83 && rising && (pc->PWER & (1u << 25)))
+            wakeBit = 1u << 25;
+        else if (pin == 116 && (pc->PUCR & 1) && (pc->PWER & (1u << 23)))
+            wakeBit = 1u << 23;
+        else if ((pin == 31 && mux3 == 1) || (pin == 113 && mux3 == 2))
             wakeBit = 1u << 20;
-        else if ((pin == 38 && mux2 == 2) || (pin == 53 && mux2 == 3) ||
-                 (pin == 40 && mux2 == 4) || (pin == 36 && mux2 == 5))
+        else if ((pin == 38 && mux2 == 1) || (pin == 53 && mux2 == 2) ||
+                 (pin == 40 && mux2 == 3) || (pin == 36 && mux2 == 4))
             wakeBit = 1u << 17;
     }
     if (!wakeBit && !keyboard) return;
@@ -252,8 +262,10 @@ static bool pxaPwrClkPrvCoproc14regXferFunc(struct ArmCpu *cpu, void *userData, 
                         if (mode == 2) pc->PSSR |= 0x48;
                         if (mode == 3) pc->PSSR |= 0x61;
                         if (mode == 7) pc->PSSR = (pc->PSSR | 0x20) & ~0x10u;
+                        if (mode == 3 || mode == 7) pc->sleepReceiverHold = true;
                         if ((mode == 2 || mode == 3) && !(pc->PCFR & 0x4000))
                             pc->PSSR |= 0x10;
+                        pxaGpioEnterLowPower(pc->gpio, mode, pc->PGSR);
                         pc->soc->Sleep();
                         if (!pc->soc->IsSleeping() && pc->lowPowerMode == mode)
                             pc->lowPowerMode = 0;
@@ -352,10 +364,11 @@ static bool pxaPwrClkPrvPowerMgrMemAccessF(void *userData, uint32_t pa, uint_fas
             break;
 
         case 0x04 / 4:  // PSSR
-            if (write)
+            if (write) {
                 pc->PSSR &= ~val;
-
-            else
+                if (val & 0x20) pc->sleepReceiverHold = false;
+                if (val & 0x10) pxaGpioReleaseHold(pc->gpio);
+            } else
                 val = pc->PSSR;
             break;
 
@@ -552,6 +565,7 @@ void pxaPwrClkReset(struct PxaPwrClk *pc) {
     pc->pmnc = pc->ccnt = pc->inten = pc->flag = pc->pmuDivider = 0;
     pc->lowPowerMode = 0;
     pc->sleepResetPending = false;
+    pc->sleepReceiverHold = false;
     pc->evtsel = 0xffffffffu;
     memset(pc->pmn, 0, sizeof(pc->pmn));
     cpuSetPmuEnabled(pc->cpu, false);
@@ -576,7 +590,10 @@ uint8_t pxaPwrClkWake(struct PxaPwrClk *pc) {
     pc->lowPowerMode = 0;
     if (mode == 2) {
         pc->PSSR &= ~0x40u;
-        if (pc->PCFR & 0x4000) pc->PSSR &= ~0x10u;
+        if (pc->PCFR & 0x4000) {
+            pc->PSSR &= ~0x10u;
+            pxaGpioReleaseHold(pc->gpio);
+        }
     } else if (mode == 3 || mode == 7) {
         pc->sleepResetPending = true;
     }
@@ -589,7 +606,7 @@ PxaPwrClkRetained pxaPwrClkCaptureRetained(const struct PxaPwrClk *pc) {
     PxaPwrClkRetained state{pc->CCCR, pc->CKEN, pc->OSCR, pc->PMCR, pc->PSSR, pc->PSPR,
                             pc->PWER, pc->PRER, pc->PFER, pc->PEDR, pc->PCFR,
                             pc->PMFW, pc->PSTR, pc->PUCR, pc->PKWR, pc->PKSR, pc->RCSR,
-                            pc->PVCR, {}};
+                            pc->PVCR, {}, pc->sleepReceiverHold};
     memcpy(state.pcmd, pc->PCMD, sizeof(state.pcmd));
     return state;
 }
@@ -600,6 +617,7 @@ void pxaPwrClkRestoreRetained(struct PxaPwrClk *pc, const PxaPwrClkRetained &sta
     pc->PRER = state.prer; pc->PFER = state.pfer; pc->PEDR = state.pedr;
     pc->PCFR = state.pcfr; pc->PMFW = state.pslr; pc->PSTR = state.pstr;
     pc->PUCR = state.pucr; pc->PKWR = state.pkwr; pc->PKSR = state.pksr; pc->RCSR = state.rcsr | 4u;
+    pc->sleepReceiverHold = state.sleepReceiverHold;
     if (state.pcfr & 0x40) {
         pc->PVCR = state.pvcr;
         memcpy(pc->PCMD, state.pcmd, sizeof(pc->PCMD));
@@ -607,6 +625,17 @@ void pxaPwrClkRestoreRetained(struct PxaPwrClk *pc, const PxaPwrClkRetained &sta
     if (pc->PCFR & 0x4000) pc->PSSR &= ~0x10u;
     pc->lowPowerMode = 0;
     pc->sleepResetPending = false;
+    if (!(pc->PSSR & 0x10)) pxaGpioReleaseHold(pc->gpio);
+}
+
+bool pxaPwrClkGpioReceiversEnabled(const struct PxaPwrClk* pc) {
+    return !pc->isPXA270 || !(pc->PSSR & 0x20) ||
+           (pc->sleepReceiverHold && (pc->PCFR & 0x8000));
+}
+
+void pxaPwrClkRestoreLegacyGpioHold(struct PxaPwrClk* pc) {
+    if (pc->isPXA270 && (pc->lowPowerMode == 2 || pc->lowPowerMode == 3))
+        pxaGpioEnterLowPower(pc->gpio, pc->lowPowerMode, pc->PGSR);
 }
 
 void pxaPwrClkResetStandbyPi(struct PxaPwrClk *pc) {
@@ -642,6 +671,9 @@ void pxaPwrClkLoad(struct PxaPwrClk *pc, T &loader) {
     if (version < 3) { pc->lowPowerMode = 0; pc->sleepResetPending = false; }
     LoadChunkHelper helper(*chunk);
     pc->DoSaveLoad(helper, version);
+    if (version < 4)
+        pc->sleepReceiverHold = (pc->lowPowerMode == 3 || pc->lowPowerMode == 7 ||
+                                 pc->sleepResetPending || (pc->RCSR & 4)) && (pc->PSSR & 0x20);
     cpuSetPmuEnabled(pc->cpu, pc->isPXA270 && (pc->pmnc & 1));
     pxaPwrClkPmuIrq(pc);
 }

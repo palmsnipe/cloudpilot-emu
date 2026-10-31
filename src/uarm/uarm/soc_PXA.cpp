@@ -715,12 +715,14 @@ void SocPXA::OnWatchdogReset() {
 void SocPXA::OnPendingReset() {
     if (socRev != 2 || !pxaPwrClkSleepResetPending(pwrClk)) return;
     const auto power = pxaPwrClkCaptureRetained(pwrClk);
+    const auto gpioSleep = pxaGpioCaptureSleepState(gpio);
     SleepRetainedDevices retained{rtc, tmr, pwrI2c, systemState, patchDispatch,
                                   (power.pslr & 0x0c) != 0,
                                   (power.pcfr & 0x40) != 0};
     Savestate<ChunkType> state;
     if (!state.Save(retained)) ERR("cannot save sleep-retained peripheral state");
     Reset();
+    pxaGpioRestoreSleepState(gpio, gpioSleep);
     pxaPwrClkRestoreRetained(pwrClk, power);
     SavestateLoader<ChunkType> loader;
     if (!loader.Load(state.GetBuffer(), state.GetSize(), retained))

@@ -10,17 +10,19 @@
 #include "pxa_IC.h"
 #include "pxa_PwrClk.h"
 #include "pxa_TIMR.h"
+#include "pxa270_KPC.h"
 #include "savestate/savestateAll.h"
 
 #define PXA_GPIO_BASE 0x40E00000UL
 #define PXA_GPIO_SIZE 0x00001000UL
 
-#define SAVESTATE_VERSION 0
+#define SAVESTATE_VERSION 1
 
 struct PxaGpio {
     struct PxaIc *ic;
     struct PxaPwrClk *power;
     struct PxaTimr *timer;
+    struct PxaKpc *keypad;
     uint8_t socRev, nGpios;
 
     uint32_t latches[4];    // what pxa wants to be outputting
@@ -31,6 +33,8 @@ struct PxaGpio {
     uint32_t fallDet[4];    // 1 = fall detect
     uint32_t detStatus[4];  // 1 = detect happened
     uint32_t AFRs[8];  // 1, 2, 3 = alt funcs. sometimes 1 is gpio and 0 is alt func (pxa 26x only)
+    uint32_t heldLevels[4], heldDirs[4];
+    bool holding;
 
     GpioChangedNotifF notifF[121];
     void *notifD[121];
@@ -39,7 +43,7 @@ struct PxaGpio {
     void *dirNotifD;
 
     template <typename T>
-    void DoSaveLoad(T &chunkHelper) {
+    void DoSaveLoad(T &chunkHelper, uint32_t version) {
         chunkHelper.DoBuffer32(latches, sizeof(latches) >> 2)
             .DoBuffer32(inputs, sizeof(inputs) >> 2)
             .DoBuffer32(levels, sizeof(levels) >> 2)
@@ -48,6 +52,8 @@ struct PxaGpio {
             .DoBuffer32(fallDet, sizeof(fallDet) >> 2)
             .DoBuffer32(detStatus, sizeof(detStatus) >> 2)
             .DoBuffer32(AFRs, sizeof(AFRs) >> 2);
+        if (version > 0)
+            chunkHelper.DoBuffer32(heldLevels, 4).DoBuffer32(heldDirs, 4).DoBool(holding);
     }
 };
 
@@ -58,10 +64,12 @@ static void pxaGpioPrvRecalcValues(struct PxaGpio *gpio, uint_fast8_t which) {
     }
     uint32_t val, newVal, oldVal = gpio->levels[which], t;
 
-    val = gpio->dirs[which];
-    newVal = (gpio->latches[which] & val) | (gpio->inputs[which] & (~val));
+    val = gpio->holding ? gpio->heldDirs[which] : gpio->dirs[which];
+    const uint32_t outputs = gpio->holding ? gpio->heldLevels[which] : gpio->latches[which];
+    newVal = (outputs & val) | (gpio->inputs[which] & (~val));
+    if (which == 3) newVal &= 0x01ffffff;
 
-    if (gpio->timer) {
+    if (gpio->timer && !gpio->holding) {
         struct OutputPin { uint8_t pin, alt, output; };
         static constexpr OutputPin pins[] = {
             {9, 3, 0}, {11, 1, 0}, {108, 1, 0}, {10, 3, 1}, {12, 1, 1},
@@ -73,6 +81,29 @@ static void pxaGpioPrvRecalcValues(struct PxaGpio *gpio, uint_fast8_t which) {
             if (pxaTimrOutputLevel(gpio->timer, pin.output)) newVal |= bit;
             else newVal &= ~bit;
         }
+    }
+    if (gpio->keypad && !gpio->holding) {
+        struct OutputPin { uint8_t pin, alt, column; };
+        static constexpr OutputPin pins[] = {
+            {103, 2, 0}, {104, 2, 1}, {105, 2, 2}, {106, 2, 3}, {107, 2, 4},
+            {108, 2, 5}, {35, 2, 6}, {40, 1, 6}, {96, 3, 6}, {22, 1, 7}, {41, 1, 7},
+        };
+        for (const auto& pin : pins) {
+            if (pin.pin / 32 != which || !pxaGpioAltConfigured(gpio, pin.pin, pin.alt, true))
+                continue;
+            const uint32_t bit = 1u << (pin.pin & 31);
+            if (pxaKpcOutputLevel(gpio->keypad, pin.column)) newVal |= bit;
+            else newVal &= ~bit;
+        }
+    }
+
+    // Publish the level before notifying clients: a pin callback can change
+    // another input in this bank and recursively recalculate it.
+    gpio->levels[which] = newVal;
+    if (newVal != oldVal && (!gpio->power || pxaPwrClkGpioReceiversEnabled(gpio->power))) {
+        const uint32_t wentHi = newVal & ~oldVal;
+        const uint32_t wentLo = oldVal & ~newVal;
+        gpio->detStatus[which] |= (wentHi & gpio->riseDet[which]) | (wentLo & gpio->fallDet[which]);
     }
 
     // process change notifs
@@ -114,14 +145,6 @@ static void pxaGpioPrvRecalcValues(struct PxaGpio *gpio, uint_fast8_t which) {
     }
     */
 
-    gpio->levels[which] = newVal;
-
-    if (newVal != oldVal) {
-        uint32_t wentHi = newVal & ~oldVal;
-        uint32_t wentLo = oldVal & ~newVal;
-
-        gpio->detStatus[which] |= (wentHi & gpio->riseDet[which]) | (wentLo & gpio->fallDet[which]);
-    }
 }
 
 static void pxaGpioPrvRecalcIntrs(struct PxaGpio *gpio) {
@@ -250,7 +273,10 @@ static bool pxaGpioPrvMemAccessF(void *userData, uint32_t pa, uint_fast8_t size,
             case 0:
             case 1:
             case 2:
-                val = gpio->levels[pa - 0];
+                // Disabled input receivers have no valid sample. Represent it
+                // as zero; physical outputs and PMU wake detection are separate.
+                val = gpio->power && !pxaPwrClkGpioReceiversEnabled(gpio->power)
+                          ? 0 : gpio->levels[pa];
                 break;
 
             case 67:
@@ -370,10 +396,13 @@ void pxaGpioSetState(struct PxaGpio *gpio, uint_fast8_t gpioNum, bool on) {
         *p &= ~v;
 
     pxaGpioPrvRecalcValues(gpio, set);
-    if (gpio->power && wasOn != on && !(gpio->dirs[set] & v))
+    const uint32_t directions = gpio->holding ? gpio->heldDirs[set] : gpio->dirs[set];
+    if (gpio->power && wasOn != on && !(directions & v))
         pxaPwrClkGpioEdge(gpio->power, gpioNum, on);
     if (on && gpio->power) pxaPwrClkCheckKeyboardWake(gpio->power);
-    if (gpio->timer && on && !wasOn && pxaGpioAltConfigured(gpio, gpioNum, 1, false)) {
+    if (gpio->timer && on && !wasOn &&
+        (!gpio->power || pxaPwrClkGpioReceiversEnabled(gpio->power)) &&
+        pxaGpioAltConfigured(gpio, gpioNum, 1, false)) {
         if (gpioNum == 13) pxaTimrClockEvent(gpio->timer, 5);
         if (gpioNum == 11 || gpioNum == 12) pxaTimrExternalSync(gpio->timer, gpioNum - 11);
     }
@@ -395,11 +424,19 @@ void pxaGpioTimerOutputsChanged(struct PxaGpio *gpio) {
     pxaGpioPrvRecalcIntrs(gpio);
 }
 
+void pxaGpioSetKeypad(struct PxaGpio* gpio, struct PxaKpc* keypad) { gpio->keypad = keypad; }
+
+void pxaGpioKeypadOutputsChanged(struct PxaGpio* gpio) {
+    for (unsigned bank = 0; bank < 4; ++bank) pxaGpioPrvRecalcValues(gpio, bank);
+    pxaGpioPrvRecalcIntrs(gpio);
+}
+
 bool pxaGpioHighInputWithAlt(struct PxaGpio *gpio, uint_fast8_t pin, uint8_t altMask) {
     if (pin >= gpio->nGpios) return false;
     const uint32_t bit = 1u << (pin & 31);
     const uint_fast8_t alt = (gpio->AFRs[pin >> 4] >> (2 * (pin & 15))) & 3;
-    return !(gpio->dirs[pin >> 5] & bit) && (gpio->levels[pin >> 5] & bit) &&
+    // Wake detectors have an independent path which bypasses PSSR.RDH.
+    return !(gpio->dirs[pin >> 5] & bit) && (gpio->inputs[pin >> 5] & bit) &&
            (altMask & (1u << alt));
 }
 
@@ -419,6 +456,11 @@ enum PxaGpioState pxaGpioGetState(struct PxaGpio *gpio, uint_fast8_t gpioNum) {
     uint_fast8_t afr;
 
     if (gpioNum >= gpio->nGpios) return PxaGpioStateNoSuchGpio;
+
+    if (gpio->holding) {
+        if (!(gpio->heldDirs[sSet] & sV)) return PxaGpioStateHiZ;
+        return gpio->heldLevels[sSet] & sV ? PxaGpioStateHigh : PxaGpioStateLow;
+    }
 
     afr = (gpio->AFRs[bSet] & bV) >> bShift;
 
@@ -448,22 +490,67 @@ void pxaGpioSetDirsChangedNotif(struct PxaGpio *gpio, GpioDirsChangedF notifF, v
     gpio->dirNotifD = userData;
 }
 
+void pxaGpioEnterLowPower(struct PxaGpio* gpio, uint8_t mode, const uint32_t* sleepLevels) {
+    if (!gpio || gpio->socRev != 2 || mode < 2) return;
+    if (mode == 3 || mode == 7) memcpy(gpio->latches, sleepLevels, sizeof(gpio->latches));
+    if (mode == 2 || mode == 3) {
+        memcpy(gpio->heldDirs, gpio->dirs, sizeof(gpio->heldDirs));
+        memcpy(gpio->heldLevels, mode == 2 ? gpio->levels : sleepLevels,
+               sizeof(gpio->heldLevels));
+        gpio->holding = true;
+    } else gpio->holding = false; // PH does not hold pins in deep sleep.
+    for (unsigned bank = 0; bank < 4; ++bank) pxaGpioPrvRecalcValues(gpio, bank);
+    pxaGpioPrvRecalcIntrs(gpio);
+}
+
+void pxaGpioReleaseHold(struct PxaGpio* gpio) {
+    if (!gpio || !gpio->holding) return;
+    gpio->holding = false;
+    for (unsigned bank = 0; bank < 4; ++bank) pxaGpioPrvRecalcValues(gpio, bank);
+    if (gpio->keypad) pxaKpcRefreshMatrixPins(gpio->keypad);
+    if (gpio->dirNotifF) gpio->dirNotifF(gpio->dirNotifD);
+    pxaGpioPrvRecalcIntrs(gpio);
+}
+
+PxaGpioSleepState pxaGpioCaptureSleepState(struct PxaGpio* gpio) {
+    PxaGpioSleepState state{};
+    memcpy(state.inputs, gpio->inputs, sizeof(state.inputs));
+    memcpy(state.levels, gpio->levels, sizeof(state.levels));
+    memcpy(state.heldLevels, gpio->heldLevels, sizeof(state.heldLevels));
+    memcpy(state.heldDirs, gpio->heldDirs, sizeof(state.heldDirs));
+    state.holding = gpio->holding;
+    return state;
+}
+
+void pxaGpioRestoreSleepState(struct PxaGpio* gpio, const PxaGpioSleepState& state) {
+    memcpy(gpio->inputs, state.inputs, sizeof(state.inputs));
+    memcpy(gpio->levels, state.levels, sizeof(state.levels));
+    memcpy(gpio->heldLevels, state.heldLevels, sizeof(state.heldLevels));
+    memcpy(gpio->heldDirs, state.heldDirs, sizeof(state.heldDirs));
+    gpio->holding = state.holding;
+    for (unsigned bank = 0; bank < 4; ++bank) pxaGpioPrvRecalcValues(gpio, bank);
+    pxaGpioPrvRecalcIntrs(gpio);
+}
+
 template <typename T>
 void pxaGpioSave(struct PxaGpio *gpio, T &savestate) {
     auto chunk = savestate.GetChunk(ChunkType::pxaGpio, SAVESTATE_VERSION);
     if (!chunk) ERR("unable to allocate chunk");
 
     SaveChunkHelper helper(*chunk);
-    gpio->DoSaveLoad(helper);
+    gpio->DoSaveLoad(helper, SAVESTATE_VERSION);
 }
 
 template <typename T>
 void pxaGpioLoad(struct PxaGpio *gpio, T &loader) {
-    auto chunk = loader.GetChunkOrFail(ChunkType::pxaGpio, SAVESTATE_VERSION, "pxa gpio");
+    uint32_t version;
+    auto chunk = loader.GetChunkOrFail(ChunkType::pxaGpio, SAVESTATE_VERSION, "pxa gpio", version);
     if (!chunk) return;
 
     LoadChunkHelper helper(*chunk);
-    gpio->DoSaveLoad(helper);
+    gpio->holding = false;
+    gpio->DoSaveLoad(helper, version);
+    if (!version && gpio->power) pxaPwrClkRestoreLegacyGpioHold(gpio->power);
 }
 
 template void pxaGpioSave<Savestate<ChunkType>>(PxaGpio *gpio, Savestate<ChunkType> &savestate);

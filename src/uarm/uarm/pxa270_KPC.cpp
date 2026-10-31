@@ -40,8 +40,14 @@ struct PxaKpc {
     }
 };
 
+bool pxaKpcOutputLevel(const struct PxaKpc* kpc, unsigned column) {
+    return (kpc->kpc & (1u << 12)) && column <= ((kpc->kpc >> 23) & 7) &&
+           (kpc->kpc & (1u << (13 + column)));
+}
+
 void pxaKpcRefreshMatrixPins(struct PxaKpc *kpc) {
     if (!kpc->gpio) return;
+    pxaGpioKeypadOutputsChanged(kpc->gpio);
     struct Pin { uint8_t pin, alt, index; };
     static constexpr Pin outputs[] = {
         {103, 2, 0}, {104, 2, 1}, {105, 2, 2}, {106, 2, 3}, {107, 2, 4},
@@ -58,8 +64,12 @@ void pxaKpcRefreshMatrixPins(struct PxaKpc *kpc) {
         for (const auto &pin : outputs) {
             if ((kpc->kpc & (1u << (13 + pin.index))) &&
                 pin.index <= ((kpc->kpc >> 23) & 7) &&
-                pxaGpioAltConfigured(kpc->gpio, pin.pin, pin.alt, true))
-                columns |= 1u << pin.index;
+                pxaGpioAltConfigured(kpc->gpio, pin.pin, pin.alt, true)) {
+                const auto state = pxaGpioGetState(kpc->gpio, pin.pin);
+                if (state == PxaGpioStateHigh ||
+                    (state >= PxaGpioStateAFR0 && state <= PxaGpioStateAFR3))
+                    columns |= 1u << pin.index;
+            }
         }
         for (unsigned col = 0; col < 8; ++col)
             if (columns & (1u << col)) rows |= kpc->matrixKeys[col];
@@ -71,7 +81,10 @@ void pxaKpcRefreshMatrixPins(struct PxaKpc *kpc) {
     }
 }
 
-void pxaKpcSetGpio(struct PxaKpc *kpc, struct PxaGpio *gpio) { kpc->gpio = gpio; }
+void pxaKpcSetGpio(struct PxaKpc *kpc, struct PxaGpio *gpio) {
+    kpc->gpio = gpio;
+    pxaGpioSetKeypad(gpio, kpc);
+}
 
 static void pxaKpcPrvDoAutoScan(struct PxaKpc *kpc, bool causeIrq) {
     uint64_t nowKeys = 0;
@@ -385,6 +398,7 @@ template <typename T> void pxaKpcLoad(struct PxaKpc *kpc, T &loader) {
         LoadChunkHelper helper(*chunk);
         kpc->DoSaveLoad(helper);
     }
+    pxaKpcRefreshMatrixPins(kpc);
     pxaKpcPrvIrqRecals(kpc);
 }
 

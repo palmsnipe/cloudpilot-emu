@@ -8,6 +8,11 @@
 struct PxaGpio;
 struct PxaPwrClk;
 struct PxaTimr;
+struct PxaKpc;
+struct PxaGpioSleepState {
+    uint32_t inputs[4], levels[4], heldLevels[4], heldDirs[4];
+    bool holding;
+};
 
 typedef void (*GpioChangedNotifF)(void* userData, uint32_t gpio, bool oldState, bool newState);
 typedef void (*GpioDirsChangedF)(void* userData);
@@ -33,9 +38,15 @@ void pxaGpioSetState(struct PxaGpio* gpio, uint_fast8_t gpioNum,
                      bool on);  // we can only set value (and only of input pins), not direction
 void pxaGpioSetPowerManager(struct PxaGpio* gpio, struct PxaPwrClk* power);
 void pxaGpioSetTimer(struct PxaGpio* gpio, struct PxaTimr* timer);
+void pxaGpioSetKeypad(struct PxaGpio* gpio, struct PxaKpc* keypad);
+void pxaGpioKeypadOutputsChanged(struct PxaGpio* gpio);
 void pxaGpioTimerOutputsChanged(struct PxaGpio* gpio);
 bool pxaGpioHighInputWithAlt(struct PxaGpio* gpio, uint_fast8_t pin, uint8_t altMask);
 bool pxaGpioAltConfigured(struct PxaGpio* gpio, uint_fast8_t pin, uint8_t alt, bool output);
+void pxaGpioEnterLowPower(struct PxaGpio* gpio, uint8_t mode, const uint32_t* sleepLevels);
+void pxaGpioReleaseHold(struct PxaGpio* gpio);
+PxaGpioSleepState pxaGpioCaptureSleepState(struct PxaGpio* gpio);
+void pxaGpioRestoreSleepState(struct PxaGpio* gpio, const PxaGpioSleepState& state);
 
 // only for output pins!
 void pxaGpioSetNotif(struct PxaGpio* gpio, uint_fast8_t gpioNum, GpioChangedNotifF notifF,
