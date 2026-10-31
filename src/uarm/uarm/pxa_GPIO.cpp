@@ -67,6 +67,10 @@ static void pxaGpioPrvRecalcValues(struct PxaGpio *gpio, uint_fast8_t which) {
     val = gpio->holding ? gpio->heldDirs[which] : gpio->dirs[which];
     const uint32_t outputs = gpio->holding ? gpio->heldLevels[which] : gpio->latches[which];
     newVal = (outputs & val) | (gpio->inputs[which] & (~val));
+    if (which == 0 && gpio->power && pxaPwrClkGpioResetEnabled(gpio->power)) {
+        if (pxaPwrClkGpioResetAsserted(gpio->power)) newVal &= ~2u;
+        else newVal |= 2;
+    }
     if (which == 3) newVal &= 0x01ffffff;
 
     if (gpio->timer && !gpio->holding) {
@@ -395,6 +399,7 @@ void pxaGpioSetState(struct PxaGpio *gpio, uint_fast8_t gpioNum, bool on) {
     else
         *p &= ~v;
 
+    if (gpioNum == 1 && gpio->power) pxaPwrClkSetGpioReset(gpio->power, !on);
     pxaGpioPrvRecalcValues(gpio, set);
     const uint32_t directions = gpio->holding ? gpio->heldDirs[set] : gpio->dirs[set];
     if (gpio->power && wasOn != on && !(directions & v))
@@ -406,6 +411,17 @@ void pxaGpioSetState(struct PxaGpio *gpio, uint_fast8_t gpioNum, bool on) {
         if (gpioNum == 13) pxaTimrClockEvent(gpio->timer, 5);
         if (gpioNum == 11 || gpioNum == 12) pxaTimrExternalSync(gpio->timer, gpioNum - 11);
     }
+    pxaGpioPrvRecalcIntrs(gpio);
+}
+
+void pxaGpioClearDetectedEdges(struct PxaGpio *gpio) {
+    memset(gpio->detStatus, 0, sizeof(gpio->detStatus));
+    pxaGpioPrvRecalcIntrs(gpio);
+}
+
+void pxaGpioResetInputChanged(struct PxaGpio *gpio) {
+    if (!gpio) return;
+    pxaGpioPrvRecalcValues(gpio, 0);
     pxaGpioPrvRecalcIntrs(gpio);
 }
 
@@ -456,6 +472,9 @@ enum PxaGpioState pxaGpioGetState(struct PxaGpio *gpio, uint_fast8_t gpioNum) {
     uint_fast8_t afr;
 
     if (gpioNum >= gpio->nGpios) return PxaGpioStateNoSuchGpio;
+
+    if (gpioNum == 1 && gpio->power && pxaPwrClkGpioResetEnabled(gpio->power))
+        return PxaGpioStateHiZ;
 
     if (gpio->holding) {
         if (!(gpio->heldDirs[sSet] & sV)) return PxaGpioStateHiZ;

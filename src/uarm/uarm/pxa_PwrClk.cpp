@@ -17,7 +17,7 @@
 #define PXA_POWER_MANAGER_BASE 0x40F00000UL
 #define PXA_POWER_MANAGER_SIZE 0x00000180UL
 
-#define SAVESTATE_VERSION 4
+#define SAVESTATE_VERSION 5
 
 struct PxaPwrClk {
     struct ArmCpu *cpu;
@@ -35,6 +35,7 @@ struct PxaPwrClk {
     uint8_t lowPowerMode;
     bool sleepResetPending;
     bool sleepReceiverHold;
+    PxaPowerInputs inputs;
 
     template <typename T>
     void DoSaveLoad(T &chunkHelper, uint32_t version) {
@@ -61,8 +62,35 @@ struct PxaPwrClk {
                 .DoBuffer32(pmn, 4).Do8(pmuDivider);
         if (version >= 3) chunkHelper.Do8(lowPowerMode).DoBool(sleepResetPending);
         if (version >= 4) chunkHelper.DoBool(sleepReceiverHold);
+        if (version >= 5)
+            chunkHelper.Do64(inputs.deadline).Do8(inputs.gpioPhase).Do8(inputs.faults)
+                .Do8(inputs.handledFaults).Do8(inputs.pendingFaults)
+                .DoBool(inputs.gpioAsserted).DoBool(inputs.gpioArmed)
+                .DoBool(inputs.suppliesStable).DoBool(inputs.frequencyChange)
+                .DoBool(inputs.gpioResetPending).DoBool(inputs.gpioSleepOrigin)
+                .DoBool(inputs.faultDeepSleep).DoBool(inputs.gpioLowPowerOrigin)
+                .DoBool(inputs.vddWakeGuard);
     }
 };
+
+static void pxaPwrClkFaultIrq(struct PxaPwrClk *pc) {
+    if (pc->ic) pxaIcPowerFault(pc->ic, pc->PMCR & 0x20);
+}
+
+static void pxaPwrClkQualifyGpio(struct PxaPwrClk *pc) {
+    auto &in = pc->inputs;
+    in.deadline = UINT64_MAX;
+    in.gpioPhase = 0;
+    if (!pc->isPXA270 || !(pc->PCFR & 0x10) || !in.gpioArmed || !in.gpioAsserted ||
+        in.frequencyChange) return;
+    const bool lowPower = pc->lowPowerMode >= 2;
+    in.gpioLowPowerOrigin = lowPower;
+    in.gpioSleepOrigin = pc->lowPowerMode == 3 || pc->lowPowerMode == 7;
+    in.gpioPhase = lowPower ? 1 : 2;
+    // EMTS 280002-006 Table 6-5: four cycles at 13 MHz.
+    in.deadline = pc->soc->GetTime() + (lowPower ? 100000 : 308);
+    cpuSetSlowPath(pc->cpu, SLOW_PATH_REASON_RESCHEDULE);
+}
 
 static void pxaPwrClkPmuIrq(struct PxaPwrClk *pc) {
     if (pc->ic) pxaIcInt(pc->ic, PXA_I_PMU, (pc->inten & pc->flag & 0x1f) != 0);
@@ -103,7 +131,8 @@ void pxaPwrClkCheckKeyboardWake(struct PxaPwrClk *pc) {
 }
 
 void pxaPwrClkRtcMatch(struct PxaPwrClk *pc) {
-    if (!pc->soc || !pc->soc->IsSleeping() || !(pc->PWER & (1u << 31))) return;
+    if (!pc->soc || !pc->soc->IsSleeping() || pc->inputs.faultDeepSleep ||
+        !(pc->PWER & (1u << 31))) return;
     if (pc->lowPowerMode == 1) return;
     pc->PEDR |= 1u << 31;
     pc->soc->Wakeup(PXA_I_RTC_ALM);
@@ -123,6 +152,8 @@ void pxaPwrClkPiInterrupt(struct PxaPwrClk *pc, uint8_t source) {
 
 void pxaPwrClkGpioEdge(struct PxaPwrClk *pc, uint32_t pin, bool rising) {
     if (!pc->isPXA270) return;
+    if (pin == 1 && (pc->PCFR & 0x10)) return;
+    if (pc->inputs.faultDeepSleep && pin != 0 && pin != 1) return;
     // The card detector also operates while the processor is awake, and its
     // status toggles on either edge independently of wake enable.
     if (pin == 116 && (pc->PUCR & 1)) pc->PUCR ^= 0x20;
@@ -259,6 +290,7 @@ static bool pxaPwrClkPrvCoproc14regXferFunc(struct ArmCpu *cpu, void *userData, 
                     const uint8_t mode = val & 7;
                     if (mode == 1 || mode == 2 || mode == 3 || mode == 7) {
                         pc->lowPowerMode = mode;
+                        pxaPwrClkQualifyGpio(pc);
                         if (mode == 2) pc->PSSR |= 0x48;
                         if (mode == 3) pc->PSSR |= 0x61;
                         if (mode == 7) pc->PSSR = (pc->PSSR | 0x20) & ~0x10u;
@@ -357,8 +389,15 @@ static bool pxaPwrClkPrvPowerMgrMemAccessF(void *userData, uint32_t pa, uint_fas
 
     switch (pa) {
         case 0x00 / 4:  // PMCR
-            if (write)
-                pc->PMCR = val & (pc->isPXA270 ? 0x3f : 0x01);
+            if (write) {
+                if (pc->isPXA270) {
+                    const uint32_t changed = (pc->PMCR ^ val) & 5;
+                    pc->PMCR = ((pc->PMCR & 0x2a) & ~val) | (val & 0x15);
+                    pc->inputs.handledFaults &= ~((changed & 1 ? 1 : 0) | (changed & 4 ? 2 : 0));
+                    pxaPwrClkFaultIrq(pc);
+                    cpuSetSlowPath(pc->cpu, SLOW_PATH_REASON_RESCHEDULE);
+                } else pc->PMCR = val & 1;
+            }
             else
                 val = pc->PMCR;
             break;
@@ -408,8 +447,14 @@ static bool pxaPwrClkPrvPowerMgrMemAccessF(void *userData, uint32_t pa, uint_fas
             break;
 
         case 0x1c / 4:  // PCFR
-            if (write)
+            if (write) {
+                const uint32_t previous = pc->PCFR;
                 pc->PCFR = val & (pc->isPXA270 ? 0xdcd7 : 0x0007);
+                // A reset source must be explicitly reconfigured after firing.
+                pc->inputs.gpioArmed = true;
+                pxaPwrClkQualifyGpio(pc);
+                if ((previous ^ pc->PCFR) & 0x10) pxaGpioResetInputChanged(pc->gpio);
+            }
             else
                 val = pc->PCFR;
             break;
@@ -543,6 +588,7 @@ struct PxaPwrClk *pxaPwrClkInit(struct ArmCpu *cpu, struct ArmMem *physMem, clas
 }
 
 void pxaPwrClkReset(struct PxaPwrClk *pc) {
+    pc->inputs = {};
     pc->CCCR = 0x00000122UL;  // set CCCR to almost default value (we use mult 32 not 27)
     pc->CKEN = 0x000179EFUL;  // set CKEN to default value
     pc->OSCR = 0x00000003UL;  // 32KHz oscillator on and stable
@@ -570,6 +616,7 @@ void pxaPwrClkReset(struct PxaPwrClk *pc) {
     memset(pc->pmn, 0, sizeof(pc->pmn));
     cpuSetPmuEnabled(pc->cpu, false);
     pxaPwrClkPmuIrq(pc);
+    pxaPwrClkFaultIrq(pc);
 
     // pretend we just power-no-resetted
     pc->RCSR |= 1;
@@ -582,11 +629,13 @@ void pxaPwrClkSetResetStatus(struct PxaPwrClk *pc, uint32_t status) { pc->RCSR =
 uint8_t pxaPwrClkLowPowerMode(const struct PxaPwrClk *pc) { return pc->lowPowerMode; }
 
 uint32_t pxaPwrClkLowPowerConfig(const struct PxaPwrClk *pc) {
-    return pc->lowPowerMode == 2 ? pc->PSTR : pc->PMFW;
+    const uint32_t config = pc->lowPowerMode == 2 ? pc->PSTR : pc->PMFW;
+    return pc->inputs.faultDeepSleep ? config & ~0x0f0cu : config;
 }
 
 uint8_t pxaPwrClkWake(struct PxaPwrClk *pc) {
     const uint8_t mode = pc->lowPowerMode;
+    if (mode >= 2) pc->inputs.vddWakeGuard = !pc->inputs.suppliesStable;
     pc->lowPowerMode = 0;
     if (mode == 2) {
         pc->PSSR &= ~0x40u;
@@ -606,7 +655,7 @@ PxaPwrClkRetained pxaPwrClkCaptureRetained(const struct PxaPwrClk *pc) {
     PxaPwrClkRetained state{pc->CCCR, pc->CKEN, pc->OSCR, pc->PMCR, pc->PSSR, pc->PSPR,
                             pc->PWER, pc->PRER, pc->PFER, pc->PEDR, pc->PCFR,
                             pc->PMFW, pc->PSTR, pc->PUCR, pc->PKWR, pc->PKSR, pc->RCSR,
-                            pc->PVCR, {}, pc->sleepReceiverHold};
+                            pc->PVCR, {}, pc->sleepReceiverHold, pc->turbo};
     memcpy(state.pcmd, pc->PCMD, sizeof(state.pcmd));
     return state;
 }
@@ -618,14 +667,16 @@ void pxaPwrClkRestoreRetained(struct PxaPwrClk *pc, const PxaPwrClkRetained &sta
     pc->PCFR = state.pcfr; pc->PMFW = state.pslr; pc->PSTR = state.pstr;
     pc->PUCR = state.pucr; pc->PKWR = state.pkwr; pc->PKSR = state.pksr; pc->RCSR = state.rcsr | 4u;
     pc->sleepReceiverHold = state.sleepReceiverHold;
-    if (state.pcfr & 0x40) {
+    if ((state.pcfr & 0x40) && !pc->inputs.faultDeepSleep) {
         pc->PVCR = state.pvcr;
         memcpy(pc->PCMD, state.pcmd, sizeof(pc->PCMD));
     }
     if (pc->PCFR & 0x4000) pc->PSSR &= ~0x10u;
     pc->lowPowerMode = 0;
     pc->sleepResetPending = false;
+    pc->inputs.faultDeepSleep = false;
     if (!(pc->PSSR & 0x10)) pxaGpioReleaseHold(pc->gpio);
+    pxaPwrClkFaultIrq(pc);
 }
 
 bool pxaPwrClkGpioReceiversEnabled(const struct PxaPwrClk* pc) {
@@ -641,6 +692,156 @@ void pxaPwrClkRestoreLegacyGpioHold(struct PxaPwrClk* pc) {
 void pxaPwrClkResetStandbyPi(struct PxaPwrClk *pc) {
     pc->PVCR = 0;
     memset(pc->PCMD, 0, sizeof(pc->PCMD));
+}
+
+bool pxaPwrClkGpioResetEnabled(const PxaPwrClk *pc) {
+    return pc->isPXA270 && (pc->PCFR & 0x10);
+}
+bool pxaPwrClkGpioResetAsserted(const PxaPwrClk *pc) { return pc->inputs.gpioAsserted; }
+
+void pxaPwrClkSetGpioReset(PxaPwrClk *pc, bool asserted) {
+    if (pc->inputs.gpioAsserted == asserted) return;
+    pc->inputs.gpioAsserted = asserted;
+    if (pc->inputs.gpioPhase != 3) pxaPwrClkQualifyGpio(pc);
+    cpuSetSlowPath(pc->cpu, SLOW_PATH_REASON_RESCHEDULE);
+}
+void pxaPwrClkSetFaultInputs(PxaPwrClk *pc, bool battery, bool vdd) {
+    pc->inputs.faults = (battery ? 1 : 0) | (vdd ? 2 : 0);
+    pc->inputs.handledFaults &= pc->inputs.faults;
+    cpuSetSlowPath(pc->cpu, SLOW_PATH_REASON_RESCHEDULE);
+}
+void pxaPwrClkSetSuppliesStable(PxaPwrClk *pc, bool stable) {
+    if (pc->inputs.suppliesStable == stable) return;
+    pc->inputs.suppliesStable = stable;
+    if (stable) pc->inputs.vddWakeGuard = false;
+    if (pc->inputs.gpioPhase == 4 && stable) {
+        pc->inputs.gpioPhase = 2;
+        pc->inputs.deadline = pc->soc->GetTime() + 1000001;
+    } else if (pc->inputs.gpioPhase == 2 && !stable && pc->inputs.gpioLowPowerOrigin) {
+        pc->inputs.gpioPhase = 4;
+        pc->inputs.deadline = UINT64_MAX;
+    }
+    cpuSetSlowPath(pc->cpu, SLOW_PATH_REASON_RESCHEDULE);
+}
+void pxaPwrClkSetFrequencyChange(PxaPwrClk *pc, bool active) {
+    if (pc->inputs.frequencyChange == active) return;
+    pc->inputs.frequencyChange = active;
+    if (pc->inputs.gpioPhase != 3) pxaPwrClkQualifyGpio(pc);
+}
+uint64_t pxaPwrClkNextInputEvent(const PxaPwrClk *pc) { return pc->inputs.deadline; }
+bool pxaPwrClkCpuHeld(const PxaPwrClk *pc) { return pc->inputs.gpioPhase == 3; }
+bool pxaPwrClkCanWake(const PxaPwrClk *pc) {
+    if (!pc->isPXA270) return true;
+    if (pc->lowPowerMode != 7) return true;
+    return !(pc->inputs.faults & 1) && pc->inputs.suppliesStable &&
+           (!(pc->inputs.faults & 2) || (pc->PMFW & 0x400000));
+}
+PxaPowerInputs pxaPwrClkCaptureInputs(const PxaPwrClk *pc) { return pc->inputs; }
+void pxaPwrClkRestoreInputs(PxaPwrClk *pc, PxaPowerInputs state, uint64_t oldTime) {
+    if (state.deadline != UINT64_MAX)
+        state.deadline = pc->soc->GetTime() + (state.deadline > oldTime ? state.deadline - oldTime : 0);
+    pc->inputs = state;
+}
+void pxaPwrClkRestoreGpioReset(PxaPwrClk *pc, const PxaPwrClkRetained &state) {
+    pc->CCCR = state.cccr;
+    pc->CKEN = state.cken;
+    pc->OSCR = state.oscc;
+    pc->turbo = state.turbo;
+    // GPR_EN and GP_ROD survive this reset class (§3.8.1.8). The
+    // source is disarmed until explicitly configured again (EMTS note 1).
+    pc->PCFR = state.pcfr & 0x1010;
+    pc->RCSR = state.rcsr | 8 | (pc->inputs.gpioSleepOrigin ? 4 : 0);
+    pc->inputs.gpioResetPending = false;
+    pc->inputs.handledFaults = pc->inputs.pendingFaults = 0;
+    pc->inputs.faultDeepSleep = false;
+    pc->inputs.gpioArmed = false;
+    if (pc->inputs.gpioLowPowerOrigin && pc->inputs.gpioAsserted) pc->PCFR &= ~0x10u;
+}
+
+static void pxaPwrClkFaultDeepSleep(PxaPwrClk *pc, uint8_t faults) {
+    pc->PSSR |= ((faults & 1) ? 2 : 0) | ((faults & 2) ? 4 : 0);
+    pc->PSSR = (pc->PSSR | 0x20) & ~0x10u;
+    pc->inputs.faultDeepSleep = true;
+    pc->inputs.pendingFaults = 0;
+    pc->inputs.handledFaults |= faults;
+    pc->PWER = pc->PRER = pc->PFER = 3;
+    pc->PKWR = pc->PKSR = pc->PEDR = 0;
+    pc->lowPowerMode = 7;
+    pc->sleepReceiverHold = true;
+    pxaGpioEnterLowPower(pc->gpio, 7, pc->PGSR);
+    // Sleep() normally ignores a repeated request; force the SoC entry hook
+    // when transitioning from another sleeping mode via a wake first.
+    if (pc->soc->IsSleeping()) {
+        // OnWakeup must see the old mode to avoid a spurious sleep-exit reset.
+        pc->lowPowerMode = 1;
+        pc->soc->Wakeup(PXA_I_PWR_I2C);
+        pc->lowPowerMode = 7;
+    }
+    pc->sleepResetPending = false;
+    pc->soc->Sleep();
+}
+
+void pxaPwrClkProcessInputs(PxaPwrClk *pc) {
+    if (!pc->isPXA270) return;
+    auto &in = pc->inputs;
+    const uint64_t now = pc->soc->GetTime();
+    if (in.gpioPhase == 3) {
+        if (in.deadline <= now) in.deadline = UINT64_MAX;
+        if ((!in.gpioAsserted || in.gpioLowPowerOrigin) && in.deadline == UINT64_MAX)
+            in.gpioPhase = 0;
+        if (in.gpioPhase == 3) return; // fault pins are ignored during reset
+    }
+    if (in.deadline <= now) {
+        const uint64_t deadline = in.deadline;
+        in.deadline = UINT64_MAX;
+        if (in.gpioPhase == 1) {
+            pc->soc->Wakeup(PXA_I_GPIO_1);
+            if (pc->soc->IsSleeping()) {
+                // A physical power fault can inhibit deep-sleep exit.
+                in.deadline = now + 100000;
+                return;
+            }
+            in.gpioPhase = in.suppliesStable ? 2 : 4;
+            if (in.suppliesStable) in.deadline = deadline + 1000001;
+        } else if (in.gpioPhase == 2 && in.gpioAsserted) {
+            in.gpioPhase = 3;
+            in.gpioResetPending = true;
+            in.deadline = now + 230; // minimum reset pulse, independent of input release
+            return;
+        }
+    }
+    uint8_t active = in.faults;
+    // VDD is not sampled while deep sleep is established; it is checked
+    // separately on attempted wake. IVF also masks it during ordinary sleep.
+    if (pc->lowPowerMode == 7 || (pc->lowPowerMode == 3 && (pc->PMFW & 0x400000)))
+        active &= ~2;
+    if (in.vddWakeGuard) active &= ~2;
+    // A fault handler may enter deep sleep with IDAE still enabled. The
+    // physical fault still imposes the restricted wake/retention policy.
+    const uint8_t entryFaults = active | (in.faults & in.handledFaults);
+    if (entryFaults && pc->lowPowerMode == 7 && !in.faultDeepSleep) {
+        pxaPwrClkFaultDeepSleep(pc, entryFaults);
+        return;
+    }
+    const uint8_t fresh = active & ~in.handledFaults;
+    if (fresh) {
+        const uint8_t enabled = (pc->PMCR & 1 ? 1 : 0) | (pc->PMCR & 4 ? 2 : 0);
+        if ((active & ~enabled) || pc->lowPowerMode == 7) {
+            pxaPwrClkFaultDeepSleep(pc, active);
+            return;
+        }
+        in.handledFaults |= fresh;
+        in.pendingFaults |= fresh;
+        if (pc->soc->IsSleeping()) pc->soc->Wakeup(PXA_I_PWR_I2C);
+    }
+    if (in.pendingFaults && !pc->sleepResetPending && !pc->soc->IsSleeping()) {
+        pc->PMCR |= (in.pendingFaults & 1 ? 2 : 0) | (in.pendingFaults & 2 ? 8 : 0);
+        in.pendingFaults = 0;
+        if (pc->PMCR & 0x10) {
+            pc->PMCR |= 0x20;
+            pxaPwrClkFaultIrq(pc);
+        } else cpuRaiseImpreciseAbort(pc->cpu);
+    }
 }
 
 template <typename T>
@@ -668,6 +869,7 @@ void pxaPwrClkLoad(struct PxaPwrClk *pc, T &loader) {
         pc->evtsel = 0xffffffffu;
         memset(pc->pmn, 0, sizeof(pc->pmn));
     }
+    if (version < 5) pc->inputs = {};
     if (version < 3) { pc->lowPowerMode = 0; pc->sleepResetPending = false; }
     LoadChunkHelper helper(*chunk);
     pc->DoSaveLoad(helper, version);

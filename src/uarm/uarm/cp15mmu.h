@@ -12,7 +12,7 @@ struct icache;
 
 struct ArmCP15MMU* cp15MMUInit(struct ArmCpu* cpu, struct ArmMmu* mmu, struct icache* ic,
                                uint32_t cpuid, uint32_t cacheId, bool xscale, bool omap);
-void cp15MMUSetFaultStatus(struct ArmCP15MMU* cp15, uint32_t addr, uint_fast8_t faultStatus);
+void cp15MMUSetFaultStatus(struct ArmCP15MMU* cp15, uint32_t addr, uint32_t faultStatus);
 void cp15MMUCycle(struct ArmCP15MMU* cp15);
 bool cp15AlignmentFaultsEnabled(struct ArmCP15MMU* cp15);
 

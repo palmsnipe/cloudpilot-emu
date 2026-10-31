@@ -66,7 +66,9 @@ file are relative to the repository root.
    Table 4-2 and §6.2.6.1, for pin hold, pad exceptions, pull states and deep-sleep
    supply-dependent behavior. This is the PXA270 pin reference, rather than a
    PXA271/272 package pinout. Electrical timing and special pad overrides are
-   not certified by the digital GPIO tests below.
+   not certified by the digital GPIO tests below. The timed-input follow-up uses
+   [revision 280002-006](https://docs.toradex.com/100210-colibri-arm-som-pxa270-electrical-mechanical-specification.pdf),
+   §6.2.4, Figure 6-4 and Table 6-5 (printed p. 6-5), for GPIO reset pulse timing.
 
 Dynamic probes exercise this repository's CPU and devices directly. An independent
 QEMU 9.2.4 `pxa270-c0` CPU running on an `integratorcp` board was used as a
@@ -1407,7 +1409,7 @@ held when the PXA270 sleep-exit reset finishes. A regression exercises a held
 power key through sleep wake, reset, manual matrix scan, and subsequent
 release. A timed key release also leaves a simultaneous physical hold intact.
 
-### PXA-039 — Intermittent Zire 72 drag failure
+### PXA-039 — Intermittent native drag failure on Zire 72 and Palm TX
 
 **Priority: medium. Evidence: reproduced.** During native device
 regressions, a drag was recorded as a stationary contact or a gesture was
@@ -1416,6 +1418,17 @@ failures occurred while another emulator or build was running. It is not yet est
 is guest touch sampling, event scheduling, the synthetic input driver, or host
 load. Trace the queued pen points and guest sampling on a failing run, and
 repeat against the browser and a real device before declaring touch reliable.
+
+**2026-10-30 follow-up:** A Palm TX release rerun also recorded only the drag's
+start point: `(35, 120, 35, 120, 0, -1, -1)`. No second emulator or build was
+scheduled by this audit during that run. The prior TX native run passed; an
+isolated repeat from the unchanged original session passed the full native
+suite, including touch, restore and host mute. Failure artifacts are `/tmp/pxa270-power-input-release-native-tx/`, with the assertion
+in `/tmp/pxa270-power-input-release-rom-qa.log`. The touch driver and input
+code have not been changed to conceal this failure. This extends PXA-039 to TX;
+it does not establish that host load caused either device's failure. The passing
+repeat is in `/tmp/pxa270-power-input-retry-rom-qa.log`; touch determinism remains
+open.
 
 ### PXA-040 — Instruction-cache tags truncate upper virtual address bits
 
@@ -1876,22 +1889,176 @@ low-power behavior remains covered by the separate SoC regression.
 
 ### PXA-053 — Remaining reset inputs and special wake sources need models
 
-**Status (2026-10-30): open; source-confirmed coverage boundary.**
+**Status (2026-10-30): partially addressed by PXA-054/055 below; remaining
+physical timing and wake sources are open.**
 
-**Priority: high.** PCFR[GPR_EN] is stored, but GPIO1 does not invoke the
-GPIO-reset sequence or its distinct reset-retention class. Developer's Manual
-§3.4.6 requires duration qualification and a low-power wake phase before reset;
-Table 3-2 distinguishes its clock, RTC and memory-controller retention from
-watchdog or hardware reset. Treating any GPIO1 edge as an immediate generic
-reset would not implement that contract. This needs a timed input model and
-independent reset-class regressions.
+**Priority: high.** Timed GPIO reset now has its own duration qualification,
+low-power wake phase and reset-retention class. Battery/VDD pins now drive
+functional deep-sleep/notification/recovery paths. The implementation and exact
+verification boundaries are recorded in PXA-054/055.
 
-External nRESET and battery/VDD fault assertion/recovery sequences are also not
-modeled as physical inputs. Fault-initiated deep-sleep wake restrictions and
-pad supply transitions require additional state and tests. USB client/host wake
-events have no complete device/transport source yet (PXA-024/026). These remain
-open alongside the special pad and electrical boundaries in PXA-049; the new
-GPIO/RTC/PI/MSL/USIM routing tests do not certify these absent sources.
+External nRESET still lacks its independent physical timing/reset sequence.
+Exact nRESET_OUT timing, flash recovery, supply ramps, PLL transitions and
+voltage-command completion are not certified. USB client/host wake events have
+no complete device/transport source yet (PXA-024/026). These remain open alongside
+the special pad and electrical boundaries in PXA-049; digital GPIO and fault
+regressions do not certify those absent sources.
+
+### PXA-054 — Timed GPIO reset and its retention class
+
+**Status (2026-10-30): digital input model implemented and verified; the
+electrical/clock timing limits below remain open.**
+
+**Priority: high.** Added an explicit active-low GPIO1 reset input, with normal/
+idle qualification of four 13-MHz cycles (308 ns at integer-nanosecond resolution,
+EMTS 280002-006 Table 6-5), independent of direction/alternate function. An
+unconnected physical reset input defaults inactive. Pulses cancel on release;
+frequency-change inhibit restarts qualification when explicitly released. Low-power
+entry uses the separate 100-µs wake phase, followed by more than 1 ms with supplies
+stable before GPIO reset. Board-facing `SocPXA` setters supply reset, power-good
+and frequency-change state; these are digital inputs, not an analog PLL model.
+
+GPIO reset restarts the CPU and resets peripheral logic while retaining the RTC,
+memory-controller registers, CCCR/CKEN/OSCC, turbo state and PCFR GPR_EN/GPROD.
+It latches RCSR.GPR and, for sleep/deep-sleep origin, SMR. The CPU remains held
+until release and for at least 230 ns. A low-power reset source left asserted is
+disabled so boot can proceed. A fired source requires software reconfiguration.
+The developer manual's explicit GPR_EN-retention statement is applied alongside
+its requirement to reconfigure a fired source, also repeated in EMTS Table 6-5
+note 1; neither is treated as permission for an immediate repeated reset loop.
+
+Power chunk v5 preserves physical levels, qualification phases and deadlines.
+Deadlines are rebased when reset restarts the scheduler's time origin. Existing
+v0–v4 power snapshots default absent physical inputs inactive. Scheduler format
+is unchanged. The ROM QA sleep assertion now reads the stable versioned prefix.
+
+**Verification:** all 179 tests in 15 suites pass under ASan/UBSan
+(`/tmp/pxa270-power-input-final-sanitizers.log`). Native and optimized WASM
+builds pass; both ROMs' results and the touch retry are recorded below.
+RTC callback phase remains a separate open check (PXA-056).
+The nRESET_OUT waveform has no external pin model. Its assertion latency
+(6–8 oscillator cycles), flash chip-select
+recovery timing, frequency/voltage sequencing and analog supply ramp delays are
+not modeled. CCSR readback and writable OSCC behavior remain incomplete; this
+check covers retention of the stored clock state. External hardware nRESET
+remains a separate open reset class.
+
+### PXA-055 — Physical battery/VDD fault handling and shared interrupt status
+
+**Status (2026-10-30): digital input model implemented and verified; the
+electrical/clock timing limits below remain open.**
+
+**Priority: high.** Added physical nBATT_FAULT/nVDD_FAULT levels and PMCR
+write-one-to-clear BIDAS/VIDAS/INTRS. Enabled faults wake standby/sleep before
+notification. IAS selects the shared PWR_I2C interrupt (source 6) or the XScale
+imprecise abort, with FSR `0x406` and LR_abt = next instruction + 4 (XScale
+Core Manual §2.3.4.4, Table 2-14 and §7.2.6). This entry preserves CPSR.F
+and the prior ARM/Thumb SPSR; existing exception callers remain PXA-057. The
+fault interrupt and the I2C peripheral cause are independently latched and ORed; acknowledging either cannot
+clear the other. IC chunk v1 retains both sources and migrates v0 snapshots.
+Sleep-exit also reasserts a retained PMCR.INTRS cause after resetting the IC.
+
+A fault with its IDAE clear forces deep sleep, sets PSSR.BFS/VFS, powers off
+SRAM and overrides PI/power-I2C retention. PMCR fault status is not set on this
+path. Fault entry clears previously latched GPIO/RTC alarm requests, restores the
+GPIO0/1-only wake policy, clears keyboard wake configuration, and blocks other wake sources even if wake registers are rewritten.
+An asserted battery fault inhibits deep-sleep exit. VDD is not sampled while
+deep sleep is established; it is checked on attempted recovery. PSLR.IVF masks
+VDD in sleep, and the explicit supplies-stable input represents completion of
+the wake supply timer before VDD faults can be delivered. A fault handler that
+enters deep sleep with IDAE still enabled also receives the restricted policy.
+Physical levels and pending notifications survive snapshots and warm resets.
+
+**Verification:** all 179 tests in 15 suites pass under ASan/UBSan
+(`/tmp/pxa270-power-input-final-sanitizers.log`). Native and optimized WASM
+builds pass; both ROMs' results and the touch retry are recorded below.
+Fault recognition occurs at an emulated instruction boundary; outstanding bus
+transactions, the voltage-command sequencer, the specified variable fault-entry
+latency and SYS_DEL/PWR_DEL/PLL analog timing are not modeled. USB wake,
+external nRESET timing and special pad/supply behavior remain open under PXA-053.
+
+#### Shared verification for PXA-054/055 (2026-10-30)
+
+Fourteen new regressions exercise GPIO qualification in normal/idle and all
+three low-power modes, rejected short pulses, explicit frequency-change inhibit,
+stable-supply waiting, reset release/hold and mid-pulse snapshots, GPIO reset
+retention on both Palm configurations, PMCR W1C/shared IRQ causes, ARM/Thumb
+abort status/link/FIQ masks, fault retention overrides and wake restrictions,
+VDD wake guarding, stale wake clearing and retained fault IRQ reassertion.
+All **179 tests in 15 suites** pass under ASan/UBSan. Native and optimized
+WASM builds also pass (`/tmp/pxa270-power-input-release-build.log`).
+
+| ROM check on the resulting build | Zire 72 | Palm TX |
+| --- | --- | --- |
+| Native audio, preferences, alarms, MIDI, touch, restore, host mute and power cycle | Pass | Pass on isolated repeat; one drag failure retained under PXA-039 |
+| Optimized WASM, including power cycle, audio, alarms and touch | Pass | Pass |
+| SD VFS write/reopen/export and a fresh-process remount | Pass | Pass |
+| Native WAV active restore, sleep/wake, sleeping-state restore, reset and host mute | Pass | Pass with reset-first input per PXA-048 |
+| Legacy sleeping power-v3/GPIO-v0 and power-v4/GPIO-v1 imports, wake and fresh nonce WAV | Both pass | Both pass |
+
+The final native/WASM/SD results are in
+`/tmp/pxa270-power-input-release-rom-qa.log` (Zire native, and the retained TX
+drag failure), `/tmp/pxa270-power-input-retry-rom-qa.log` (TX native repeat,
+both optimized WASM runs and Zire SD), and the **TX SD and both audio entries**
+in `/tmp/pxa270-power-input-final-rom-qa.log`. Earlier native/WASM entries in
+that last file preceded the final fault-entry clearing/IRQ follow-up and were
+superseded by the release/retry runs. Legacy imports are recorded in
+`/tmp/pxa270-power-input-legacy-qa.log`.
+
+Private artifacts use `/tmp/pxa270-power-input-{release,retry,final}-*/` and
+`/tmp/pxa270-power-input-legacy-power{3,4}-{zire72,tx}/`. Each SD run preserved
+16,401 patterned bytes through close, export and remount, with host byte
+comparison and an unchanged input image. Four-second native WAV calls completed
+in 396 guest ticks at 100 Hz on both ROMs, including all four legacy imports.
+Those imports do not repair the unrelated stalled original sessions documented
+in PXA-037/048. The Zire baseline is the clean quiet launcher; TX native WAV uses
+the already documented reset-first baseline.
+
+Timed reset/fault assertions are covered by SoC tests. The ROM suites check
+ordinary device operation and compatibility; they do not inject these physical
+pins into a real board, certify analog timing or close PXA-039. No ROM, session,
+card image or captured private audio is included in the source changes.
+
+### PXA-056 — Retained RTC scheduler phase across warm resets is unverified
+
+**Status (2026-10-30): open; source-confirmed scheduling boundary, no dedicated
+regression yet. Priority: medium.** `SocGeneric::Reset()` restores the initial
+scheduler. Sleep-exit and GPIO reset reload RTC registers/functions, but do not
+restore the scheduler's remaining interval for the 1-ms periodic/stopwatch task
+or the 1-Hz alarm poll. A reset between callbacks therefore starts a new callback
+phase. Preserving `millisecondPhase` inside the RTC is not sufficient to preserve
+that pending fractional millisecond. RCNR has its separate host-clock policy;
+this finding does not establish loss of the counter register.
+
+Add a reset just before an RTC periodic boundary, including a sleeping state
+restore, and preserve/rebase the surviving RTC tasks' deadlines. Then check
+calendar/alarm poll latency against the existing host-time policy. The GPIO
+reset tests in PXA-054 establish register retention and reset-input timing, not
+continuous RTC oscillator/callback phase across resets.
+
+### PXA-057 — Other CPU exception entries discard the saved FIQ mask
+
+**Status (2026-10-30): open; source-confirmed, no dedicated regression yet.
+Priority: medium.** While checking the new asynchronous fault path, review found
+that existing precise data/prefetch abort and undefined-instruction callers of
+`cpuPrvException()` pass mode/I without retaining CPSR.F. The helper assigns F
+from those bits, so a previously masked FIQ can become enabled. The new physical
+fault abort explicitly preserves F and saves the prior ARM/Thumb CPSR; that does
+not repair these older callers. Add masked/unmasked FIQ cases for all exception
+classes, then retain F except for entries that explicitly set it (for example,
+FIQ). The core exception ledger remains open.
+
+### PXA-058 — Watchdog SMR qualification conflates idle/standby with sleep
+
+**Status (2026-10-30): open; source-confirmed, no dedicated regression yet.
+Priority: medium.** `SocPXA::OnWatchdogReset()` adds RCSR.SMR whenever the common
+`sleeping` flag is set. That flag also represents idle and standby. Intel §3.4.5
+specifies both WDR and SMR for a watchdog reset during sleep; the generic flag
+therefore does not establish the required reset cause. Add a watchdog with an
+active PI timer in standby and compare idle/standby versus sleep/deep-sleep
+causes. Qualify SMR using the PXA270 power mode, preserving other reset-status
+bits. The new GPIO reset class already distinguishes standby from sleep/deep
+sleep; the older watchdog path still needs this correction.
 
 ## Coverage ledger and remaining work
 
@@ -1905,7 +2072,7 @@ The highest-priority remaining implementation work is:
 1. Extend DMA handshake and end-of-receive validation to the remaining peripherals,
    descriptor modes and hardware timing, including the no-descriptor EOR
    specification question above (PXA-003, PXA-011–013, PXA-035, PXA-041 and PXA-044).
-2. Implement timed GPIO reset and physical fault/reset inputs, then finish
+2. Finish external nRESET, physical timing and the remaining wake inputs, then finish
    special GPIO pad holds, USB wake sources and clock/voltage transitions
    (PXA-016–018, PXA-022, PXA-030, PXA-047, PXA-049 and PXA-053).
 3. Trace the origin of the older saved Zire audio-driver stall and the TX
@@ -1926,8 +2093,8 @@ The highest-priority remaining implementation work is:
 | Wireless MMX CP0/CP1 | WOR, byte arithmetic, coprocessor aborts and snapshot/injected-call round trips; PXA-002/019 | Obtain Intel guide; validate **every** instruction form, signed/unsigned/saturating lanes, shifts, alignment, flags, control registers, CPAR, load/store aborts and context switching against hardware or a validated oracle |
 | DMA, chapter 5 | Memory copies and faults, compare/branch descriptors, UART/SSP trailing transfers and AC97 requests/EOC; PXA-003/010–013/031/041 | Exhaust all channels, descriptor combinations, widths and burst sizes, DALGN, request mapping, priority and bus errors; extend end-of-receive, save/restore and peripheral integrations and verify timing |
 | Timers/watchdog, chapter 22 | Base and extended matches, clocks, GPIO synchronization/output, SSP frame events, watchdog, active-PI elapsed ticks at wake and snapshots; PXA-016–018/047 | Exhaust modes and rollover; validate frame timing and sync, add USB frame source, remaining low-power clock behavior and real hardware timing |
-| Clocks/power/reset, chapters 3–4 | Mode-specific entry and wake, PI/power-I2C/SRAM retention, sleep-exit reset, paused/resumed or reset AC97 DMA, digital PH/RDH/PGSR behavior, GPIO/RTC/PI/keypad/MSL/USIM input routing, held keys across host/watchdog/sleep-exit resets, watchdog cause/RTC trim retention and snapshots; PXA-018/020/022/030/046/047/049–052 | Timed GPIO reset, physical nRESET/battery/VDD inputs, USB wake, special pad floating/pull and supply behavior, remaining reset classes/domains and clock/voltage transitions; PXA-053 |
-| RTC, chapter 21 | Counter, trim, calendar, stopwatch and periodic alarms, wake and snapshots; PXA-023 | Hardware oscillator precision, asynchronous writes, full alarm edge cases, suspend/resume policy, clock jumps and trim-delete timing |
+| Clocks/power/reset, chapters 3–4 | Mode-specific entry and wake, PI/power-I2C/SRAM retention, sleep-exit reset, paused/resumed or reset AC97 DMA, digital PH/RDH/PGSR behavior, GPIO/RTC/PI/keypad/MSL/USIM input routing, held keys across host/watchdog/sleep-exit resets, watchdog cause/RTC trim retention and snapshots (mode-specific SMR remains PXA-058); PXA-018/020/022/030/046/047/049–055, plus timed GPIO reset and digital fault inputs | External nRESET, exact reset/power-supply/PLL timing, USB wake, special pad floating/pull behavior, remaining reset classes/domains and clock/voltage transitions; PXA-053–055 |
+| RTC, chapter 21 | Counter, trim, calendar, stopwatch and periodic alarms, wake and snapshots; PXA-023 | Hardware oscillator precision, asynchronous writes, full alarm edge cases, suspend/resume policy, clock jumps, trim-delete timing and warm-reset callback phase (PXA-056) |
 | Interrupt controller, chapter 25 | Source and CP6/MMIO entry points reviewed | Priority ordering, masks, IRQ/FIQ routing, all 40 sources, CP6 access, sleep/wake and restored pending levels |
 | GPIO/keypad/PWM, chapters 18, 23 and 24 | PWM restore; GPIO hold/receiver separation, all banks, nested callbacks, wake routing, held keypad column levels and both Palm matrix inputs; PXA-020–022/028/029/032/049–052 | Complete package/dedicated-pin masks, alternate functions and electrical/special pad modes, PWM waveforms, keypad debounce, automatic scan/rotary timing and remaining interrupts |
 | SSP/UART/I2C, chapters 8–10 | SSP widths, trailing DMA and restored EOR descriptor chains on all three ports, request routing and ROR; UART DMA, receiver timeouts, delayed watermark/EOR grants, unmaskable FIFO-error interrupts, ordinary receive-head line-error acknowledgement, overrun and pending/acknowledged snapshot states; PXA-011–014/044/045 | All register bits, enable/disable, clocking, FIFO levels, remaining error/interrupt and DMA modes, physical serial timing, break and flow/baud control; power-I2C and attached Palm peripherals |
@@ -1939,8 +2106,8 @@ The highest-priority remaining implementation work is:
 | Memory controller/internal SRAM, chapters 4 and 6 | IMC register snapshot and memory-controller source | Reset values/masks, chip selects and remapping, SRAM retention, timing and sleep behavior |
 | FICP, Memory Stick, USIM, MSL, chapters 11, 16, 17 and 19 | No models registered in PXA270 construction; PXA-026 | Determine board relevance and supported scope; add register/device tests for any supported feature |
 | JTAG/debug, chapter 26 | ID distinction and CP14 stubs reviewed | Debug registers, breakpoints and JTAG protocol; define supported scope |
-| Physical boards and cycle accuracy | Palm TX/Zire 72 cold boots, initialized-ROM regressions and physical-key sleep/wake tested; PXA-039 | Investigate intermittent Zire drag; verify actual chip stepping, clock and remaining pin wiring, real hardware traces and timing; emulator counts instructions rather than modeling the XScale pipeline cycle by cycle |
-| Persistence and injected calls | CPU WMMX, PWM and PXA270 peripheral omissions; UART acknowledged/pending errors and version-2 compatibility; sleeping PI/SRAM state, AC97 DMA, physical GPIO holds, RDH origin and old sleeping GPIO import; PXA-019–021/045/047/049 | Full snapshot round-trips at remaining active I/O boundaries, all IRQ/DMA line restoration, unrecoverable pin history in older awake states, other old versions, injected-call preservation and reset interaction |
+| Physical boards and cycle accuracy | Palm TX/Zire 72 cold boots, initialized-ROM regressions and physical-key sleep/wake tested; PXA-039 | Investigate intermittent Zire/TX drag; verify actual chip stepping, clock and remaining pin wiring, real hardware traces and timing; emulator counts instructions rather than modeling the XScale pipeline cycle by cycle |
+| Persistence and injected calls | CPU WMMX, PWM and PXA270 peripheral omissions; UART acknowledged/pending errors and version-2 compatibility; sleeping PI/SRAM state, AC97 DMA, physical GPIO holds, RDH origin, timed reset/fault/IRQ state and old sleeping GPIO import; PXA-019–021/045/047/049/054–055 | Full snapshot round-trips at remaining active I/O boundaries, all IRQ/DMA line restoration, unrecoverable pin history in older awake states, other old versions, injected-call preservation and reset interaction |
 | Errata | Correct Intel specification update identified | Check every applicable C0 erratum against the intended emulation policy and document workarounds |
 
 Suggested repair order: prevent host hangs/crashes and fix MMU permissions; correct

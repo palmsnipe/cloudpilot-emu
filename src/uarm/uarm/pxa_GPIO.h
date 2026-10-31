@@ -45,6 +45,8 @@ bool pxaGpioHighInputWithAlt(struct PxaGpio* gpio, uint_fast8_t pin, uint8_t alt
 bool pxaGpioAltConfigured(struct PxaGpio* gpio, uint_fast8_t pin, uint8_t alt, bool output);
 void pxaGpioEnterLowPower(struct PxaGpio* gpio, uint8_t mode, const uint32_t* sleepLevels);
 void pxaGpioReleaseHold(struct PxaGpio* gpio);
+void pxaGpioResetInputChanged(struct PxaGpio* gpio);
+void pxaGpioClearDetectedEdges(struct PxaGpio* gpio);
 PxaGpioSleepState pxaGpioCaptureSleepState(struct PxaGpio* gpio);
 void pxaGpioRestoreSleepState(struct PxaGpio* gpio, const PxaGpioSleepState& state);
 

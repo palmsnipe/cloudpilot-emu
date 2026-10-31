@@ -135,6 +135,9 @@ class SoC {
     virtual void OnRamWrite(uint32_t pa, uint32_t size) {}
     virtual void OnWatchdogReset() { Reset(); }
     virtual void OnPendingReset() {}
+    virtual uint64_t NextInputEvent() { return UINT64_MAX; }
+    virtual bool CpuHeldInReset() { return false; }
+    virtual bool CanWake() { return true; }
     virtual void OnPrepareSave(Savestate<ChunkType>&) {}
 
    protected:

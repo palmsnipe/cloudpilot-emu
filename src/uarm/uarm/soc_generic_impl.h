@@ -176,11 +176,21 @@ uint64_t SocGeneric<T>::RunUntil(uint64_t maxCycles, uint64_t cyclesPerSecond) {
         OnPendingReset();
         uint64_t cyclesToAdvance = scheduler->CyclesToNextUpdate(cyclesPerSecond);
 
+        const uint64_t inputEvent = NextInputEvent();
+        if (inputEvent != UINT64_MAX) {
+            const uint64_t now = scheduler->GetTime();
+            const uint64_t delta = inputEvent > now ? inputEvent - now : 0;
+            const __uint128_t scaled = (__uint128_t)delta * cyclesPerSecond;
+            const uint64_t inputCycles = (scaled + 999999999) / 1000000000;
+            if (cyclesToAdvance > inputCycles) cyclesToAdvance = inputCycles ? inputCycles : 1;
+        }
         if (cyclesToAdvance + cycles > maxCycles) cyclesToAdvance = maxCycles - cycles;
 
         uint64_t cyclesAdvanced;
 
-        if constexpr (injected) {
+        if (CpuHeldInReset()) {
+            cyclesAdvanced = cyclesToAdvance;
+        } else if constexpr (injected) {
             cyclesAdvanced = cpuCycle<T::MEMORY_SYSTEM_KIND, injected>(cpu, cyclesToAdvance);
         } else {
             cyclesAdvanced = sleeping
@@ -195,6 +205,8 @@ uint64_t SocGeneric<T>::RunUntil(uint64_t maxCycles, uint64_t cyclesPerSecond) {
             watchdogResetRequested = false;
             OnWatchdogReset();
         }
+
+        OnPendingReset();
 
         if constexpr (breakReason > 0) {
             if (cpuGetSlowPathReason(cpu) & breakReason) break;

@@ -97,7 +97,7 @@ void SoC::Sleep() {
 }
 
 void SoC::Wakeup(uint8_t wakeupSource) {
-    if (!sleeping) return;
+    if (!sleeping || !CanWake()) return;
     sleeping = false;
 
     cpuWakeup(cpu);

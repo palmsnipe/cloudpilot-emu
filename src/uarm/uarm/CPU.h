@@ -97,6 +97,8 @@ void cpuStartInjectedSyscall68k(struct ArmCpu *cpu, uint16_t syscall);
 void cpuFinishInjectedSyscall68k(struct ArmCpu *cpu);
 
 void cpuReset(struct ArmCpu *cpu, uint32_t pc);
+// Asynchronous XScale external abort, delivered between instructions.
+void cpuRaiseImpreciseAbort(struct ArmCpu *cpu);
 
 void cpuIrq(struct ArmCpu *cpu, bool fiq, bool raise);  // unraise when acknowledged
 

@@ -431,6 +431,15 @@ static void cpuPrvException(struct ArmCpu *cpu, uint32_t vector_pc, uint32_t lr,
     cpu->regs[REG_NO_PC] = vector_pc;
 }
 
+void cpuRaiseImpreciseAbort(struct ArmCpu *cpu) {
+    // XScale Core Manual §§2.3.4.4, 7.2.6: FS[10,3:0]=10110;
+    // FAR is undefined and LR_abt is the next instruction address plus four.
+    cp15MMUSetFaultStatus(cpu->cp15.cp15mmu, 0, 0x406);
+    cpuPrvException(cpu, cpu->vectorBase + ARM_VECTOR_OFFT_D_ABT,
+                    cpu->regs[REG_NO_PC] + 4,
+                    ARM_SR_MODE_ABT | ARM_SR_I | (cpu->F ? ARM_SR_F : 0));
+}
+
 // input addr is VA not MVA
 static void cpuPrvHandleMemErr(struct ArmCpu *cpu, uint32_t addr, bool write, bool instrFetch,
                                uint_fast8_t fsr) {

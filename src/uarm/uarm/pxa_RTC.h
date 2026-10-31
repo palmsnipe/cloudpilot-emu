@@ -17,6 +17,8 @@ struct PxaRtc* pxaRtcInit(struct ArmMem* physMem, struct PxaIc* ic,
 
 void pxaRtcTick(struct PxaRtc* rtc);
 void pxaRtcTickMs(struct PxaRtc* rtc, uint32_t milliseconds);
+void pxaRtcClearAlarmStatus(struct PxaRtc* rtc);
+
 void pxaRtcSetWakeCallback(struct PxaRtc* rtc, PxaRtcWakeF callback, void* context);
 uint32_t pxaRtcTrim(const struct PxaRtc* rtc);
 void pxaRtcWatchdogReset(struct PxaRtc* rtc, uint32_t retainedTrim);

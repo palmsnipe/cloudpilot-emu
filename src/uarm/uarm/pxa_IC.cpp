@@ -14,7 +14,7 @@
 #define PXA_IC_BASE 0x40D00000UL
 #define PXA_IC_SIZE 0x00010000UL
 
-#define SAVESTATE_VERSION 0
+#define SAVESTATE_VERSION 1
 
 struct PxaIc {
     struct ArmCpu *cpu;
@@ -28,14 +28,16 @@ struct PxaIc {
     uint8_t prio[40];
 
     bool wasIrq, wasFiq, gen2;
+    bool powerFault, powerI2c;
 
     template <typename T>
-    void DoSaveLoad(T &chunkHelper) {
+    void DoSaveLoad(T &chunkHelper, uint32_t version) {
         chunkHelper.Do32(ICCR)
             .DoBuffer(prio, sizeof(prio))
             .Do(typename T::BoolPack() << wasIrq << wasFiq);
 
         for (size_t i = 0; i < 2; i++) chunkHelper.Do32(ICMR[i]).Do32(ICLR[i]).Do32(ICPR[i]);
+        if (version >= 1) chunkHelper.DoBool(powerFault).DoBool(powerI2c);
     }
 };
 
@@ -327,6 +329,10 @@ struct PxaIc *pxaIcInit(struct ArmCpu *cpu, struct ArmMem *physMem, class SoC *s
 void pxaIcInt(struct PxaIc *ic, uint_fast8_t intNum,
               bool raise)  // interrupt caused by emulated hardware
 {
+    if (intNum == PXA_I_PWR_I2C && ic->gen2) {
+        ic->powerI2c = raise;
+        raise = raise || ic->powerFault;
+    }
     const uint_fast8_t i = intNum / 32;
     const uint32_t mask = (1UL << (intNum % 32));
 
@@ -344,22 +350,32 @@ void pxaIcInt(struct PxaIc *ic, uint_fast8_t intNum,
     if (ic->ICPR[intNum / 32] != old) pxaIcPrvHandleChanges(ic);
 }
 
+void pxaIcPowerFault(struct PxaIc *ic, bool raise) {
+    ic->powerFault = raise;
+    pxaIcInt(ic, PXA_I_PWR_I2C, ic->powerI2c);
+}
+
 template <typename T>
 void pxaIcSave(PxaIc *ic, T &savestate) {
     auto chunk = savestate.GetChunk(ChunkType::pxaIc, SAVESTATE_VERSION);
     if (!chunk) ERR("unable to allocate chunk");
 
     SaveChunkHelper helper(*chunk);
-    ic->DoSaveLoad(helper);
+    ic->DoSaveLoad(helper, SAVESTATE_VERSION);
 }
 
 template <typename T>
 void pxaIcLoad(PxaIc *ic, T &loader) {
-    auto chunk = loader.GetChunkOrFail(ChunkType::pxaIc, SAVESTATE_VERSION, "pxaIc");
+    uint32_t version;
+    auto chunk = loader.GetChunkOrFail(ChunkType::pxaIc, SAVESTATE_VERSION, "pxaIc", version);
     if (!chunk) return;
 
     LoadChunkHelper helper(*chunk);
-    ic->DoSaveLoad(helper);
+    ic->DoSaveLoad(helper, version);
+    if (version == 0) {
+        ic->powerFault = false;
+        ic->powerI2c = (ic->ICPR[0] & (1u << PXA_I_PWR_I2C)) != 0;
+    }
 }
 
 template void pxaIcSave<Savestate<ChunkType>>(PxaIc *ic, Savestate<ChunkType> &savestate);

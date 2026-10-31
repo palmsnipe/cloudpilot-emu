@@ -103,6 +103,19 @@ struct SleepRetainedDevices {
     }
 };
 
+struct GpioRetainedDevices {
+    PxaRtc *rtc;
+    PxaMemCtrlr *memory;
+    template <typename T> void Save(T &state) {
+        pxaRtcSave(rtc, state);
+        pxaMemCtrlrSave(memory, state);
+    }
+    void Load(SavestateLoader<ChunkType> &state) {
+        pxaRtcLoad(rtc, state);
+        pxaMemCtrlrLoad(memory, state);
+    }
+};
+
 struct StandbyResetDevices {
     PxaTimr *timer;
     PxaI2c *powerI2c;
@@ -456,6 +469,9 @@ void SocPXA::OnPenUp() {
 
 
 uint32_t SocPXA::DispatchTicks(uint32_t clientType, uint32_t batchedTicks) {
+    if (socRev == 2 && pxaPwrClkCpuHeld(pwrClk) &&
+        clientType != SCHEDULER_TASK_RTC && clientType != SCHEDULER_TASK_AUX_3)
+        return 1;
     if (socRev == 2 && sleeping && pxaPwrClkLowPowerMode(pwrClk) >= 2) {
         const uint32_t piMode = (pxaPwrClkLowPowerConfig(pwrClk) >> 2) & 3;
         if (clientType == SCHEDULER_TASK_TIMER && piMode != 2) return 0;
@@ -533,6 +549,11 @@ void SocPXA::OnEnteredSleep() {
     if (socRev == 2) {
         const uint8_t mode = pxaPwrClkLowPowerMode(pwrClk);
         if (mode >= 2) {
+            if (mode == 7 && pxaPwrClkCaptureInputs(pwrClk).faultDeepSleep) {
+                // Manual §3.6.10.2 step 8a: discard prior GPIO/RTC wakes.
+                pxaGpioClearDetectedEdges(gpio);
+                pxaRtcClearAlarmStatus(rtc);
+            }
             const uint32_t config = pxaPwrClkLowPowerConfig(pwrClk);
             // Powered-off SRAM has indeterminate contents. Use zero as a
             // deterministic representation and mark the affected pages dirty.
@@ -712,16 +733,61 @@ void SocPXA::OnWatchdogReset() {
     pxaPwrClkSetResetStatus(pwrClk, resetStatus);
 }
 
+void SocPXA::Reset() {
+    if (socRev != 2) return SocGeneric<SocPXA>::Reset();
+    const auto inputs = pxaPwrClkCaptureInputs(pwrClk);
+    PxaPowerInputs physical;
+    physical.gpioAsserted = inputs.gpioAsserted;
+    physical.faults = inputs.faults;
+    physical.suppliesStable = inputs.suppliesStable;
+    physical.frequencyChange = inputs.frequencyChange;
+    SocGeneric<SocPXA>::Reset();
+    pxaPwrClkRestoreInputs(pwrClk, physical, GetTime());
+    pxaGpioSetState(gpio, 1, !physical.gpioAsserted);
+}
+
+void SocPXA::SetGpioResetInput(bool asserted) { pxaGpioSetState(gpio, 1, !asserted); }
+void SocPXA::SetPowerFaultInputs(bool battery, bool vdd) {
+    pxaPwrClkSetFaultInputs(pwrClk, battery, vdd);
+}
+void SocPXA::SetPowerSuppliesStable(bool stable) { pxaPwrClkSetSuppliesStable(pwrClk, stable); }
+void SocPXA::SetFrequencyChangeActive(bool active) { pxaPwrClkSetFrequencyChange(pwrClk, active); }
+uint64_t SocPXA::NextInputEvent() { return pxaPwrClkNextInputEvent(pwrClk); }
+bool SocPXA::CpuHeldInReset() { return pxaPwrClkCpuHeld(pwrClk); }
+bool SocPXA::CanWake() { return pxaPwrClkCanWake(pwrClk); }
+
 void SocPXA::OnPendingReset() {
-    if (socRev != 2 || !pxaPwrClkSleepResetPending(pwrClk)) return;
+    if (socRev != 2) return;
+    pxaPwrClkProcessInputs(pwrClk);
+    const auto inputs = pxaPwrClkCaptureInputs(pwrClk);
+    const uint64_t inputTime = GetTime();
+    if (inputs.gpioResetPending) {
+        const auto power = pxaPwrClkCaptureRetained(pwrClk);
+        auto pins = pxaGpioCaptureSleepState(gpio);
+        pins.holding = false;
+        GpioRetainedDevices retained{rtc, memCtrl};
+        Savestate<ChunkType> state;
+        if (!state.Save(retained)) ERR("cannot save GPIO-reset retained state");
+        Reset();
+        pxaPwrClkRestoreInputs(pwrClk, inputs, inputTime);
+        pxaGpioRestoreSleepState(gpio, pins);
+        pxaPwrClkRestoreGpioReset(pwrClk, power);
+        SavestateLoader<ChunkType> loader;
+        if (!loader.Load(state.GetBuffer(), state.GetSize(), retained))
+            ERR("cannot restore GPIO-reset retained state");
+        return;
+    }
+    if (!pxaPwrClkSleepResetPending(pwrClk)) return;
     const auto power = pxaPwrClkCaptureRetained(pwrClk);
+    const bool fault = inputs.faultDeepSleep;
     const auto gpioSleep = pxaGpioCaptureSleepState(gpio);
     SleepRetainedDevices retained{rtc, tmr, pwrI2c, systemState, patchDispatch,
-                                  (power.pslr & 0x0c) != 0,
-                                  (power.pcfr & 0x40) != 0};
+                                  !fault && (power.pslr & 0x0c) != 0,
+                                  !fault && (power.pcfr & 0x40) != 0};
     Savestate<ChunkType> state;
     if (!state.Save(retained)) ERR("cannot save sleep-retained peripheral state");
     Reset();
+    pxaPwrClkRestoreInputs(pwrClk, inputs, inputTime);
     pxaGpioRestoreSleepState(gpio, gpioSleep);
     pxaPwrClkRestoreRetained(pwrClk, power);
     SavestateLoader<ChunkType> loader;
@@ -760,6 +826,7 @@ void SocPXA::OnLoad(SavestateLoader<ChunkType> &loader) {
     pxaI2sLoad(i2s, loader);
     pxaI2cLoad(i2c, loader, 0);
     pxaIcLoad(ic, loader);
+    if (socRev == 2) pxaIcPowerFault(ic, (pxaPwrClkCaptureRetained(pwrClk).pmcr & 0x20) != 0);
     pxaMemCtrlrLoad(memCtrl, loader);
     if (socRev == 2) pxaI2cLoad(pwrI2c, loader, 1);
 

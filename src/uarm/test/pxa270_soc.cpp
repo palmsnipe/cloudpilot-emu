@@ -14,6 +14,382 @@
 #include "audio_queue.h"
 
 namespace {
+    class Pxa270InputTest : public testing::Test {
+       protected:
+        std::vector<uint32_t> rom = std::vector<uint32_t>(1024, 0xeafffffe);
+        std::unique_ptr<SocPXA> soc;
+        void Init(DeviceType5 device = deviceTypeZire72) {
+            // A visible instruction counter distinguishes a held CPU from boot.
+            rom[0] = 0xe2844001; // ADD r4,r4,#1
+            rom[1] = 0xeafffffd; // B 0
+            rom[0x100 / 4] = 0xee070e10;
+            soc = std::make_unique<SocPXA>(device, 16u << 20, rom.data(), rom.size() * 4,
+                                          nullptr, 0, -1, 2);
+        }
+        void Write(uint32_t address, uint32_t value) {
+            ASSERT_TRUE(cpuMemOpExternal(soc->GetCpu(), &value, address, 4, true));
+        }
+        uint32_t Read(uint32_t address) {
+            uint32_t value = 0;
+            EXPECT_TRUE(cpuMemOpExternal(soc->GetCpu(), &value, address, 4, false));
+            return value;
+        }
+        void Advance(uint64_t ns) { soc->Run(ns, 1000000000); }
+        void Sleep(uint32_t mode) {
+            cpuSetReg(soc->GetCpu(), 0, mode);
+            cpuSetReg(soc->GetCpu(), 15, 0x100);
+            cpuCyclePure(soc->GetCpu());
+            ASSERT_TRUE(soc->IsSleeping());
+        }
+        std::vector<uint8_t> Snapshot() {
+            EXPECT_TRUE(soc->Save());
+            auto state = soc->GetSavestate();
+            auto data = static_cast<const uint8_t*>(state.data);
+            return {data, data + state.size};
+        }
+    };
+
+    TEST_F(Pxa270InputTest, GpioResetQualifiesLevelOverridesDirectionAndRetainsItsOwnDomains) {
+        for (auto device : {deviceTypeZire72, deviceTypeTX}) for (bool idle : {false, true}) {
+            Init(device);
+            Write(0x40f00030, 15);
+            Write(0x41300000, 0x321);
+            Write(0x41300004, 0x12345);
+            Write(0x40900000, 0x12345678); // RTC RCNR
+            Write(0x4090000c, 0x1234); // RTC trim
+            Write(0x48000000, 0x12345678); // memory controller MDCNFG
+            const auto memory = Read(0x48000000);
+            Write(0x40e0000c, 2); // GPIO1 output (reset overrides direction)
+            Write(0x40e00018, 2); // high latch
+            Write(0x40f0001c, 0x1010); // GPR_EN and GP_ROD
+            Write(0x40a00010, 1234); // timer must reset
+            Advance(1000); // undriven GPIO1 must default inactive
+            EXPECT_EQ(Read(0x40f00030), 0u);
+            if (idle) Sleep(1);
+            soc->SetGpioResetInput(true);
+            Advance(307);
+            EXPECT_EQ(Read(0x40f00030), 0u);
+            Advance(1);
+            EXPECT_EQ(Read(0x40f00030), 8u);
+            EXPECT_EQ(Read(0x41300000), 0x321u);
+            EXPECT_EQ(Read(0x41300004), 0x12345u);
+            EXPECT_EQ(Read(0x40900000), 0x12345678u);
+            EXPECT_EQ(Read(0x4090000c), 0x1234u);
+            EXPECT_EQ(Read(0x48000000), memory);
+            EXPECT_EQ(Read(0x40f0001c), 0x1010u);
+            EXPECT_EQ(Read(0x40a00010), 0u);
+            EXPECT_EQ(cpuGetRegExternal(soc->GetCpu(), 15), 0u);
+            Advance(1000); // still held, including timer
+            EXPECT_EQ(cpuGetRegExternal(soc->GetCpu(), 15), 0u);
+            EXPECT_EQ(Read(0x40a00010), 0u);
+            soc->SetGpioResetInput(false);
+            Advance(20);
+            EXPECT_GT(cpuGetRegExternal(soc->GetCpu(), 4), 0u);
+            Write(0x40f00030, 8);
+            soc->SetGpioResetInput(true);
+            Advance(1000); // disarmed until PCFR explicitly written again
+            EXPECT_EQ(Read(0x40f00030), 0u);
+            Write(0x40f0001c, 0x10);
+            Advance(308);
+            EXPECT_EQ(Read(0x40f00030), 8u);
+        }
+    }
+
+    TEST_F(Pxa270InputTest, ShortPulseFrequencyChangeAndSnapshotPreserveQualification) {
+        Init();
+        soc->SetGpioResetInput(true); // pre-enable low must be sampled
+        Write(0x40f00030, 15);
+        Write(0x40f0001c, 0x10);
+        Advance(200);
+        auto state = Snapshot();
+        soc->SetGpioResetInput(false);
+        Advance(1000);
+        EXPECT_EQ(Read(0x40f00030), 0u);
+        ASSERT_TRUE(soc->Load(state.size(), state.data()));
+        Advance(107);
+        EXPECT_EQ(Read(0x40f00030), 0u);
+        Advance(1);
+        EXPECT_EQ(Read(0x40f00030), 8u);
+        soc->SetGpioResetInput(false);
+        Advance(230);
+        Write(0x40f00030, 15);
+        soc->SetFrequencyChangeActive(true);
+        Write(0x40f0001c, 0x10);
+        soc->SetGpioResetInput(true);
+        Advance(10000);
+        EXPECT_EQ(Read(0x40f00030), 0u);
+        soc->SetFrequencyChangeActive(false);
+        Advance(307);
+        EXPECT_EQ(Read(0x40f00030), 0u);
+        Advance(1);
+        EXPECT_EQ(Read(0x40f00030), 8u);
+    }
+
+    TEST_F(Pxa270InputTest, LowPowerGpioResetWaitsForWakeAndStableSupplies) {
+        for (unsigned mode : {2u, 3u, 7u}) {
+            Init();
+            Write(0x40f00030, 15);
+            Write(0x40f0001c, 0x10);
+            soc->SetPowerSuppliesStable(false);
+            Sleep(mode);
+            soc->SetGpioResetInput(true);
+            Advance(99999);
+            EXPECT_TRUE(soc->IsSleeping());
+            if (mode == 7) soc->SetPowerSuppliesStable(true);
+            Advance(1);
+            EXPECT_FALSE(soc->IsSleeping());
+            if (mode == 7) soc->SetPowerSuppliesStable(false);
+            Advance(2000000);
+            EXPECT_EQ(Read(0x40f00030) & 8, 0u);
+            soc->SetPowerSuppliesStable(true);
+            auto state = Snapshot();
+            Advance(1000000);
+            EXPECT_EQ(Read(0x40f00030) & 8, 0u);
+            Advance(1);
+            EXPECT_EQ(Read(0x40f00030) & 12, mode == 2 ? 8u : 12u);
+            Advance(1000); // stuck-low low-power source is disabled, boot resumes
+            EXPECT_EQ(Read(0x40f0001c) & 0x10, 0u);
+            EXPECT_GT(cpuGetRegExternal(soc->GetCpu(), 4), 0u);
+            ASSERT_TRUE(soc->Load(state.size(), state.data()));
+            Advance(1000001);
+            EXPECT_EQ(Read(0x40f00030) & 8, 8u);
+        }
+    }
+
+    TEST_F(Pxa270InputTest, ResetReleaseKeepsMinimumHoldAndHostResetPreservesPhysicalFaults) {
+        Init();
+        Write(0x40f00030, 15);
+        Write(0x40f0001c, 0x10);
+        soc->SetGpioResetInput(true);
+        Advance(308);
+        soc->SetGpioResetInput(false);
+        auto held = Snapshot();
+        Advance(229);
+        EXPECT_EQ(cpuGetRegExternal(soc->GetCpu(), 15), 0u);
+        Advance(10);
+        EXPECT_GT(cpuGetRegExternal(soc->GetCpu(), 4), 0u);
+        ASSERT_TRUE(soc->Load(held.size(), held.data()));
+        Advance(229);
+        EXPECT_EQ(cpuGetRegExternal(soc->GetCpu(), 15), 0u);
+        Advance(10);
+        EXPECT_GT(cpuGetRegExternal(soc->GetCpu(), 4), 0u);
+        soc->SetPowerFaultInputs(true, false);
+        Advance(1);
+        ASSERT_TRUE(soc->IsSleeping());
+        soc->Reset();
+        Advance(1);
+        EXPECT_TRUE(soc->IsSleeping()); // host reset cannot release an external fault
+        EXPECT_EQ(Read(0x40f00004) & 2, 2u);
+    }
+
+    TEST_F(Pxa270InputTest, LowPowerShortResetPulseWakesWithoutGpioReset) {
+        for (unsigned mode : {2u, 3u, 7u}) {
+            Init();
+            Write(0x40f00030, 15);
+            Write(0x40f0001c, 0x10);
+            Sleep(mode);
+            soc->SetGpioResetInput(true);
+            Advance(100000);
+            ASSERT_FALSE(soc->IsSleeping());
+            soc->SetGpioResetInput(false);
+            Advance(2000000);
+            EXPECT_EQ(Read(0x40f00030), mode == 2 ? 0u : 4u);
+        }
+    }
+
+    TEST_F(Pxa270InputTest, FaultInterruptStatusIsW1cAndSharesPowerI2cLineAcrossRestore) {
+        Init();
+        Write(0x40f00000, 0x15); // both IDAE, IAS
+        soc->SetPowerFaultInputs(true, true);
+        Advance(1);
+        EXPECT_EQ(Read(0x40f00000), 0x3fu);
+        EXPECT_EQ(Read(0x40d00010) & ((1u << 6) | (1u << 12)), 1u << 6);
+        auto state = Snapshot();
+        // Create a power-I2C transmit-empty cause on the same interrupt line.
+        Write(0x40f00188, 0x50);
+        Write(0x40f00190, 0x149); // unit enable, ITEIE, transfer/start
+        Write(0x40f00000, 0x3f); // acknowledge fault status only
+        EXPECT_EQ(Read(0x40f00000), 0x15u);
+        EXPECT_NE(Read(0x40d00010) & (1u << 6), 0u);
+        Write(0x40f00198, 0x6f0);
+        EXPECT_EQ(Read(0x40d00010) & (1u << 6), 0u);
+        ASSERT_TRUE(soc->Load(state.size(), state.data()));
+        Write(0x40f00198, 0x6f0); // I2C acknowledgement cannot clear fault IRQ
+        EXPECT_NE(Read(0x40d00010) & (1u << 6), 0u);
+        Write(0x40f00000, 0x35); // clear INTRS, leave BIDAS/VIDAS
+        EXPECT_EQ(Read(0x40f00000), 0x1fu);
+        EXPECT_EQ(Read(0x40d00010) & (1u << 6), 0u);
+        Advance(1000);
+        EXPECT_EQ(Read(0x40f00000), 0x1fu); // held level must not retrigger acknowledged event
+    }
+
+    TEST_F(Pxa270InputTest, FaultAbortUsesXscaleExtendedFsrAndNextInstructionLink) {
+        Init();
+        Write(0x40f00000, 5);
+        // Hold PC at a recognizable ARM boundary, then fault before executing it.
+        cpuSetReg(soc->GetCpu(), 15, 0x200);
+        soc->SetPowerFaultInputs(false, true);
+        Advance(1);
+        EXPECT_EQ(Read(0x40f00000), 0xdu);
+        EXPECT_EQ(cpuGetRegExternal(soc->GetCpu(), 14), 0x204u);
+        EXPECT_EQ(cpuGetRegExternal(soc->GetCpu(), 16) & 0x3f, 0x17u);
+        // Read CP15 FSR via MRC, not a host-side implementation accessor.
+        uint32_t mrc = 0xee150f10; // MRC p15,0,r0,c5,c0,0
+        Write(0xa0001000, mrc);
+        cpuSetReg(soc->GetCpu(), 15, 0xa0001000);
+        cpuCyclePure(soc->GetCpu());
+        EXPECT_EQ(cpuGetRegExternal(soc->GetCpu(), 0), 0x406u);
+        EXPECT_EQ(Read(0x40d00010) & (1u << 6), 0u);
+    }
+
+    TEST_F(Pxa270InputTest, AsyncFaultPreservesFiqMaskAndThumbSpsr) {
+        for (bool thumb : {false, true}) for (bool fiqMasked : {false, true}) {
+            Init();
+            const uint32_t savedCpsr = 0xa0000093u | (thumb ? 0x20 : 0) |
+                                       (fiqMasked ? 0x40 : 0);
+            cpuSetReg(soc->GetCpu(), 15, 0x200);
+            cpuSetReg(soc->GetCpu(), 16, savedCpsr);
+            Write(0x40f00000, 5);
+            soc->SetPowerFaultInputs(true, false);
+            Advance(1);
+            EXPECT_EQ(cpuGetRegExternal(soc->GetCpu(), 14), 0x204u);
+            EXPECT_EQ(cpuGetRegExternal(soc->GetCpu(), 17), savedCpsr);
+            EXPECT_EQ(cpuGetRegExternal(soc->GetCpu(), 16),
+                      0xa0000097u | (fiqMasked ? 0x40 : 0));
+        }
+    }
+
+    TEST_F(Pxa270InputTest, FaultForcesDeepSleepDropsRetentionAndLimitsWakeToGpio01) {
+        for (auto device : {deviceTypeZire72, deviceTypeTX}) {
+            for (bool battery : {true, false}) {
+                Init(device);
+                Write(0x40f00034, 0xcc000f08); // keep SRAM and active PI (overridden)
+                Write(0x40f0001c, 0x40); // power I2C retention (overridden)
+                Write(0x40f00050, 0xfffff);
+                Write(0x40f0000c, 0x8000000b);
+                Write(0x5c000000, 0xabcdef01);
+                Write(0x40a00010, 0x1234);
+                soc->SetPowerFaultInputs(battery, !battery);
+                Advance(1000);
+                EXPECT_TRUE(soc->IsSleeping());
+                EXPECT_EQ(Read(0x40f00000), 0u);
+                EXPECT_EQ(Read(0x40f00004) & 6, battery ? 2u : 4u);
+                EXPECT_EQ(Read(0x40f0000c), 3u);
+                EXPECT_EQ(Read(0x40f00050), 0u);
+                EXPECT_EQ(Read(0x5c000000), 0u);
+                auto state = Snapshot();
+                soc->SetGpioResetInput(true); // GPIO1 edge, faults still asserted
+                Advance(1000);
+                EXPECT_TRUE(soc->IsSleeping());
+                ASSERT_TRUE(soc->Load(state.size(), state.data()));
+                soc->SetPowerFaultInputs(false, false);
+                Write(0x40f0000c, 0x8000000b); // GPIO3/RTC cannot bypass fault policy
+                soc->SetGpioResetInput(true);
+                Advance(1);
+                EXPECT_FALSE(soc->IsSleeping());
+                EXPECT_EQ(Read(0x40a00010), 0u); // forced PI domain loss
+            }
+        }
+    }
+
+    TEST_F(Pxa270InputTest, FaultEntryClearsPreviouslyLatchedGpioAndRtcWakeStatus) {
+        Init();
+        Write(0x40f00004, 0x20); // enable GPIO receivers
+        Write(0x40e00030, 2); // rising edge detection on GPIO1
+        soc->SetGpioResetInput(true);
+        soc->SetGpioResetInput(false);
+        EXPECT_NE(Read(0x40e00048) & 2, 0u);
+        Write(0x40900038, 1); // 1-ms periodic interval
+        Write(0x40900008, 0xc000); // periodic clock and interrupt enabled
+        Advance(1000000);
+        ASSERT_NE(Read(0x40900008) & 0x2000, 0u);
+        soc->SetPowerFaultInputs(true, false);
+        Advance(1);
+        EXPECT_TRUE(soc->IsSleeping());
+        EXPECT_EQ(Read(0x40e00048), 0u);
+        EXPECT_EQ(Read(0x40900008) & 0xe000, 0xc000u); // controls survive, pending status clears
+        EXPECT_EQ(Read(0x40d00010) & ((1u << 9) | (1u << 31)), 0u);
+    }
+
+    TEST_F(Pxa270InputTest, DeepSleepDoesNotSampleVddUntilWake) {
+        Init();
+        Write(0x40f00000, 0x15);
+        Sleep(7);
+        soc->SetPowerFaultInputs(false, true);
+        Advance(1000);
+        EXPECT_TRUE(soc->IsSleeping());
+        EXPECT_EQ(Read(0x40f00000), 0x15u);
+        EXPECT_EQ(Read(0x40f00004) & 4, 0u);
+        soc->SetGpioResetInput(true); // ordinary falling GPIO1 wake
+        Advance(1);
+        EXPECT_TRUE(soc->IsSleeping()); // unresolved supply fault blocks recovery
+    }
+
+    TEST_F(Pxa270InputTest, VddFaultWaitsForWakeSupplyTimerAndHandlerSleepRetainsFaultPolicy) {
+        Init();
+        soc->SetPowerSuppliesStable(false);
+        Sleep(3);
+        soc->SetGpioResetInput(true); // ordinary GPIO1 wake, GPR_EN is clear
+        Advance(1);
+        ASSERT_FALSE(soc->IsSleeping());
+        soc->SetPowerFaultInputs(false, true);
+        Advance(1000);
+        EXPECT_FALSE(soc->IsSleeping());
+        EXPECT_EQ(Read(0x40f00004) & 4, 0u);
+        auto state = Snapshot();
+        soc->SetPowerSuppliesStable(true);
+        Advance(1);
+        EXPECT_TRUE(soc->IsSleeping());
+        EXPECT_EQ(Read(0x40f00004) & 4, 4u);
+        ASSERT_TRUE(soc->Load(state.size(), state.data()));
+        Advance(1000);
+        EXPECT_FALSE(soc->IsSleeping());
+        soc->SetPowerSuppliesStable(true);
+        Advance(1);
+        EXPECT_TRUE(soc->IsSleeping());
+
+        Init();
+        Write(0x40f00000, 0x15);
+        soc->SetPowerFaultInputs(true, false);
+        Advance(1);
+        ASSERT_FALSE(soc->IsSleeping());
+        Write(0x40f0000c, 0x8000000b);
+        Sleep(7); // software fault handler enters deep sleep, IDAE still set
+        Advance(1);
+        EXPECT_TRUE(soc->IsSleeping());
+        EXPECT_EQ(Read(0x40f0000c), 3u);
+        soc->SetPowerFaultInputs(false, false);
+        soc->SetGpioResetInput(true);
+        Advance(1);
+        ASSERT_FALSE(soc->IsSleeping());
+        EXPECT_EQ(Read(0x40f00000), 0x37u);
+        EXPECT_NE(Read(0x40d00010) & (1u << 6), 0u); // retained fault status re-drives IRQ
+    }
+
+    TEST_F(Pxa270InputTest, FaultWakesStandbyAndSleepBeforeNotificationAndHonorsIvf) {
+        for (unsigned mode : {2u, 3u}) {
+            Init();
+            Write(0x40f00000, 0x15);
+            Sleep(mode);
+            soc->SetPowerFaultInputs(true, false);
+            Advance(1);
+            EXPECT_FALSE(soc->IsSleeping());
+            Advance(1);
+            EXPECT_EQ(Read(0x40f00000), 0x37u);
+            EXPECT_NE(Read(0x40d00010) & (1u << 6), 0u);
+        }
+        Init();
+        Write(0x40f00034, 0xcc400000); // IVF ignores VDD while PWR_EN is low
+        Sleep(3);
+        soc->SetPowerFaultInputs(false, true);
+        Advance(1000);
+        EXPECT_TRUE(soc->IsSleeping());
+        EXPECT_EQ(Read(0x40f00004) & 4, 0u);
+        soc->SetPowerFaultInputs(true, true); // battery fault is never masked by IVF
+        Advance(1);
+        EXPECT_EQ(Read(0x40f00004) & 6, 2u);
+    }
+
     TEST(Pxa270SocTest, HostMuteAndSuspensionDoNotStopAc97Dma) {
         for (unsigned hostMode : {0u, 1u, 2u}) {
             SCOPED_TRACE(hostMode); // audible, muted, suspended
@@ -224,6 +600,23 @@ namespace {
         pxaGpioSetState(soc.gpio, 0, true);
         EXPECT_FALSE(soc.IsSleeping()); // Wake detector samples the external pin despite RDH.
         EXPECT_TRUE(soc.Read(0x40f00018) & 1);
+    }
+
+    TEST(Pxa270SocTest, FaultDeepSleepRejectsReprogrammedGpio3AndRtcWake) {
+        KeyboardWakeSoc soc;
+        pxaPwrClkSetFaultInputs(soc.power, true, false);
+        pxaPwrClkProcessInputs(soc.power);
+        ASSERT_TRUE(soc.IsSleeping());
+        pxaPwrClkSetFaultInputs(soc.power, false, false);
+        soc.Write(0x40f0000c, 0x8000000b);
+        soc.Write(0x40f00010, 0xb);
+        pxaGpioSetState(soc.gpio, 3, true);
+        pxaPwrClkRtcMatch(soc.power);
+        EXPECT_TRUE(soc.IsSleeping());
+        EXPECT_EQ(soc.Read(0x40f00018), 0u);
+        pxaGpioSetState(soc.gpio, 0, true);
+        EXPECT_FALSE(soc.IsSleeping());
+        EXPECT_EQ(soc.Read(0x40f00018), 1u);
     }
 
     TEST(Pxa270SocTest, GpioHoldSurvivesSleepExitResetUntilReleasedOrOverridden) {

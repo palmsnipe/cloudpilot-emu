@@ -52,6 +52,8 @@ struct PxaIc;
 struct PxaIc *pxaIcInit(struct ArmCpu *cpu, struct ArmMem *physMem, class SoC *soc,
                         uint_fast8_t socRev);
 
+void pxaIcPowerFault(struct PxaIc *ic, bool raise);
+
 void pxaIcInt(struct PxaIc *ic, uint_fast8_t intNum, bool raise);
 
 template <typename T>

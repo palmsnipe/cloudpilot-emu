@@ -44,6 +44,11 @@ class SocPXA : public SocGeneric<SocPXA> {
     SocPXA(enum DeviceType5 deviceType, uint32_t ramSize, void *romData, const uint32_t romSize,
            uint8_t *nandContent, size_t nandSize, int gdbPort, uint_fast8_t socRev);
 
+    void Reset() override;
+    void SetGpioResetInput(bool asserted);
+    void SetPowerFaultInputs(bool batteryAsserted, bool vddAsserted);
+    void SetPowerSuppliesStable(bool stable);
+    void SetFrequencyChangeActive(bool active);
     uint64_t Run(uint64_t maxCycles, uint64_t cyclesPerSecond) override;
     uint32_t *GetPendingFrame(uint32_t &firstDirtyLine, uint32_t &lastDirtyLine) override;
     uint32_t *GetCurrentFrame() override;
@@ -82,6 +87,9 @@ class SocPXA : public SocGeneric<SocPXA> {
     void OnPenUp() override;
     void OnWatchdogReset() override;
     void OnPendingReset() override;
+    uint64_t NextInputEvent() override;
+    bool CpuHeldInReset() override;
+    bool CanWake() override;
     void OnPrepareSave(Savestate<ChunkType> &state) override;
 
     void OnTouch(int x, int y);

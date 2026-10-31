@@ -489,6 +489,11 @@ void pxaRtcTick(struct PxaRtc *rtc) {
     pxaRtcPrvUpdateCalendar(rtc);
 }
 
+void pxaRtcClearAlarmStatus(struct PxaRtc *rtc) {
+    rtc->RTSR &= ~kAlarmStatus;
+    pxaRtcPrvUpdateInterrupts(rtc);
+}
+
 void pxaRtcSetWakeCallback(struct PxaRtc *rtc, PxaRtcWakeF callback, void *context) {
     rtc->wake = callback;
     rtc->wakeContext = context;
