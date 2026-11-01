@@ -190,6 +190,14 @@ as command line argument. Command line options exist for activating the
 GDN stub, mounting a card on launch and more. Run `cloudpilot-emu --help` in
 order to get an overview of the supported options.
 
+For CPU-intensive networking such as PalmTLS, use `--overclock 128` to increase
+CPU speed while retaining normal peripheral timers and network deadlines. This
+uses the same clock-factor mechanism as the web app's Overclock control; the
+native option accepts factors from 1 to 128. In contrast, `--speed` accelerates
+the whole emulated clock, including timers. High `--speed` values can make
+network requests time out before the host server responds. Leave `--speed` at
+its default of 1 for networking tests.
+
 ## OS5
 
 The OS5 emulation part of CloudpilotEmu likewise comes with a native app.

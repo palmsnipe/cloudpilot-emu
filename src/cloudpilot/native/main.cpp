@@ -2,6 +2,7 @@
 #include <SDL_image.h>
 
 #include <csignal>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -59,6 +60,7 @@ struct Options {
     DebuggerConfiguration debuggerConfiguration;
     bool smallWindow;
     double emulationSpeed;
+    double cpuOverclock;
 };
 
 void handleSuspend() {
@@ -192,6 +194,9 @@ void run(const Options& options) {
 #endif
 
     setupCard(options);
+    // Match the web emulator's CPU overclock model: peripheral timers retain
+    // their normal rate because they use the session's clocks-per-second.
+    gSession->SetClockFactor(options.cpuOverclock);
 
     ProxyClient* proxyClient = nullptr;
     ProxyHandler* proxyHandler = nullptr;
@@ -357,7 +362,13 @@ int main(int argc, char** argv) {
         .implicit_value(true);
 
     program.add_argument("--speed")
-        .help("multiply the emulated CPU clock")
+        .help("accelerate the whole emulated clock, including timers")
+        .metavar("<factor>")
+        .default_value(1.0)
+        .scan<'g', double>();
+
+    program.add_argument("--overclock")
+        .help("multiply CPU speed while keeping timers at normal speed (1-128)")
         .metavar("<factor>")
         .default_value(1.0)
         .scan<'g', double>();
@@ -397,8 +408,14 @@ int main(int argc, char** argv) {
     options.proxyCa = program.present("--proxy-ca");
     options.smallWindow = program.get<bool>("--small-window");
     options.emulationSpeed = program.get<double>("--speed");
-    if (options.emulationSpeed <= 0) {
+    if (!std::isfinite(options.emulationSpeed) || options.emulationSpeed <= 0) {
         cerr << "speed factor must be positive" << endl;
+        exit(1);
+    }
+    options.cpuOverclock = program.get<double>("--overclock");
+    if (!std::isfinite(options.cpuOverclock) || options.cpuOverclock < 1 ||
+        options.cpuOverclock > 128) {
+        cerr << "overclock factor must be between 1 and 128" << endl;
         exit(1);
     }
 
